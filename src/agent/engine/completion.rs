@@ -821,7 +821,7 @@ impl Agent {
         let mut finish_reason: Option<String> = None;
         let mut usage: Option<crate::providers::Usage> = None;
 
-        let controller = self.execution_controller.read().await.clone();
+        let controller = self.controller_for(context.id()).await;
 
         while let Some(chunk) = stream.next().await {
             // Stop between chunks, not only between tool iterations: a long

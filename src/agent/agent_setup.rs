@@ -48,8 +48,8 @@ impl Agent {
             cost_guard: None,
             active_skill_trust: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(1)), // Trusted
             skill_manager: None,
-            execution_controller: Arc::new(RwLock::new(None)),
-            max_tool_iterations_override: Arc::new(RwLock::new(None)),
+            execution_controller: Arc::new(RwLock::new(HashMap::new())),
+            max_tool_iterations_override: Arc::new(RwLock::new(HashMap::new())),
             transcript_store: None,
             artifact_store: None,
             disk_budget: None,
@@ -835,7 +835,7 @@ impl Agent {
         );
 
         // Apply ACP max iteration override if set
-        let override_opt = *self.max_tool_iterations_override.read().await;
+        let override_opt = self.max_iterations_for(conversation_id).await;
         if let Some(max_iter) = override_opt {
             context.set_max_tool_iterations(max_iter);
             info!(

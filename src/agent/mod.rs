@@ -229,12 +229,18 @@ pub struct Agent {
     /// When set, skills are dynamically filtered based on user message triggers
     /// before being included in the system prompt.
     skill_manager: Option<Arc<RwLock<crate::skills::SkillManager>>>,
-    /// Optional execution controller for pause/resume/step/cancel.
-    /// Set by the ACP before dispatching a command; cleared afterward.
-    execution_controller: Arc<RwLock<Option<Arc<ExecutionController>>>>,
-    /// Optional max tool iteration override.
-    /// Set by the ACP before dispatching a command; cleared afterward.
-    max_tool_iterations_override: Arc<RwLock<Option<usize>>>,
+    /// Per-conversation execution controller for pause/resume/step/cancel.
+    ///
+    /// Keyed by conversation id, not a single slot: one agent serves many
+    /// conversations at once (one per person on a shared gateway), and a
+    /// single slot meant the second turn to start overwrote the first's
+    /// controller — after which `chat.abort` and a steer landed on whichever
+    /// turn happened to write last. The ACP session actor sets the entry
+    /// before dispatching and removes it afterward.
+    execution_controller: Arc<RwLock<HashMap<String, Arc<ExecutionController>>>>,
+    /// Per-conversation max tool iteration override, keyed for the same
+    /// reason: it is a property of the turn that asked for it.
+    max_tool_iterations_override: Arc<RwLock<HashMap<String, usize>>>,
     /// Transcript store for session conversation records.
     transcript_store: Option<Arc<crate::agent::TranscriptStore>>,
     /// Artifact store for session-bound artifacts (code, docs, links).
