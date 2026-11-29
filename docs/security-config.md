@@ -43,26 +43,53 @@ syscity reload
 > `revision`; `config.set` accepts an optional `base_revision` and rejects
 > stale writes with `REVISION_CONFLICT` (compare-and-swap).
 
-## Deployment model: one principal per gateway
+## Deployment model: authenticated users share one gateway
 
-The gateway serves **one principal per process**. Sessions are not isolated
-between connections: any client that can talk to `/ws` and hold `chat`/`read`
-can list every session, read its history, and act on it by id. There is no
-owner column and no per-object authorization, by design — the supported
-deployments are a single local user, or one gateway instance per tenant (see
-`docs/scale.md`), and a check that is dead code in every supported deployment
-would imply an isolation guarantee nothing exercises.
+The gateway can serve several people at once, each authenticated as their own
+principal. Execution is concurrent per conversation (not globally serial), and a
+session belongs to the person whose history it carries. That ownership is
+enforced, not just a listing convention:
 
-Consequences to plan around:
+- `sessions.user_id` is recorded when a session is created — by
+  `sessions.create`, and implicitly by `chat.send` for a conversation that has
+  no row yet.
+- `sessions.list` narrows to the caller's own rows; a bound client further to
+  its agent's rows plus any shared agent's.
+- Every handler that accepts a `session_id` / `session_ids` — `chat.history`,
+  rename, delete, undo, export and subscribe included — refuses one it does not
+  own, in one place before dispatch
+  (`src/gateway/ws/bound.rs::deny_session_not_owned`). An unowned legacy row is
+  refused to a named principal (fail closed): "never had an owner" cannot be
+  told apart from "the owner was lost", and serving it would be a leak.
 
-- Do **not** serve several people from one instance. Run one gateway (or one
-  container) per tenant, with its own `SYSCITY_HOME`.
-- Treat `/ws` reachability as the security boundary. The `auth_mode` guards,
-  the Origin/Host check on the upgrade, and the connection cap all exist to
-  keep that boundary meaningful — see `docs/modules/tui.md` for the client side.
-- If multi-user sharing is ever needed, it is a design change (owner in the
-  session schema, per-handler authorization, a two-principal test matrix), not
-  a configuration flag.
+Three identities are exempt because they *are* the single-identity deployment:
+`shared` (a `shared_token` connection), `anonymous` (`auth_mode = "none"`) and
+`ws-user` (the local client). They record no owner and see every session, which
+is what a single operator expects. To give people distinct identities, use
+[agent access tokens](#agent-access-tokens), device mode, or Tailscale.
+
+What sharing does **not** isolate (details in
+[multi-user.md](multi-user.md) §2):
+
+- **A shared agent's resources.** Workspace directory, tool set, plugins and
+  MCP connections belong to the agent, not the caller. Give each person their
+  own agent rather than serving several people from one shared agent.
+- **The vector store / knowledge base.** Retrieval is not partitioned by user.
+  Memory *files* are (`users/<user_id>/`), the knowledge base is shared on
+  purpose.
+- **Global counters.** `usage.tokens` / `usage.calls` are per deployment; only
+  `cost_guard` spend is tracked per agent.
+- **Accounts.** There is no account, org, or admin table — "who may do what"
+  comes from the tokens, devices and `allowed_users` in the config.
+
+So multi-user concurrency with per-user agent binding is supported;
+**multi-tenancy is not**: one gateway shares one `SYSCITY_HOME`, with no tenant
+column in its tables. Real isolation is still one gateway (or one container)
+per tenant, each with its own `SYSCITY_HOME` — see [scale.md](scale.md), route A.
+
+Treat `/ws` reachability as the security boundary. The `auth_mode` guards, the
+Origin/Host check on the upgrade, and the connection cap all exist to keep that
+boundary meaningful — see [modules/tui.md](modules/tui.md) for the client side.
 
 ## Authentication modes
 

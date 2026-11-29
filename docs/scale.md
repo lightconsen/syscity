@@ -51,7 +51,7 @@ Status: **分析（未实施）** · 记录于 2026-09-10 · 结论：**可复�
 
 ### 4.1 数据模型的租户维度（最大的一块）
 
-`sessions` 表只有 `id / agent_id / channel / channel_id / ... / bound_agent_id / transcript_id / model`，**没有 owner/user_id/tenant 列**；`session_messages`、`threads`、`subagent_runs`、`acp_sessions` 以及可观测表（`llm_calls` / `tool_call_metrics` / `turn_outcomes` / `request_snapshots`）同样如此（`src/agent/session_store/schema.rs`）。全库唯一的用户维度是 `memories.user_id`（`src/memory/db.rs:174,202`）。
+`sessions` 表有 `user_id`（建表时即声明，老库由迁移补列，`src/agent/session_store/schema.rs:119`、`:181`–`:197`），但**没有 tenant 列**：`user_id` 是"这条会话属于哪个人"，不是"属于哪个租户"；`session_messages`、`threads`、`subagent_runs`、`acp_sessions` 以及可观测表（`llm_calls` / `tool_call_metrics` / `turn_outcomes` / `request_snapshots`）连用户维度也没有（同文件）。其余用户维度是 `memories.user_id`（`src/memory/db.rs:174,202`）与 `auth_sessions` / `auth_devices`（`src/security/auth_store.rs:177`、`:193`）。
 
 文件系统同样是全局单 home（`src/dirs.rs`）：agents 在 `~/.syscity/agents/{id}`，DB 在 `~/.syscity/data/syscity.db`，**没有任何 per-user / per-tenant 路径维度**。KB 的 `collection` 也无归属维度。
 
@@ -61,11 +61,11 @@ Status: **分析（未实施）** · 记录于 2026-09-10 · 结论：**可复�
 
 运行时唯一落地路径是单文件 SQLite：`SqliteVecStore` 在 `src/gateway/init/storage.rs:75`、`src/gateway/init/services.rs:542` 被直接构造。`PgVectorStore`（`src/rag/pgvector_store.rs`）**已实现但未接运行时**——除自身单测外无引用。这是现成的抓手。
 
-此外 `ResponseCache`、`TaskRegistry`、`AuthManager` 会话全是进程内存态，多副本必须共享后端或强制 sticky session。
+此外 `ResponseCache`、`TaskRegistry` 是进程内存态，多副本必须共享后端或强制 sticky session。（`AuthManager` 会话已由 T1 落库。）
 
 ### 4.3 身份与账户
 
-`AuthManager` 的用户与会话是**纯内存 HashMap**（`src/security/mod.rs:77,79`），**重启即失**。shared token 下所有请求塌缩成同一个主体 `UserId::new("shared")`（`src/gateway/ws/handshake.rs:141`），Tailscale 同理（`:49`）。没有 account/org 表，没有 OIDC。
+`AuthManager` 的内存 HashMap（`src/security/mod.rs:77,79`）只是**写穿缓存**：登录会话与设备配对已落 `AuthStore`（`src/security/auth_store.rs:177`、`:193`），网关启动时 `with_persistence` 恢复，重启不丢（见 §8 的 T1）。真正缺的是**账户体系本身**——`AuthManager.users` 在运行时没有写者也没有读者（`register_user` / `get_user` 在本模块之外无调用者），没有 account/org 表，没有 OIDC。shared token 下所有请求塌缩成同一个主体 `UserId::new("shared")`（`src/gateway/ws/handshake.rs:141`），Tailscale 同理（`:49`）。
 
 → 平台侧要另建账户体系；gateway 只需接受"已认证租户 + 短时 token"。
 
@@ -147,7 +147,7 @@ B 方案"像重写"的构成大致是：
 
 **第二档｜由一个具体 bug 成立**
 
-- **AuthManager 会话与设备配对持久化**：`AuthManager` 纯内存、**重启即失**——这在单用户本地也是真 bug（重启就要重新登录/重新配对）。**现在就该修，与多租户无关。**
+- **AuthManager 会话与设备配对持久化**：曾是纯内存、**重启即失**——在单用户本地也是真 bug（重启就要重新登录/重新配对）。现已修（T1，见 §8），与多租户无关。
 - 另一半（`ResponseCache` / `TaskRegistry` 抽象出 repository）：只在多副本时才需要，否则是白加一层间接。
 
 **第三档｜只有规模化/运维驱动才成立**
@@ -231,8 +231,8 @@ B 方案"像重写"的构成大致是：
 
 | 断言 | 位置 |
 |---|---|
-| sessions 表无 owner/tenant 列 | `src/agent/session_store/schema.rs`（sessions / session_messages / threads / subagent_runs / acp_sessions / llm_calls / tool_call_metrics / turn_outcomes / request_snapshots） |
-| 全库唯一用户维度 | `src/memory/db.rs:174,202`（`user_id TEXT NOT NULL`） |
+| sessions 表有 owner（`user_id`）但无 tenant 列 | `src/agent/session_store/schema.rs`（`sessions.user_id` @119、迁移 @181–197；session_messages / threads / subagent_runs / acp_sessions / llm_calls / tool_call_metrics / turn_outcomes / request_snapshots 无用户列） |
+| 用户维度：`memories.user_id`、`auth_sessions` / `auth_devices` | `src/memory/db.rs:174,202`；`src/security/auth_store.rs:177,193` |
 | 全局单 home 与布局 | `src/dirs.rs`（agents / `data/syscity.db`；`SYSCITY_HOME` 覆盖） |
 | 运行时为 SqliteVecStore；PgVectorStore 未接线 | `src/gateway/init/storage.rs:75`、`src/gateway/init/services.rs:542`、`src/rag/pgvector_store.rs`（仅自测引用） |
 | AuthManager 纯内存（历史；现为 `AuthStore` 持久化） | `src/security/mod.rs`（`with_persistence`）、`src/security/auth_store.rs` |

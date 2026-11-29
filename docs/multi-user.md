@@ -200,7 +200,7 @@ agent_id = "agent-zhangsan"   # 仍是自己的 agent
 
 ## 5. 文档时效
 
-- **[security-config.md](security-config.md) 第 46 行起的「Deployment model: one principal per gateway」已过期。** 该段说"会话不在连接之间隔离、没有 owner 列、没有按对象授权、多个 principal 只是设计变更"，与现状不符：`sessions.user_id`、`deny_session_not_owned`、`sessions.list` 过滤、`ws/bound.rs` 方法面都已落地。它关于"真多租户仍需一租户一容器"的结论仍然成立，但理由应改为本文 §2。
+- **[security-config.md](security-config.md) 的部署模型一节（第 46 行起）已于 2026-11-29 改正。** 旧文说"会话不在连接之间隔离、没有 owner 列、没有按对象授权、多个 principal 只是设计变更"，与现状不符（`sessions.user_id`、`deny_session_not_owned`、`sessions.list` 过滤、`ws/bound.rs` 方法面都已落地）。现在该节描述的是"已认证的多用户共享一个网关"：哪些按人隔离、哪些（共享 agent 资源、知识库、全局计量、账户体系）没有，以及真多租户仍要一租户一容器。本节 §1/§2 是它的展开。
 - **[scale.md](scale.md) 的结论（路线 A 优先）仍然成立**，且本文 §2 把"共享 agent 服务多人"具体化：资源共用（§2.1）、agent 级单槽参数的形状（§2.2）、全局计量（§2.3）、少数广播事件（§2.4）、账户体系缺失（§2.5）。
 - 本文只描述现状，不承诺路线；真多租户的改造清单以 `scale.md` §4 与 §5 路线 B 为准。
 
