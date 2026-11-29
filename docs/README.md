@@ -24,6 +24,7 @@ agents perceive and act on your computer.
 | [Computer Use](computer-use.md) | The run engine end to end: approval gates, cost policy, vision, persistence, replay, record/play (Chinese) |
 | [Protocol](protocol.md) | WebSocket RPC + ACP protocol surface |
 | [Security Configuration](security-config.md) | Auth, rate limiting, CORS/CSP, device pairing |
+| [Multi-User & Agent Binding](multi-user.md) | What concurrent multi-user an agent-bound gateway supports today, and what it does not (Chinese) |
 | [Secret Storage](secret-storage.md) | Sensitive-info inventory + keyring/file storage design |
 | [Self-Upgrade](self-upgrade.md) | In-place upgrade flow |
 | [State Snapshot](state-snapshot.md) | State capture / restore |
