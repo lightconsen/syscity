@@ -1,0 +1,139 @@
+//! Computer session — the perceive → act → verify step, shared by the
+//! production `computer` tool and the [`ComputerUseLoop`] orchestrator.
+//!
+//! [`ComputerUseLoop`]: crate::computer::use_loop::ComputerUseLoop
+//!
+//! The loop used to be the only place where three-state verification,
+//! consecutive-failure accounting, auto-rollback and reflection lived, and
+//! nothing in production ever constructed one — the `computer` tool did its
+//! own ad-hoc before/after diff and printed the result as free text. This
+//! session is that logic, factored out so both callers run the same code:
+//!
+//! - **three-state verification** — `Verified` / `Failed` / `Unverifiable`;
+//!   a check that could not run moves neither counter
+//! - **effect + escalation** — what was established, and which rung to try
+//!   next (`px` → `foreground` → `page`)
+//! - **auto-rollback** — once, at the configured consecutive-failure
+//!   threshold
+//! - **reflection** — a rule-based root cause for the failure, so the caller
+//!   can act on it instead of retrying blindly
+//! - **settling** — poll the screen until it stops changing, reusing the
+//!   capture verification needs, instead of sleeping a fixed 250 ms
+//! - **pinned notes** — session-scoped key/value memory, because a value read
+//!   at step 30 is gone by step 300
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::sync::Mutex;
+
+use crate::computer::budget::StepBudget;
+use crate::computer::display::CoordinateSpace;
+use crate::computer::element_index::SnapshotCache;
+use crate::computer::page::{PageAction, PageActor, PageTarget};
+use crate::computer::reflection::{FailureAnalysis, ReflectionEngine};
+use crate::computer::rollback::RollbackManager;
+use crate::computer::sensitive_ui::{scan_sensitive, SensitiveUiFinding};
+use crate::computer::use_loop::StepVerification;
+use crate::computer::verification::{VerificationConfig, VerificationCriteria, VerificationEngine};
+use crate::computer::vision::{
+    action_changes_geometry, is_screen_mutating_action, pixel_diff, ScreenDiff, ScreenState,
+};
+use crate::computer::{
+    ActionEffect, ActionResult, ActionTarget, ClickTarget, ComputerAdapter, ComputerError,
+    DeliveryMode, DesktopAction, Escalation, Rect, Rung, Screenshot, UiElement,
+};
+
+mod account;
+mod core;
+mod helpers;
+mod ladder;
+mod read_back;
+mod scope;
+mod step;
+mod types;
+mod verify;
+
+#[cfg(test)]
+mod tests;
+
+pub use account::score_evidence;
+// `judge_read_back`, `READ_BACK_TIMEOUT` and the OCR read-back itself only
+// exist with the `vision` feature; a bare re-export of a gated item is an
+// unresolved import in a `--no-default-features` build (the Windows cross
+// check), so the gate has to be restated here.
+#[cfg(feature = "vision")]
+pub(crate) use helpers::judge_read_back;
+pub(crate) use helpers::{typed_value_hint, EffectHint};
+pub use types::render_notes;
+#[cfg(feature = "vision")]
+pub use types::READ_BACK_TIMEOUT;
+pub use types::{PinnedNote, ReadBack, SessionConfig, SettleConfig, StepOutcome};
+
+// The shared free helpers are used from several submodules; one
+// re-export keeps each of them a plain `use super::*` away.
+pub(super) use helpers::*;
+
+/// A step refused because the platform's hit test found something else at
+/// the point the action would land on.
+struct OcclusionRefusal {
+    result: ActionResult,
+    evidence: crate::computer::ActionEvidence,
+}
+
+/// Mutable per-session state.
+#[derive(Debug, Default)]
+struct SessionState {
+    step: usize,
+    consecutive_failures: usize,
+    last_verification: Option<StepVerification>,
+    last_error: Option<String>,
+    rollback_triggered: bool,
+    notes: Vec<PinnedNote>,
+    sensitive: Vec<SensitiveUiFinding>,
+    snapshot_counts: Vec<usize>,
+    /// Pixel → point mapping of the most recent screenshot the session took.
+    coordinate_space: Option<CoordinateSpace>,
+    /// Where a `hover` probe left the pointer, when it is still there.
+    pointer_on_probe: Option<ProbeRest>,
+}
+
+/// The control a `hover` probe left the pointer resting on.
+#[derive(Debug, Clone, Copy)]
+struct ProbeRest {
+    /// The control's bounds, when the platform published them.
+    ///
+    /// `None` still parks the pointer — the corner of the screen is outside a
+    /// control whose geometry nobody could read, too — it just cannot *prove*
+    /// the point is off the control before moving there.
+    bounds: Option<Rect>,
+}
+
+/// How long the pointer's move off a probe gets before the step's own actions
+/// begin.
+///
+/// Long enough for a tooltip's dismiss animation — a fade is typically 100–200
+/// ms, and a capture taken mid-fade records the dismissing tooltip as a change
+/// of its own, outside the action's aim, turning that action's verdict from
+/// `Failed` into `Unverifiable`. Short enough that it is not the dominant cost
+/// of a step whose budget is usually measured in seconds.
+const PARK_SETTLE_MS: u64 = 200;
+
+/// The verification / rollback / memory layer for desktop actions.
+pub struct ComputerSession {
+    adapter: Arc<dyn ComputerAdapter>,
+    verifier: VerificationEngine,
+    reflection: ReflectionEngine,
+    rollback_manager: Option<Arc<Mutex<RollbackManager>>>,
+    config: SessionConfig,
+    state: Mutex<SessionState>,
+    snapshots: SnapshotCache,
+    /// The page side of the ladder, when this session may land in a web page.
+    page: Option<PageBinding>,
+}
+
+/// A page actor and the conversation whose tab it may act on.
+struct PageBinding {
+    actor: Arc<dyn PageActor>,
+    owner: String,
+}
