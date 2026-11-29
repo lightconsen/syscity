@@ -74,7 +74,10 @@ ignore = [
     # 0.38.2 (3.53.2) carries the fix. sqlx `main` already allows <0.40.0;
     # remove this waiver when the next sqlx release lands.
     { id = "RUSTSEC-2026-0459", reason = "bundled SQLite 3.46.0 via libsqlite3-sys 0.30.1; local-only memory exposure needing a writer inside our own data dir, and the patched 0.39 (SQLite 3.54.0) is unreachable because sqlx-sqlite 0.9.0 pins <0.38.0 while every 0.3x release bundles a pre-3.54 SQLite" },
-    { id = "RUSTSEC-2026-0387", reason = "timing variability in crypto-bigint, reached only through jsonwebtoken's public-key signature verification (and a test-only RSA key generator); no released jsonwebtoken uses the patched 0.7.6 line yet" },
+    # RUSTSEC-2026-0387 (crypto-bigint 0.5.5 timing variability) is no longer
+    # waived: jsonwebtoken 12 moves p256/elliptic-curve to the 0.14 line, which
+    # uses crypto-bigint 0.7 (>= 0.7.6, the patched range). Re-checked
+    # 2026-11-30.
 ]
 
 [licenses]

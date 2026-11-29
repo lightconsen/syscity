@@ -194,7 +194,7 @@ subtle = "2.5"
 # v11 needs a crypto provider chosen explicitly. `rust_crypto` rather than
 # `aws_lc_rs`: the rest of this tree already verifies with RustCrypto
 # (`rsa`, `sha2`, `hmac`), and the other provider binds a C library.
-jsonwebtoken = { version = "11", optional = true, features = ["rust_crypto"] }
+jsonwebtoken = { version = "12", optional = true, features = ["rust_crypto"] }
 
 # TUI code-block syntax highlighting.
 #
@@ -453,7 +453,7 @@ hex = "0.4"
 rsa = "0.9"
 # Signing that token with the same crate the library verifies with, so the e2e
 # exercises the real construction rather than a hand-rolled one.
-jsonwebtoken = { version = "11", features = ["rust_crypto"] }
+jsonwebtoken = { version = "12", features = ["rust_crypto"] }
 
 # Concurrency control for tests
 serial_test = "3.0"

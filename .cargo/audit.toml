@@ -37,20 +37,12 @@ ignore = [
     # CPU — subtraction, zero counting, division, Montgomery multiplication,
     # and `UintRef` equality.
     #
-    # Reached only through `jsonwebtoken` -> `p256` -> `elliptic-curve` ->
-    # `crypto-bigint 0.5.5`. The runtime path (the `teams` and `googlechat`
-    # channels) only *verifies* inbound bearer tokens: the key set is public
-    # data and every operation against it is a signature check on public
-    # input. The private-key side (`rsa`) is a dev-dependency used to mint a
-    # token against a mock JWKS. So the same reasoning as RUSTSEC-2023-0071
-    # applies — nothing here holds a secret the timing could leak.
-    #
-    # patched = ">= 0.7.6", but nothing in the chain reaches it yet:
-    # `jsonwebtoken 11.1.0` is the latest release and still pins
-    # `elliptic-curve 0.13` / `p256 0.13`, which are compiled against
-    # crypto-bigint 0.5. Drop this waiver once `p256 0.14` lands in
-    # jsonwebtoken (or if anything here ever signs with a private key).
-    "RUSTSEC-2026-0387",
+    # No longer waived: jsonwebtoken 12 moves p256/elliptic-curve to the 0.14
+    # line, which compiles against crypto-bigint 0.7 (already >= 0.7.6), and
+    # the old 0.5.5 copy left the tree with it. Re-checked 2026-11-30.
+    # (Historical note: it was reached via jsonwebtoken 11 -> p256 0.13 ->
+    # elliptic-curve 0.13 -> crypto-bigint 0.5.5, and the runtime path only
+    # *verified* inbound bearer tokens against a public key set.)
 
     # libsqlite3-sys 0.30.1 (RUSTSEC-2026-0459, 2026-10-30): SQLite before
     # 3.54.0 can return uninitialized page-cache memory when a database is
