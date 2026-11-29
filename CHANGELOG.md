@@ -11,6 +11,56 @@ if no section matches, the release falls back to auto-generated notes.
 
 ## [Unreleased]
 
+## [0.3.24] - 2026-11-29
+
+### Added
+
+- **Agent access tokens.** `[security.agent_tokens.<label>]` is one credential
+  bound to one `(principal, agent_id)`: a team member's Desktop authenticates as
+  a real user id instead of collapsing into `shared`, and the connection is
+  confined to its agent. Defaults are `chat` + `read` + `write` (write is what
+  `sessions.create` needs); the `agent_id` is mandatory, and a closed method
+  surface refuses every deployment-wide write before a scope is consulted.
+  Shared agents — ones no `allowed_users` and no token claims — stay reachable,
+  so a member can still talk to the team secretary. The token is best supplied
+  as `SYSCITY_AGENT_TOKEN_<LABEL>` so it never lands in the file.
+- **Per-agent routing, authorization and cost controls.** `[agent_overrides.<id>]`
+  gained `allowed_users` (who may reach the agent at all — checked at every
+  routing step, not just the first), `allowed_tools`, `permissions`,
+  `daily_limit_cents` and `hourly_action_limit`, plus
+  `[channels.<name>.users]` for per-user agent routing on a shared channel.
+- **Per-user memory and per-user isolation on the wire.** `USER.md`, `MEMORY.md`
+  and dated memory fragments live under `users/<user_id>/`; sessions carry an
+  owner, `sessions.list` narrows to the caller, and every handler that takes a
+  session id refuses one that is not the caller's. Routing dispatch is now
+  concurrent per conversation rather than serial.
+- **Human-in-the-loop prompts reach chat and can be answered there**, not only
+  through the approval queue.
+- **Syscity Desktop can connect to a remote gateway on first launch**, over
+  TLS, with "Save & restart" applying a connection change immediately and an
+  impossible config (empty host, pasted URL, port 0) refused before it is
+  written.
+
+### Fixed
+
+- **`syscity agent switch` now actually changes where messages go.** It used to
+  write the default into a resolver nothing on the routing path read.
+- **A refused debounced message no longer vanishes**, and channel instance
+  names now reach routing.
+- **The desktop Connection form's fields are labelled**, and the UI test
+  fixtures no longer inherit the developer's provider credentials — a fake key
+  is built at runtime instead.
+- **The fake provider no longer hands the cache classifier a scripted turn**,
+  which had been consuming step 0 and leaving the real turn with nothing.
+
+### Security
+
+- **`glob` 11 → 14 and `minimatch` 10 → 11 in the web workspace**, past
+  GHSA-3g3m-2fjr-6pw4 and GHSA-g3hv-75wg-m249. Both are build-time only and
+  neither is reachable by a normal update (`workbox-build` declares `glob: ^11`),
+  so the fix is a pnpm override. Verified behaviour-neutral: the built
+  `dist/sw.js` and the entry bundle are byte-identical under glob 11 and 14.
+
 ### Added
 
 - **A team member's agent token can reach shared agents, and open sessions.**
