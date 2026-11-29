@@ -1,0 +1,463 @@
+//! The step: one action, its escalation ladder, and what it established.
+
+use super::*;
+
+impl ComputerSession {
+    // ── The step ──────────────────────────────────────────────────────────
+
+    /// Execute one action and establish what it did.
+    ///
+    /// Click-like actions on an element walk the ladder
+    /// `ax_action → pixel → keyboard`: each rung is attempted only while the
+    /// previous one is *observed* to have had no effect. Escalation is
+    /// evidence-driven, not retry-driven — a rung we could not check does not
+    /// hand off to the next, because a blind second click is how a UI ends up
+    /// in a state nobody intended.
+    pub async fn execute(&self, action: DesktopAction) -> crate::computer::Result<StepOutcome> {
+        self.execute_with_budget(action, None).await
+    }
+
+    /// Execute one action in a batch, deciding whether to look afterwards.
+    ///
+    /// `look_after` is the batch's whole point. A batch is several actions a
+    /// person would take off one glance (`click → type → Tab → type`), and the
+    /// cost being removed is the settle-and-capture between them. So every
+    /// action but the last runs *unobserved*: it is dispatched, its failure is
+    /// still an error, and it is still accounted — but there is no post-action
+    /// capture and no pixel diff, because the diff would be paid for and then
+    /// thrown away by the next action in the same batch.
+    ///
+    /// The last action is observed exactly as [`Self::execute`] would, so the
+    /// step that follows the batch sees where the batch actually ended up.
+    ///
+    /// One thing an unobserved action keeps is the *refusal* checks: the app
+    /// boundary, the disabled-target rule and the ladder's own errors all
+    /// still run. What it gives up is the escalation loop's evidence (a diff),
+    /// which means it also gives up escalation — a batched click that silently
+    /// did nothing is not re-tried on another rung, because the next action
+    /// was already planned on top of it and a retry would run it twice. The
+    /// model learns the batch did not land from the last action's frame; a
+    /// mis-landed intermediate action is a reason to batch more conservatively,
+    /// which the prompt says.
+    pub async fn execute_in_batch(
+        &self,
+        action: DesktopAction,
+        look_after: bool,
+    ) -> crate::computer::Result<StepOutcome> {
+        self.execute_with_budget_observed(action, None, look_after)
+            .await
+    }
+
+    /// Execute one action under a budget the caller set for this call.
+    ///
+    /// The tool wraps a step in the same ceiling the tool registry applies to
+    /// the whole call, with a margin, so the step ends by saying it ran out of
+    /// time rather than by being killed mid-sentence from outside. A session
+    /// configured with a `step_budget` still has one; a budget passed here
+    /// overrides it, because it belongs to *this* call.
+    pub async fn execute_with_budget(
+        &self,
+        action: DesktopAction,
+        budget: Option<StepBudget>,
+    ) -> crate::computer::Result<StepOutcome> {
+        self.execute_with_budget_observed(action, budget, true)
+            .await
+    }
+
+    /// The body of [`Self::execute_with_budget`], with the option to skip the
+    /// post-action look.
+    ///
+    /// `observed == false` is the batched case: dispatch and account, but do
+    /// not settle, capture or diff. See [`Self::execute_in_batch`].
+    pub(super) async fn execute_with_budget_observed(
+        &self,
+        action: DesktopAction,
+        budget: Option<StepBudget>,
+        observed: bool,
+    ) -> crate::computer::Result<StepOutcome> {
+        let budget = match budget {
+            Some(budget) => budget,
+            None => self.step_budget(),
+        };
+        let mutating = is_screen_mutating_action(&action);
+        // A baseline is only worth taking when the step will compare against
+        // it. In a batch, only the last action is observed.
+        let watch_screen = mutating && observed;
+
+        // The per-app boundary, checked before anything is captured or
+        // dispatched. It has to come first: a step that refuses because the app
+        // is not on the list must leave no trace of having started, and the
+        // filesystem snapshots below are a side effect.
+        if let Some(reason) = self.app_scope_refusal(&action).await {
+            return Ok(self
+                .refused_outcome(
+                    action,
+                    &reason,
+                    "act only on the apps on the [computer] allow_apps list, or ask the operator \
+                     to add this one — the action was not sent",
+                    0,
+                    &budget,
+                )
+                .await);
+        }
+
+        // Filesystem snapshots, so a step that wrecks something can be undone.
+        let snapshots_taken = self.snapshot_before().await;
+        if snapshots_taken > 0 {
+            self.push_snapshot_count(snapshots_taken).await;
+        }
+
+        let ladder = self.ladder_for(&action).await;
+        let mut tried = Vec::new();
+        let mut last_error: Option<ComputerError> = None;
+        // The rung that was actually dispatched last, for refusal evidence.
+        let mut attempted: Option<Rung> = None;
+
+        // A control that said it is disabled gets a refusal, not a click.
+        // Clicking it anyway means clicking whatever draws on top of it, and
+        // the pixel rung would report success for a press nothing received.
+        if let Some(reason) = self.disabled_target(&action).await {
+            let recovery = "wait for the control to become enabled, or ask the user how to \
+                            proceed";
+            return Ok(self
+                .refused_outcome(action, &reason, recovery, snapshots_taken, &budget)
+                .await);
+        }
+
+        // The probe's tooltip is still on screen. Unless this step is itself a
+        // pointer gesture, park the pointer before dispatching: a `hover`
+        // leaves the pointer where it was put, and everything the probe opened
+        // is drawn into the next capture — which is the frame the *next*
+        // decision is made from. Waiting for the model to remember to move it
+        // away made that discipline a prompt rule; this makes it a fact.
+        let parked_at = self.park_after_hover(&action, &budget).await;
+
+        for (index, rung) in ladder.iter().copied().enumerate() {
+            let last_rung = index + 1 == ladder.len();
+
+            // A rung started with the budget already spent has no time to
+            // dispatch or verify; starting it would be the schedule's
+            // problem, not the desktop's.
+            if budget.is_exhausted() {
+                last_error = Some(ComputerError::BudgetExhausted(format!(
+                    "the step spent its {} ms before rung {rung:?} could run",
+                    budget.total().map(|t| t.as_millis()).unwrap_or_default()
+                )));
+                break;
+            }
+
+            // Baseline for this attempt: one screenshot, and the tree only
+            // when a diff will need it.
+            let screenshot_before = if watch_screen {
+                crate::computer::budget::within(&budget, "the baseline screenshot", async {
+                    self.adapter.screenshot(None).await
+                })
+                .await
+                .ok()
+                .and_then(Result::ok)
+            } else {
+                None
+            };
+            let tree_before = if watch_screen {
+                crate::computer::budget::within(&budget, "the baseline tree read", async {
+                    self.adapter.read_ui_tree(None).await
+                })
+                .await
+                .ok()
+                .and_then(Result::ok)
+            } else {
+                None
+            };
+            // Every capture the session takes names a coordinate space the
+            // caller may quote back in a later action.
+            if let Some(screenshot) = screenshot_before.as_ref() {
+                self.note_space_for(screenshot).await;
+            }
+
+            attempted = Some(rung);
+
+            // The pixel rung aims at a point, and a point is not an element:
+            // a dialog, a notification, or another window can be drawn over
+            // it. Ask the platform what would actually receive the event
+            // first. Only a positive "something else is there" refuses; an
+            // unanswered hit test is not clearance, but it is not a refusal
+            // either, and must not block an action nobody could check.
+            if rung == Rung::Pixel {
+                if let Some(refusal) = self.occluded_target(&action).await {
+                    let (rolled_back, reflection) = self
+                        .account(
+                            &action,
+                            &refusal.result,
+                            StepVerification::Unverifiable,
+                            ActionEffect::Refused,
+                        )
+                        .await;
+                    let mut outcome = StepOutcome {
+                        action,
+                        result: refusal.result,
+                        verification: StepVerification::Unverifiable,
+                        evidence: Some(refusal.evidence),
+                        state_after: None,
+                        screenshot_before: None,
+                        diff: None,
+                        sensitive_before: Vec::new(),
+                        sensitive_after: self.sensitive_findings().await,
+                        sensitive_target: false,
+                        reflection,
+                        snapshots_taken,
+                        rolled_back,
+                        settle_ms: None,
+                        budget: Some(budget.summary()),
+                    };
+                    if let Some(evidence) = outcome.evidence.as_mut() {
+                        evidence.tried = tried;
+                    }
+                    return Ok(outcome);
+                }
+            }
+
+            // The boundary, again, for the rungs that deliver to a point or a
+            // focus rather than to an element. An action that named an allowed
+            // app passed the pre-dispatch check, but the pixel and keyboard
+            // rungs are fallbacks that run *after* another rung had no effect
+            // — the moment a covering window or a different frontmost app
+            // decides who receives the event. Asking here is what keeps "may
+            // act on Safari" from typing into whatever happens to be in front
+            // when the accessibility rung answers "no effect".
+            if let Some(reason) = self.rung_border_refusal(&action, rung).await {
+                let (rolled_back, reflection) = self
+                    .account(
+                        &action,
+                        &ActionResult::error(format!("refused: {reason}")),
+                        StepVerification::Unverifiable,
+                        ActionEffect::Refused,
+                    )
+                    .await;
+                let mut evidence =
+                    crate::computer::ActionEvidence::new(rung, ActionEffect::Refused)
+                        .with_delivery(crate::computer::DeliveryDisposition::NotDelivered)
+                        .with_recovery(reason.clone())
+                        .with_tried(tried.clone());
+                evidence.escalation = None;
+                return Ok(StepOutcome {
+                    action,
+                    result: ActionResult::error(format!("refused: {reason}")),
+                    verification: StepVerification::Unverifiable,
+                    evidence: Some(evidence),
+                    state_after: None,
+                    screenshot_before: None,
+                    diff: None,
+                    sensitive_before: Vec::new(),
+                    sensitive_after: self.sensitive_findings().await,
+                    sensitive_target: false,
+                    reflection,
+                    snapshots_taken,
+                    rolled_back,
+                    settle_ms: None,
+                    budget: Some(budget.summary()),
+                });
+            }
+
+            let result = match self.dispatch(&action, rung, &budget).await {
+                Ok(result) => result,
+                Err(e) => {
+                    // A rung that could not run is not a failed action: the
+                    // next rung is exactly the answer.
+                    tracing::info!("rung {:?} unavailable: {}", rung, e);
+                    // Background delivery was asked for and the platform said
+                    // no. Escalating would deliver the same action in the
+                    // foreground — the one thing that must not happen here.
+                    let terminal = matches!(e, ComputerError::BackgroundInputUnavailable(_));
+                    last_error = Some(e);
+                    if terminal {
+                        break;
+                    }
+                    // The keyboard rung presses keys into whatever holds
+                    // focus; it is a fallback for a click that ran but had no
+                    // effect. After a pixel rung that never ran, a stray
+                    // Return would land in some other window — stop instead.
+                    if rung == Rung::Pixel {
+                        break;
+                    }
+                    continue;
+                }
+            };
+            let mut result = result;
+            self.note_space_from_result(&result).await;
+            self.note_pointer_rest(&action, &result).await;
+            // A park that ran before this step is part of what happened to
+            // the screen, so it travels in the result's structured data
+            // rather than only in the log — a caller replaying the session
+            // can see the pointer was moved on purpose.
+            if let Some(point) = parked_at {
+                let data = result.data.get_or_insert_with(|| serde_json::json!({}));
+                if let Some(obj) = data.as_object_mut() {
+                    obj.insert(
+                        "pointer_parked".to_string(),
+                        serde_json::json!({ "x": point.x, "y": point.y }),
+                    );
+                }
+            }
+            let mut driver_evidence = result.evidence.clone().unwrap_or_else(|| {
+                crate::computer::ActionEvidence::new(rung, ActionEffect::Unverifiable)
+            });
+            driver_evidence.tried = tried.clone();
+            result.evidence = Some(driver_evidence.clone());
+
+            // Settle, then capture the state verification compares against.
+            let settle_start = std::time::Instant::now();
+            let state_after = if watch_screen {
+                self.settle_and_capture(screenshot_before.as_ref(), &budget)
+                    .await
+            } else {
+                None
+            };
+            // How long the screen took to stop changing is evidence about the
+            // action: a step that settled instantly did nothing observable.
+            let settle_ms = state_after
+                .is_some()
+                .then(|| settle_start.elapsed().as_millis() as u64);
+
+            // An unobserved action has nothing to verify against: no
+            // baseline, no frame after, no tree. Saying `Unverifiable` is the
+            // honest answer — the batch's last action is what gets observed.
+            let (verification, diff, hint) = if self.config.verify && observed {
+                self.verify_step(
+                    &action,
+                    &result,
+                    tree_before.as_deref(),
+                    screenshot_before.as_ref(),
+                    state_after.as_ref().map(|s| &s.screenshot),
+                    state_after.as_ref(),
+                )
+                .await?
+            } else {
+                (StepVerification::Unverifiable, None, None)
+            };
+
+            let mut evidence = score_evidence(verification, Some(&driver_evidence));
+            // A tree-derived verdict outranks the pixel verdict: the screen
+            // changed, but the field says only half the text arrived.
+            if let Some(hint) = hint {
+                evidence.effect = hint.effect;
+                evidence.escalation = None;
+                evidence.recovery = hint.recovery;
+            }
+
+            let keep_going = !last_rung && matches!(evidence.effect, ActionEffect::SuspectedNoop);
+
+            if keep_going {
+                tracing::info!("{} had no visible effect; escalating", evidence.summary());
+                tried.push(rung);
+                continue;
+            }
+
+            // Both senses of the screen travel with the result: the tree for
+            // structure, the screenshot for what the tree cannot describe.
+            // Either alone is the failure mode this pairs away.
+            if result.screenshot_after.is_none() {
+                if let Some(state) = state_after.as_ref() {
+                    result.screenshot_after = Some(state.screenshot.clone());
+                }
+            }
+
+            let sensitive_before = tree_before
+                .as_deref()
+                .map(scan_sensitive)
+                .unwrap_or_default();
+            let sensitive_after = state_after
+                .as_ref()
+                .map(|state| scan_sensitive(&state.ui_tree))
+                .unwrap_or_default();
+            let sensitive_target = self.target_is_sensitive(&action, &sensitive_before).await;
+            self.record_sensitive(sensitive_after.clone()).await;
+
+            result.evidence = Some(evidence.clone());
+            let (rolled_back, reflection) = self
+                .account(&action, &result, verification, evidence.effect)
+                .await;
+
+            return Ok(StepOutcome {
+                action,
+                result,
+                verification,
+                evidence: Some(evidence),
+                state_after,
+                // The baseline this rung was verified against: the last rung
+                // that actually ran owns it.
+                screenshot_before,
+                diff,
+                sensitive_before,
+                sensitive_after,
+                sensitive_target,
+                reflection,
+                snapshots_taken,
+                rolled_back,
+                settle_ms,
+                budget: Some(budget.summary()),
+            });
+        }
+
+        let error = last_error.unwrap_or_else(|| {
+            ComputerError::ToolFailed("no action rung could be executed".to_string())
+        });
+
+        // Every rung failed before delivering anything. When the reason is one
+        // the caller can act on — a stale id, a missing permission — say so as
+        // a refusal: the same request will be refused the same way, so the
+        // model needs to change something, not retry.
+        if let Some(recovery) = refusal_recovery(&error) {
+            let mut evidence = crate::computer::ActionEvidence::new(
+                attempted.unwrap_or(Rung::Pixel),
+                ActionEffect::Refused,
+            )
+            .with_delivery(crate::computer::DeliveryDisposition::NotDelivered)
+            .with_recovery(recovery.to_string())
+            .with_tried(tried);
+            evidence.escalation = None;
+            let message = format!("refused: {error} — {recovery}");
+            let result = ActionResult::error(message);
+            // Nothing was delivered, so nothing was verified — but nothing
+            // failed either. Recording a refusal as a verification failure
+            // makes three refusals in a row roll back work that may be fine.
+            let verification = StepVerification::Unverifiable;
+            let (rolled_back, reflection) = self
+                .account(&action, &result, verification, ActionEffect::Refused)
+                .await;
+            return Ok(StepOutcome {
+                action,
+                result,
+                verification,
+                evidence: Some(evidence),
+                state_after: None,
+                screenshot_before: None,
+                diff: None,
+                sensitive_before: Vec::new(),
+                sensitive_after: self.sensitive_findings().await,
+                sensitive_target: false,
+                reflection,
+                snapshots_taken,
+                rolled_back,
+                settle_ms: None,
+                budget: Some(budget.summary()),
+            });
+        }
+
+        // No rung could run, and none of them was a refusal: the ladder
+        // failed for a reason retrying might fix (a timeout, a tool failure).
+        // The evidence still travels — which rungs were tried, which was
+        // last — because "nothing worked" without "what was tried" is what
+        // makes a failure unactionable.
+        let mut evidence = crate::computer::ActionEvidence::new(
+            attempted.unwrap_or(Rung::Pixel),
+            ActionEffect::Refused,
+        )
+        .with_delivery(crate::computer::DeliveryDisposition::NotDelivered)
+        .with_tried(tried);
+        evidence.escalation = None;
+        Err(ComputerError::NoRung {
+            error: error.to_string(),
+            evidence: Box::new(evidence),
+        })
+    }
+}

@@ -1,0 +1,220 @@
+//! Failure accounting: counters, auto-rollback, reflection, and the refusal
+//! outcome shared by every pre-dispatch boundary.
+
+use super::*;
+
+impl ComputerSession {
+    /// Record an action that failed before it could be verified.
+    ///
+    /// Returns the new consecutive-failure count.
+    pub async fn record_error(&self, message: &str) -> usize {
+        let mut state = self.state.lock().await;
+        state.step += 1;
+        state.consecutive_failures += 1;
+        state.last_verification = Some(StepVerification::Failed);
+        state.last_error = Some(message.to_string());
+        state.consecutive_failures
+    }
+
+    /// A refusal, as a step: nothing delivered, nothing failed.
+    ///
+    /// One constructor for every pre-dispatch refusal, so "the boundary said
+    /// no" looks the same in the result, in the evidence and in the run
+    /// timeline whichever boundary it was — a disabled control, an app that is
+    /// not on the list. It counts through [`account`](Self::account) with
+    /// `Refused`, which is what keeps it out of the auto-rollback threshold.
+    pub(super) async fn refused_outcome(
+        &self,
+        action: DesktopAction,
+        reason: &str,
+        recovery: &str,
+        snapshots_taken: usize,
+        budget: &StepBudget,
+    ) -> StepOutcome {
+        let mut evidence =
+            crate::computer::ActionEvidence::new(Rung::AxAction, ActionEffect::Refused)
+                .with_delivery(crate::computer::DeliveryDisposition::NotDelivered)
+                .with_recovery(recovery.to_string());
+        evidence.escalation = None;
+        let result = ActionResult::error(format!("refused: {reason} — {recovery}"));
+        // Nothing was delivered, so nothing failed either; a refusal must not
+        // count toward the auto-rollback threshold.
+        let verification = StepVerification::Unverifiable;
+        let (rolled_back, reflection) = self
+            .account(&action, &result, verification, ActionEffect::Refused)
+            .await;
+        StepOutcome {
+            action,
+            result,
+            verification,
+            evidence: Some(evidence),
+            state_after: None,
+            screenshot_before: None,
+            diff: None,
+            sensitive_before: Vec::new(),
+            sensitive_after: self.sensitive_findings().await,
+            sensitive_target: false,
+            reflection,
+            snapshots_taken,
+            rolled_back,
+            settle_ms: None,
+            budget: Some(budget.summary()),
+        }
+    }
+
+    /// Update failure counters, trigger auto-rollback, and reflect.
+    pub(super) async fn account(
+        &self,
+        action: &DesktopAction,
+        result: &ActionResult,
+        verification: StepVerification,
+        effect: ActionEffect,
+    ) -> (bool, Option<FailureAnalysis>) {
+        let mut reflection = None;
+        let mut rolled_back = false;
+
+        let (failures, attempt) = {
+            let mut state = self.state.lock().await;
+            state.step += 1;
+            state.last_verification = Some(verification);
+            match verification {
+                StepVerification::Verified => {
+                    state.consecutive_failures = 0;
+                    state.rollback_triggered = false;
+                    state.last_error = None;
+                }
+                StepVerification::Failed => {
+                    state.consecutive_failures += 1;
+                    state.last_error = Some(format!("verified failed ({})", effect.as_str()));
+                }
+                // Move no counter: counting it as a failure would roll back
+                // work that may be fine; counting it as a success would reset
+                // failures that were real.
+                StepVerification::Unverifiable => {}
+            }
+            (state.consecutive_failures, state.consecutive_failures as u32)
+        };
+
+        if verification == StepVerification::Failed {
+            let analysis = self.reflection.analyze_failure(
+                &VerificationCriteria::Success,
+                action,
+                result,
+                attempt,
+            );
+            reflection = Some(analysis);
+
+            let should_rollback = {
+                let mut state = self.state.lock().await;
+                if failures >= self.config.auto_rollback_threshold && !state.rollback_triggered {
+                    state.rollback_triggered = true;
+                    true
+                } else {
+                    false
+                }
+            };
+            if should_rollback {
+                tracing::warn!("auto-rollback after {} consecutive failures", failures);
+                if let Some(ref mgr) = self.rollback_manager {
+                    let mut mgr = mgr.lock().await;
+                    match mgr.rollback().await {
+                        Ok(()) => {
+                            rolled_back = true;
+                            tracing::info!("auto-rollback completed");
+                        }
+                        Err(e) => tracing::error!("auto-rollback failed: {}", e),
+                    }
+                }
+            }
+        }
+
+        (rolled_back, reflection)
+    }
+}
+
+/// Combine what the screen showed with what the driver established.
+///
+/// The driver's `Confirmed` survives only when nothing contradicted it — a
+/// failed diff means the action was delivered but had no visible effect, which
+/// is `SuspectedNoop`, not `Confirmed`. And "the platform accepted the call"
+/// is not `Confirmed` at all: a driver that reached the element but could not
+/// observe what happened there says `DeliveredUnverified`, and the effect
+/// stays `Unverifiable`. Nothing in this function may promote an unobserved
+/// effect to a confirmed one.
+pub fn score_evidence(
+    verification: StepVerification,
+    driver: Option<&crate::computer::ActionEvidence>,
+) -> crate::computer::ActionEvidence {
+    let rung = driver.map(|d| d.rung).unwrap_or(Rung::Pixel);
+    let tried = driver.map(|d| d.tried.clone()).unwrap_or_default();
+    let driver_effect = driver.map(|d| d.effect);
+    let driver_delivery = driver.map(|d| d.delivery).unwrap_or_default();
+
+    let effect = match verification {
+        StepVerification::Verified => ActionEffect::Confirmed,
+        StepVerification::Failed => match driver_effect {
+            // The driver knows something the pixels do not: the action was
+            // delivered and partly took, or never ran at all.
+            Some(ActionEffect::Partial) => ActionEffect::Partial,
+            Some(ActionEffect::Refused) => ActionEffect::Refused,
+            _ => ActionEffect::SuspectedNoop,
+        },
+        StepVerification::Unverifiable => match driver_effect {
+            // A driver that claims `Confirmed` without having observed the
+            // effect is reporting a successful *call*, not a result. If it
+            // also admitted it could not verify (`DeliveredUnverified`), the
+            // honest effect is `Unverifiable`; keeping its `Confirmed` here is
+            // how an ax rung that silently did nothing reads as done.
+            Some(ActionEffect::Confirmed)
+                if driver_delivery == crate::computer::DeliveryDisposition::DeliveredUnverified =>
+            {
+                ActionEffect::Unverifiable
+            }
+            Some(ActionEffect::Confirmed) => ActionEffect::Confirmed,
+            Some(ActionEffect::Partial) => ActionEffect::Partial,
+            Some(ActionEffect::Refused) => ActionEffect::Refused,
+            _ => ActionEffect::Unverifiable,
+        },
+    };
+
+    // The delivery disposition follows the final effect: an effect that was
+    // observed is a delivery that was verified, whatever the driver thought.
+    let delivery = match effect {
+        ActionEffect::Confirmed => crate::computer::DeliveryDisposition::DeliveredVerified,
+        ActionEffect::Refused => crate::computer::DeliveryDisposition::NotDelivered,
+        ActionEffect::SuspectedNoop | ActionEffect::Partial => {
+            if driver_delivery == crate::computer::DeliveryDisposition::NotDelivered {
+                crate::computer::DeliveryDisposition::NotDelivered
+            } else {
+                crate::computer::DeliveryDisposition::DeliveredUnverified
+            }
+        }
+        ActionEffect::Unverifiable => driver_delivery,
+    };
+
+    let escalation = match (effect, rung) {
+        // Partial and Refused never escalate: one already changed the screen,
+        // the other never ran; another rung either doubles or repeats.
+        (ActionEffect::Confirmed | ActionEffect::Partial | ActionEffect::Refused, _) => None,
+        (ActionEffect::SuspectedNoop, Rung::AxAction) => Some(Escalation::Px),
+        (ActionEffect::SuspectedNoop, Rung::Pixel) => Some(Escalation::Foreground),
+        (ActionEffect::SuspectedNoop, Rung::Keyboard) => Some(Escalation::Page),
+        // The page is the last rung there is.
+        (ActionEffect::SuspectedNoop, Rung::Page) => None,
+        // A pixel click we could not check may simply have gone to a window
+        // that was not frontmost.
+        (ActionEffect::Unverifiable, Rung::Pixel) => Some(Escalation::Foreground),
+        (ActionEffect::Unverifiable, _) => None,
+    };
+
+    crate::computer::ActionEvidence {
+        rung,
+        effect,
+        delivery,
+        retry: delivery.retry(),
+        escalation,
+        tried,
+        recovery: driver.and_then(|d| d.recovery.clone()),
+        occluder: driver.and_then(|d| d.occluder.clone()),
+    }
+}

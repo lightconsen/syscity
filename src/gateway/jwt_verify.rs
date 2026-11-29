@@ -393,12 +393,12 @@ mod tests {
         });
         let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256);
         header.kid = Some(KID.to_string());
-        let forged = jsonwebtoken::encode(
-            &header,
-            &claims,
-            &jsonwebtoken::EncodingKey::from_secret(b"the-public-key"),
-        )
-        .expect("mint an HS256 token");
+        // jsonwebtoken 12 rejects an empty HMAC key at construction, so the
+        // key comes back wrapped; the call is expected to succeed here.
+        let hmac_key =
+            jsonwebtoken::EncodingKey::from_secret(b"the-public-key").expect("a non-empty key");
+        let forged =
+            jsonwebtoken::encode(&header, &claims, &hmac_key).expect("mint an HS256 token");
 
         assert!(
             verifier.verify(&forged).await.is_err(),
