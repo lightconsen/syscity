@@ -43,26 +43,53 @@ syscity reload
 > `revision`; `config.set` accepts an optional `base_revision` and rejects
 > stale writes with `REVISION_CONFLICT` (compare-and-swap).
 
-## Deployment model: one principal per gateway
+## Deployment model: authenticated users share one gateway
 
-The gateway serves **one principal per process**. Sessions are not isolated
-between connections: any client that can talk to `/ws` and hold `chat`/`read`
-can list every session, read its history, and act on it by id. There is no
-owner column and no per-object authorization, by design — the supported
-deployments are a single local user, or one gateway instance per tenant (see
-`docs/scale.md`), and a check that is dead code in every supported deployment
-would imply an isolation guarantee nothing exercises.
+The gateway can serve several people at once, each authenticated as their own
+principal. Execution is concurrent per conversation (not globally serial), and a
+session belongs to the person whose history it carries. That ownership is
+enforced, not just a listing convention:
 
-Consequences to plan around:
+- `sessions.user_id` is recorded when a session is created — by
+  `sessions.create`, and implicitly by `chat.send` for a conversation that has
+  no row yet.
+- `sessions.list` narrows to the caller's own rows; a bound client further to
+  its agent's rows plus any shared agent's.
+- Every handler that accepts a `session_id` / `session_ids` — `chat.history`,
+  rename, delete, undo, export and subscribe included — refuses one it does not
+  own, in one place before dispatch
+  (`src/gateway/ws/bound.rs::deny_session_not_owned`). An unowned legacy row is
+  refused to a named principal (fail closed): "never had an owner" cannot be
+  told apart from "the owner was lost", and serving it would be a leak.
 
-- Do **not** serve several people from one instance. Run one gateway (or one
-  container) per tenant, with its own `SYSCITY_HOME`.
-- Treat `/ws` reachability as the security boundary. The `auth_mode` guards,
-  the Origin/Host check on the upgrade, and the connection cap all exist to
-  keep that boundary meaningful — see `docs/modules/tui.md` for the client side.
-- If multi-user sharing is ever needed, it is a design change (owner in the
-  session schema, per-handler authorization, a two-principal test matrix), not
-  a configuration flag.
+Three identities are exempt because they *are* the single-identity deployment:
+`shared` (a `shared_token` connection), `anonymous` (`auth_mode = "none"`) and
+`ws-user` (the local client). They record no owner and see every session, which
+is what a single operator expects. To give people distinct identities, use
+[agent access tokens](#agent-access-tokens), device mode, or Tailscale.
+
+What sharing does **not** isolate (details in
+[multi-user.md](multi-user.md) §2):
+
+- **A shared agent's resources.** Workspace directory, tool set, plugins and
+  MCP connections belong to the agent, not the caller. Give each person their
+  own agent rather than serving several people from one shared agent.
+- **The vector store / knowledge base.** Retrieval is not partitioned by user.
+  Memory *files* are (`users/<user_id>/`), the knowledge base is shared on
+  purpose.
+- **Global counters.** `usage.tokens` / `usage.calls` are per deployment; only
+  `cost_guard` spend is tracked per agent.
+- **Accounts.** There is no account, org, or admin table — "who may do what"
+  comes from the tokens, devices and `allowed_users` in the config.
+
+So multi-user concurrency with per-user agent binding is supported;
+**multi-tenancy is not**: one gateway shares one `SYSCITY_HOME`, with no tenant
+column in its tables. Real isolation is still one gateway (or one container)
+per tenant, each with its own `SYSCITY_HOME` — see [scale.md](scale.md), route A.
+
+Treat `/ws` reachability as the security boundary. The `auth_mode` guards, the
+Origin/Host check on the upgrade, and the connection cap all exist to keep that
+boundary meaningful — see [modules/tui.md](modules/tui.md) for the client side.
 
 ## Authentication modes
 
@@ -131,6 +158,73 @@ Notes:
   use device or Tailscale mode if you need to distinguish users.
 - Token mode **also** accepts already-issued session tokens (e.g. from OAuth
   login), validated via the session store.
+- Token mode **also** accepts agent access tokens — see below.
+
+### Agent access tokens
+
+A `[security.agent_tokens.<label>]` entry is one credential bound to one
+`(principal, agent_id)`. It authenticates as a real user id rather than
+`"shared"`, and the connection is confined to that one agent:
+
+```toml
+[security]
+auth_mode = "token"
+
+[security.agent_tokens.alice]
+agent_id = "secretary"
+principal = ""          # empty = the table label ("alice")
+# scopes default to ["chat", "read", "write"]
+
+[agent_overrides.secretary]
+allowed_users = ["alice"]
+```
+
+- The token itself is best supplied as `SYSCITY_AGENT_TOKEN_ALICE` (the label,
+  upper-cased; `_` may stand for `-`) so it never lands in a file. A `token`
+  key works too.
+- `auth_mode = "none"` with `agent_tokens` present is a startup error: nothing
+  checks a token there, so the table would restrict nobody. An entry with an
+  empty token or `agent_id` is refused for the same reason. Two entries that
+  share a token are refused as well: the matcher compares every entry and
+  keeps the last match, so the binding such a token produces would depend on
+  `HashMap` order — which changes between runs — and the same Desktop would
+  reach a different agent after a restart.
+- The default scopes are `chat`, `read` and `write`. `write` is what
+  `sessions.create` needs, so without it a token holder could not open a
+  session at all; it is safe on this credential because `agent_id` is
+  mandatory and the closed method surface below refuses every deployment-wide
+  write (`config.set`, `agents.update`, `plugins.*`, `computer.run`) before a
+  scope is consulted. Narrow it with `scopes = ["chat", "read"]` if you want
+  a read-and-talk-only token.
+- Enforcement is two-layered: a **closed** method allow-list
+  (`src/gateway/ws/bound.rs`) — a method not listed is refused, so a newly
+  added WS method does not silently become reachable — and a parameter check
+  refusing any `agent_id` / `id` / `session_id` / `session_ids` that names a
+  *personal* agent (one with `allowed_users`) other than its own, or a
+  personal agent's conversation.
+- **Shared agents are reachable.** A *shared* agent is one that neither
+  `allowed_users` nor an agent token claims. Such an agent is open to every
+  bound connection, the same way it is open to everyone else:
+  a team member's Desktop may talk to the shared secretary, open a session
+  with it, and see that session in its list. This is deliberately narrower
+  than "any agent the principal may use" — an agent restricted to
+  `["alice"]` is alice's personal agent, not a shared one, and stays out of
+  a bound connection's sidebar even when its principal is in the list.
+  `agents.list`, `agents.registry`, `workspace.*` and `sessions.list` are
+  narrowed to the bound agent **plus the shared agents** rather than refused,
+  since a client serving one agent still has a use for "its" entries and the
+  ones it may visit. Registry entries other than its own carry
+  `read_only: true`; the shared agent cannot be reconfigured from this
+  connection.
+- `shared_token` remains the operator credential: it sees and drives every
+  agent, and its `default` agent may also use any tokenless agent. An agent
+  token is what you hand somebody whose Desktop should only use their own
+  agent (and the shared ones).
+- Over WebSocket the `connect` handshake answers `bound_agent`, and the ticket
+  exchange (`/api/v1/ws-ticket`) carries the binding, so a ticket is never
+  wider than the token that minted it. The OpenAI-compatible
+  `/v1/chat/completions` (agent mode) likewise answers with the bound agent
+  instead of `default`.
 
 ### Device mode
 
@@ -297,6 +391,7 @@ Relevant variables (applied in `src/daemon.rs`):
 | Variable | Sets |
 |----------|------|
 | `SYSCITY_SECURITY_SHARED_TOKEN` | `security.shared_token` |
+| `SYSCITY_AGENT_TOKEN_<LABEL>` | `security.agent_tokens.<label>.token` — one variable per entry, so no agent credential needs to live in the file |
 | `SYSCITY_API_KEY` + `SYSCITY_BASE_URL` | LLM provider credentials |
 
 For other secrets, config values support `SecretRef` resolution via `env`,

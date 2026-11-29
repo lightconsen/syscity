@@ -92,7 +92,6 @@ pub mod personality;
 pub mod planner;
 pub mod prompt_builder;
 pub mod reflection;
-pub mod route_resolution;
 pub mod session;
 pub mod session_files;
 pub mod session_store;
@@ -130,10 +129,6 @@ pub use personality::{
 pub use planner::PersistedPlan;
 pub use planner::{ActivePlan, ActivePlanView, PlanTaskView, TaskPlan, TaskPlanner};
 pub use prompt_builder::{ConversationPhase, PromptBuilder, PromptContext, TaskType};
-pub use route_resolution::{
-    BindingCache, BindingMode, ConversationScope, ResolvedBinding, RouteResolution, RouteResolver,
-    RouteRule,
-};
 pub use session::{
     AgentInstanceStatus, MultiAgentSession, SessionAgent, SessionManager, SessionMessage,
     SessionStatus, ThreadBinding,
@@ -234,12 +229,18 @@ pub struct Agent {
     /// When set, skills are dynamically filtered based on user message triggers
     /// before being included in the system prompt.
     skill_manager: Option<Arc<RwLock<crate::skills::SkillManager>>>,
-    /// Optional execution controller for pause/resume/step/cancel.
-    /// Set by the ACP before dispatching a command; cleared afterward.
-    execution_controller: Arc<RwLock<Option<Arc<ExecutionController>>>>,
-    /// Optional max tool iteration override.
-    /// Set by the ACP before dispatching a command; cleared afterward.
-    max_tool_iterations_override: Arc<RwLock<Option<usize>>>,
+    /// Per-conversation execution controller for pause/resume/step/cancel.
+    ///
+    /// Keyed by conversation id, not a single slot: one agent serves many
+    /// conversations at once (one per person on a shared gateway), and a
+    /// single slot meant the second turn to start overwrote the first's
+    /// controller — after which `chat.abort` and a steer landed on whichever
+    /// turn happened to write last. The ACP session actor sets the entry
+    /// before dispatching and removes it afterward.
+    execution_controller: Arc<RwLock<HashMap<String, Arc<ExecutionController>>>>,
+    /// Per-conversation max tool iteration override, keyed for the same
+    /// reason: it is a property of the turn that asked for it.
+    max_tool_iterations_override: Arc<RwLock<HashMap<String, usize>>>,
     /// Transcript store for session conversation records.
     transcript_store: Option<Arc<crate::agent::TranscriptStore>>,
     /// Artifact store for session-bound artifacts (code, docs, links).
@@ -476,6 +477,9 @@ mod tests {
             agent_id: None,
             mobile: crate::config::MobileControlConfig::default(),
             reflection_config: None,
+            allowed_tools: Some(vec!["file_read".to_string(), "web_search".to_string()]),
+            permissions: None,
+            owner: None,
         };
         let json = serde_json::to_string(&config).unwrap();
         let restored: AgentConfig = serde_json::from_str(&json).unwrap();
@@ -485,6 +489,13 @@ mod tests {
         assert_eq!(restored.max_concurrent_tools, 3);
         assert_eq!(restored.max_turns, Some(10));
         assert_eq!(restored.compaction_model, Some("claude-haiku".to_string()));
+
+        // The per-agent tool allowlist survives serialization — otherwise a
+        // restart would quietly hand the agent every tool back.
+        assert_eq!(
+            restored.allowed_tools.as_deref(),
+            Some(&["file_read".to_string(), "web_search".to_string()][..])
+        );
 
         // Verify heartbeat roundtrip
         let hb = restored.heartbeat.unwrap();

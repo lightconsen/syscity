@@ -151,7 +151,6 @@ pub async fn make_test_state_parts(
             group_manager: Arc::new(RwLock::new(crate::agent::GroupSessionManager::new())),
             store: None,
             message_buffer: Arc::new(RwLock::new(HashMap::new())),
-            route_resolver: Arc::new(crate::agent::RouteResolver::new("default")),
             cost_guard: crate::agent::CostGuard::new(0, 0),
             repair_state: Arc::new(RepairState::new()),
             acp: Arc::new(AcpControlPlane::new(50)),
@@ -167,6 +166,7 @@ pub async fn make_test_state_parts(
             acp_bridge: None,
             session_channels: Arc::new(RwLock::new(HashMap::new())),
             webhook_sessions: Arc::new(RwLock::new(HashMap::new())),
+            channel_answers: Arc::new(crate::gateway::channel_answers::PendingPrompts::new()),
             #[cfg(any(feature = "teams", feature = "googlechat"))]
             webhook_verifiers: Arc::new(RwLock::new(HashMap::new())),
         },

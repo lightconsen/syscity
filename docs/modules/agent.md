@@ -4,7 +4,6 @@ The central orchestrator that handles conversations, manages context, calls tool
 
 ## Design
 
-- **`route_resolution.rs`** — Determines which agent or subagent handles an incoming message.
 - **`context.rs`** — Builds and maintains the conversation context sent to the LLM. Appends a transient `[state snapshot]` user message (calendar date / weekday / timezone offset) to the tail of every request — it lives only in the request, never in history, so persistence, compaction, and undo are unaffected, and the system-prompt prefix stays byte-stable across threads (provider KV-cache reuse). The exact current time is available via the `time` tool; time is no longer baked into the system prompt.
 - **`budget.rs`** / **`disk_budget.rs`** / **`cost_guard.rs`** — Tracks iteration count, token usage, and disk budget to prevent runaway loops.
 - **`compressor.rs`** — Compresses conversation history when approaching token limits. `compact_with_llm` and `summarize()` snap the cut so the kept tail never starts on a tool result and a `tool_call` is never orphaned from its results (strict providers reject unbalanced sequences).
@@ -84,4 +83,5 @@ pub enum ProgressEvent {
 - Complex task detection heuristic (`is_complex_task`)
 - Two-level model binding with dispatch-time resolution: session pin (SQLite, `sessions.set_model`) → per-agent binding (`agent_models` in config) → global default
 - Per-agent config overrides applied to running agents (`Agent.config` is a copy-on-clone `RwLock` cell snapshotted once per request build, so updates take effect from the next turn)
+- Per-agent ownership (`owner`) recorded by `agents.create` and surfaced by `agents.list` / `agents.registry` — descriptive only; who may *use* an agent is still decided solely by `[agent_overrides.<id>] allowed_users`
 

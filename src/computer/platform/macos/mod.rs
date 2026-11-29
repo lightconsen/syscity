@@ -8,15 +8,13 @@ pub mod notification;
 pub mod permissions;
 pub mod screenshot;
 
+use super::{OsControlScope, PlatformConstraints, PlatformToolSet};
+use crate::tools::Tool;
 pub use accessibility::AccessibilityTool;
 pub use applescript::AppleScriptTool;
 pub use desktop_control::DesktopControlTool;
 pub use notification::NotificationTool;
 pub use screenshot::ScreenshotTool;
-use tracing::{info, warn};
-
-use super::{OsControlScope, PlatformConstraints, PlatformToolSet};
-use crate::tools::Tool;
 
 /// macOS platform tool set — provides GUI automation, accessibility
 /// querying, screenshots, and AppleScript execution for macOS environments.
@@ -77,17 +75,32 @@ impl PlatformToolSet for MacosToolset {
             return false;
         }
 
-        // Check accessibility permissions on first call.
-        if !permissions::has_accessibility_permission() {
-            warn!(
-                "macOS Accessibility permission not granted. Desktop control tools \
-                 (accessibility, click, type) will not work."
-            );
-            info!("{}", permissions::accessibility_permission_guide());
-            // Trigger the system permission dialog once.
-            permissions::trigger_accessibility_prompt();
-            // Still return true because screenshot and basic AppleScript
-            // work without accessibility; only UI-tree tools need it.
+        // The accessibility grant does not decide availability — screenshot and
+        // AppleScript work without it, and this method answers `true` either
+        // way. All the probe buys is a warning and the one-time TCC dialog, and
+        // it shells out to `osascript`, which takes seconds while TCC is
+        // answering. This is on the system-prompt build path, so probing
+        // synchronously blocked a runtime worker for that long *per fresh
+        // conversation*. Run it once, off the caller's thread, and answer now.
+        //
+        // Not under `cfg(test)`: a test run must not shell out to the system
+        // that way (it can raise a permission dialog on a developer's machine).
+        #[cfg(not(test))]
+        {
+            static PROBE: std::sync::Once = std::sync::Once::new();
+            PROBE.call_once(|| {
+                std::thread::spawn(|| {
+                    if !permissions::has_accessibility_permission() {
+                        tracing::warn!(
+                            "macOS Accessibility permission not granted. Desktop control tools \
+                             (accessibility, click, type) will not work."
+                        );
+                        tracing::warn!("{}", permissions::accessibility_permission_guide());
+                        // The dialog stays visible after `osascript` returns.
+                        permissions::trigger_accessibility_prompt();
+                    }
+                });
+            });
         }
 
         true

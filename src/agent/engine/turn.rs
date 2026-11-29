@@ -262,7 +262,7 @@ impl Agent {
         // Safe: from here on, guard.thread is always Some until into_thread().
 
         // Apply ACP max iteration override for existing threads
-        let override_opt = *self.max_tool_iterations_override.read().await;
+        let override_opt = self.max_iterations_for(&conversation_id).await;
         if let Some(max_iter) = override_opt {
             thread.context.set_max_tool_iterations(max_iter);
             info!(
@@ -632,7 +632,7 @@ impl Agent {
         }
 
         // Apply ACP max iteration override for existing threads
-        let override_opt = *self.max_tool_iterations_override.read().await;
+        let override_opt = self.max_iterations_for(&conversation_id).await;
         if let Some(max_iter) = override_opt {
             thread.context.set_max_tool_iterations(max_iter);
             info!(

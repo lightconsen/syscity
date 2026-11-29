@@ -48,8 +48,8 @@ impl Agent {
             cost_guard: None,
             active_skill_trust: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(1)), // Trusted
             skill_manager: None,
-            execution_controller: Arc::new(RwLock::new(None)),
-            max_tool_iterations_override: Arc::new(RwLock::new(None)),
+            execution_controller: Arc::new(RwLock::new(HashMap::new())),
+            max_tool_iterations_override: Arc::new(RwLock::new(HashMap::new())),
             transcript_store: None,
             artifact_store: None,
             disk_budget: None,
@@ -240,6 +240,22 @@ impl Agent {
         // unless `[default_agent] tool_environment` says otherwise.
         for (key, value) in &cfg.tool_environment {
             ctx = ctx.with_environment_var(key.clone(), value.clone());
+        }
+
+        // This agent's own tool allowlist, if the deployment narrowed it. A
+        // delegated child is handed its parent's context below, so the ceiling
+        // follows the tree rather than resetting to "everything" one level
+        // down.
+        if let Some(allowed) = &cfg.allowed_tools {
+            ctx = ctx.with_allowed_tools(allowed.clone());
+        }
+
+        // This agent's own permission narrowing, if the deployment gave it one.
+        // Narrow-only (stricter mode, extra deny/ask), so a delegated child
+        // can only become more restricted by inheriting it — same direction as
+        // the allowlist above.
+        if let Some(perms) = &cfg.permissions {
+            ctx = ctx.with_agent_permissions(perms.clone());
         }
 
         // A delegated child operates inside its delegation tree's shared
@@ -620,8 +636,11 @@ impl Agent {
         // remote adapter), and the prompt's Host Environment section is the
         // model's only statement about which programs exist there.
         let desktop_os = self.computer_adapter.as_ref().and_then(|a| a.target_os());
+        // `user_id` partitions the personal memory files (`USER.md`,
+        // `MEMORY.md`), so two people sharing one agent do not read each
+        // other's profile. The agent's own identity files stay shared.
         let base_prompt = cfg
-            .full_system_prompt_with_personality_for_desktop(desktop_os)
+            .full_system_prompt_with_personality_for_desktop(desktop_os, Some(user_id))
             .await;
 
         // Derive KB collection from agent_id (e.g. "kb-sre")
@@ -816,7 +835,7 @@ impl Agent {
         );
 
         // Apply ACP max iteration override if set
-        let override_opt = *self.max_tool_iterations_override.read().await;
+        let override_opt = self.max_iterations_for(conversation_id).await;
         if let Some(max_iter) = override_opt {
             context.set_max_tool_iterations(max_iter);
             info!(

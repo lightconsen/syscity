@@ -4,6 +4,8 @@
 //! the routed-message worker, and the per-message dispatch logic that fans
 //! `RoutedMessage` into the resolved agent's ACP queue.
 
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use tokio::sync::mpsc;
@@ -32,12 +34,18 @@ pub(crate) async fn process_inbound_entries(
                 break;
             }
             Some(incoming) = rx.recv() => {
-                match state.pipelines.inbound.process(incoming).await {
-                    Some(routed) => {
+                if answer_pending_prompt(&state, &incoming).await {
+                    continue;
+                }
+                match state.pipelines.inbound.process_detailed(incoming).await {
+                    crate::inbound::InboundProcessOutcome::Routed(routed) => {
                         info!("Inbound message routed through pipeline: agent={}", routed.agent_id);
                     }
-                    None => {
-                        info!("Inbound message absorbed by pipeline (debounced or suppressed)");
+                    crate::inbound::InboundProcessOutcome::Denied { agent_id, message } => {
+                        announce_denied(&state, &agent_id, &message).await;
+                    }
+                    other => {
+                        debug!("Inbound message not routed: {other:?}");
                     }
                 }
             }
@@ -47,22 +55,225 @@ pub(crate) async fn process_inbound_entries(
     // Drain any in-flight messages with a bounded timeout.
     let drain_deadline = Duration::from_secs(5);
     while let Ok(Some(incoming)) = timeout(drain_deadline, rx.recv()).await {
-        if state.pipelines.inbound.process(incoming).await.is_none() {
-            warn!("Drain: inbound pipeline absorbed a message (routing returned None)");
+        match state.pipelines.inbound.process_detailed(incoming).await {
+            crate::inbound::InboundProcessOutcome::Routed(_)
+            | crate::inbound::InboundProcessOutcome::Absorbed => {}
+            crate::inbound::InboundProcessOutcome::Denied { agent_id, message } => {
+                announce_denied(&state, &agent_id, &message).await;
+            }
+            other => {
+                warn!("Drain: inbound pipeline did not route a message: {other:?}");
+            }
         }
     }
     info!("Inbound entry worker stopped");
+}
+
+/// Apply a chat message as the answer to a prompt the agent is blocked on.
+///
+/// Returns `true` when the message was consumed — the caller must then *not*
+/// route it to an agent, because it is an answer, not a new request. Returns
+/// `false` for every other message, including one that is a plain remark while
+/// a prompt is outstanding: the prompt keeps waiting and the remark is handled
+/// normally.
+///
+/// This is the other half of `lifecycle::deliver_ask_to_channel` /
+/// `deliver_approval_to_channel`. The WS surfaces resolve these through
+/// `ask.respond` / `approvals.approve`; a channel user has no WebSocket, so the
+/// conversation itself is the answer channel.
+pub(crate) async fn answer_pending_prompt(
+    state: &Arc<GatewayState>,
+    incoming: &crate::channels::IncomingMessage,
+) -> bool {
+    use crate::gateway::channel_answers::Answer;
+
+    // Only a real external user answers prompts; internal/system traffic must
+    // not be able to resolve one. The table also checks that the message
+    // arrived on the channel the prompt was posted to.
+    let Some(channel) = incoming.channel_key() else {
+        return false;
+    };
+    if !incoming.provenance.is_external() {
+        return false;
+    }
+    // Keyed by the session, which is what the prompt was recorded under: on
+    // Telegram the reply address is the chat id, and in a group that is not the
+    // sender's user id — a `{channel}:{user}` key would never meet.
+    let key = incoming.conversation_id.0.clone();
+    let Some((prompt, answer)) = state
+        .channels
+        .channel_answers
+        .take(&key, channel, &incoming.content)
+        .await
+    else {
+        return false;
+    };
+
+    // Tell the person what happened, in the same conversation, before the
+    // agent's turn resumes and produces its own reply.
+    let confirmation = match (&answer, prompt.kind) {
+        (Answer::Approve, _) => format!("✅ Approved {}.", prompt.id),
+        (Answer::Deny, _) => format!("🚫 Denied {}.", prompt.id),
+        (Answer::Text(text), _) => format!("✅ Answer sent: {text}"),
+    };
+
+    let applied = match prompt.kind {
+        crate::gateway::channel_answers::PromptKind::Ask => {
+            let text = match &answer {
+                Answer::Text(t) => t.clone(),
+                Answer::Approve => "yes".to_string(),
+                Answer::Deny => "no".to_string(),
+            };
+            state.tools.ask_queue.resolve(&prompt.id, text).await
+        }
+        crate::gateway::channel_answers::PromptKind::Approval => {
+            let decision = match &answer {
+                Answer::Approve => crate::tools::approval::ApprovalDecision::Approve,
+                Answer::Deny => crate::tools::approval::ApprovalDecision::Deny {
+                    reason: "denied from chat".to_string(),
+                },
+                // Free text is not an approval answer; `interpret` never
+                // yields it for an approval, but stay honest if that changes.
+                Answer::Text(t) => {
+                    crate::tools::approval::ApprovalDecision::Deny { reason: t.clone() }
+                }
+            };
+            state
+                .tools
+                .approval_queue
+                .resolve(&prompt.id, decision)
+                .await
+        }
+    };
+
+    if !applied {
+        warn!(
+            "Channel answer for {} ({}) arrived after the prompt was already resolved",
+            prompt.id, incoming.user_id.0
+        );
+        return false;
+    }
+
+    // Echo the acknowledgment back out the channel that answered.
+    let reply_channel = channel.to_string();
+    let conversation_id = Some(incoming.conversation_id.0.clone());
+    send_prompt_reply(state, reply_channel, conversation_id, confirmation).await;
+    info!("Resolved prompt {} from a channel answer", prompt.id);
+    true
+}
+
+/// Tell the sender that the agent they reached is not one they may use.
+///
+/// Shared by both inbound paths: a message that bypasses the debouncer comes
+/// back to `process_inbound_entries` as a `Denied` outcome, while a debounced
+/// one is flushed inside the pipeline and arrives through the denial channel.
+/// Both have to produce the same sentence.
+async fn announce_denied(
+    state: &Arc<GatewayState>,
+    agent_id: &str,
+    message: &crate::channels::IncomingMessage,
+) {
+    info!(
+        "Refused agent '{}' for user {} on channel {:?}",
+        agent_id,
+        message.user_id.0,
+        message.channel_key()
+    );
+    // Only a real external user can be told anything; an internal message that
+    // somehow reached here is simply dropped.
+    if !message.provenance.is_external() {
+        return;
+    }
+    let Some(channel) = message.channel_key().map(str::to_string) else {
+        return;
+    };
+    send_prompt_reply(
+        state,
+        channel,
+        Some(message.conversation_id.0.clone()),
+        format!("🔒 You're not authorized to use the agent \"{agent_id}\"."),
+    )
+    .await;
+}
+
+/// Worker that answers refusals the inbound pipeline found on the debounced
+/// path.
+///
+/// The pipeline flushes debounced batches itself, so the caller that enqueued
+/// the message never sees an outcome for it — without this worker a refusal
+/// there would be indistinguishable from the bot being broken.
+pub(crate) async fn process_denied_messages(
+    state: Arc<GatewayState>,
+    mut rx: mpsc::Receiver<crate::inbound::DeniedMessage>,
+    shutdown: CancellationToken,
+) {
+    loop {
+        tokio::select! {
+            _ = shutdown.cancelled() => {
+                info!("Denied message worker received shutdown signal");
+                break;
+            }
+            Some(denied) = rx.recv() => {
+                announce_denied(&state, &denied.agent_id, &denied.message).await;
+            }
+        }
+    }
+
+    let drain_deadline = Duration::from_secs(5);
+    while let Ok(Some(denied)) = timeout(drain_deadline, rx.recv()).await {
+        announce_denied(&state, &denied.agent_id, &denied.message).await;
+    }
+    info!("Denied message worker stopped");
+}
+
+/// Post a short status line back to the channel a prompt was answered from.
+async fn send_prompt_reply(
+    state: &Arc<GatewayState>,
+    channel: String,
+    conversation_id: Option<String>,
+    text: String,
+) {
+    let (model_name, model_provider) = {
+        let cfg = state.config.read().await;
+        (Some(cfg.model.clone()), Some(cfg.model_provider.clone()))
+    };
+    let ctx = crate::outbound::OutboundContext {
+        session_id: String::new(),
+        conversation_id,
+        channel,
+        agent_id: String::new(),
+        raw_output: text,
+        tool_calls: vec![],
+        usage: None,
+        side_effects: vec![],
+        model_name,
+        model_provider,
+        reasoning_content: None,
+    };
+    state.pipelines.outbound.process(ctx).await;
 }
 
 /// Process routed messages from the inbound pipeline.
 ///
 /// Converts `RoutedMessage` into `AgentCommand::ProcessMessage` and
 /// forwards it to the resolved agent, respecting `QueueMode`.
+///
+/// Each conversation gets its own lane — a small queue drained by its own
+/// task — so two people talking to the same agent run their turns at the
+/// same time, while one person's messages keep their order. A single worker
+/// used to await the whole turn inline, so every user on the gateway queued
+/// behind whoever spoke first: one long turn (a streamed reply, a slow tool)
+/// held everybody else's message in the channel, and the per-conversation
+/// controller slots did not help because only one turn was ever running.
+/// Everything below this point was already per-session — the ACP actor keeps
+/// a serial queue per session — so this worker was the one serial point.
 pub(crate) async fn process_routed_messages(
     state: Arc<GatewayState>,
     mut rx: mpsc::Receiver<crate::inbound::RoutedMessage>,
     shutdown: CancellationToken,
 ) {
+    let lanes = new_lanes();
+
     loop {
         tokio::select! {
             _ = shutdown.cancelled() => {
@@ -70,17 +281,259 @@ pub(crate) async fn process_routed_messages(
                 break;
             }
             Some(routed) = rx.recv() => {
-                dispatch_routed_message(&state, routed).await;
+                deliver_to_lane(&state, &lanes, routed).await;
             }
         }
     }
 
-    // Drain any in-flight routed messages with a bounded timeout.
+    // Drain what is already queued with a bounded timeout. These are messages
+    // a client has had acknowledged, so they go to their lanes rather than
+    // being dropped; the lanes finish their turns (or are aborted by
+    // `stop_gateway` once the window closes).
     let drain_deadline = Duration::from_secs(5);
     while let Ok(Some(routed)) = timeout(drain_deadline, rx.recv()).await {
-        dispatch_routed_message(&state, routed).await;
+        deliver_to_lane(&state, &lanes, routed).await;
     }
+
+    // Close every lane: dropping the senders is what makes each lane's
+    // `recv()` return `None`, so a lane finishes the turn it is running and
+    // then stops instead of idling out its window. Lanes are also in the task
+    // registry, so `stop_gateway` aborts any still going once its own drain
+    // window closes.
+    lanes.senders.lock().await.clear();
     info!("Routed message worker stopped");
+}
+
+/// How many messages one conversation may have waiting behind its running
+/// turn before the worker applies backpressure instead of queueing more.
+const LANE_QUEUE_DEPTH: usize = 64;
+
+/// How long a conversation's lane stays alive with nothing to do.
+///
+/// Lanes are cheap, but a gateway that has served tens of thousands of
+/// sessions should not keep a task for each: a quiet lane removes itself.
+const LANE_IDLE: Duration = Duration::from_secs(60);
+
+/// Prefix of the registry entries for the per-conversation dispatch lanes.
+///
+/// Under `message:` so `stop_gateway` stops them with the other message
+/// workers.
+const LANE_TASK_PREFIX: &str = "message:lane:";
+
+/// Per-conversation queues feeding the dispatch lanes.
+struct Lanes {
+    /// The live lanes, by conversation id.
+    senders: tokio::sync::Mutex<HashMap<String, mpsc::Sender<crate::inbound::RoutedMessage>>>,
+    /// Distinguishes a conversation's successive lanes.
+    ///
+    /// A lane that went idle removes itself and stops; the next message for
+    /// that conversation starts a new one. Without a distinct name the new
+    /// lane's `insert_join` would abort the old one, and the old one may still
+    /// be flushing messages handed to it in the moment it decided to go.
+    next_lane: AtomicUsize,
+}
+
+fn new_lanes() -> Arc<Lanes> {
+    Arc::new(Lanes {
+        senders: tokio::sync::Mutex::new(HashMap::new()),
+        next_lane: AtomicUsize::new(0),
+    })
+}
+
+/// Hand a routed message to its conversation's lane, starting one if this is
+/// the first message for that conversation.
+///
+/// The map lock is taken around the `try_send`, which is what keeps "find the
+/// lane and put the message in it" one step: a lane deciding to go idle takes
+/// the same lock before it removes itself, so it can neither leave after this
+/// message was accepted into its queue nor take the message with it — the
+/// message is in the buffer before the lane's emptiness check, so the lane
+/// stays. Without that, the next message could start a second lane while this
+/// one still had work, and two lanes would dispatch one conversation at once.
+///
+/// Only a non-blocking send happens under the lock. A lane at its queue depth
+/// is waited out *outside* the lock, so one busy conversation cannot stall
+/// every other one's dispatch.
+async fn deliver_to_lane(
+    state: &Arc<GatewayState>,
+    lanes: &Arc<Lanes>,
+    routed: crate::inbound::RoutedMessage,
+) {
+    let session_id = routed.incoming.conversation_id.0.clone();
+    // Held in an `Option` so a failed hand-off can put it back: the send
+    // consumes the message, and the retry loop must carry it to the next
+    // iteration.
+    let mut pending = Some(routed);
+
+    loop {
+        // Only ever `None` while a message is in flight, and every path that
+        // takes it out either returns or puts it back.
+        #[allow(clippy::expect_used)]
+        let routed = pending.take().expect("a message is always in hand here");
+        let blocked = {
+            let mut senders = lanes.senders.lock().await;
+            let tx = match senders.get(&session_id) {
+                Some(tx) => tx.clone(),
+                None => {
+                    // Only shutdown closes a lane out from under the worker,
+                    // and spawning a new one now would create a task the
+                    // registry has already drained. Say so and stop.
+                    if state.shutdown_token.is_cancelled() {
+                        warn!(
+                            "Gateway is shutting down; dropping a routed message for {}",
+                            session_id
+                        );
+                        return;
+                    }
+                    let (tx, lane_rx) =
+                        mpsc::channel::<crate::inbound::RoutedMessage>(LANE_QUEUE_DEPTH);
+                    let generation = lanes.next_lane.fetch_add(1, Ordering::Relaxed);
+                    let task_name = format!("{LANE_TASK_PREFIX}{generation}:{session_id}");
+                    let task_state = state.clone();
+                    let task_lanes = lanes.clone();
+                    let task_session = session_id.clone();
+                    let task_name_for_lane = task_name.clone();
+                    let handle = tokio::spawn(async move {
+                        run_session_lane(
+                            task_state,
+                            lane_rx,
+                            task_lanes,
+                            task_session,
+                            task_name_for_lane,
+                        )
+                        .await;
+                    });
+
+                    // Registered before the first message is sent, so the
+                    // lane's own exit (which forgets the entry) cannot run
+                    // before the entry exists.
+                    state.task_registry.insert_join(task_name, handle).await;
+                    senders.insert(session_id.clone(), tx.clone());
+                    tx
+                }
+            };
+
+            match tx.try_send(routed) {
+                Ok(()) => return,
+                Err(mpsc::error::TrySendError::Full(back)) => Some((tx, back)),
+                Err(mpsc::error::TrySendError::Closed(back)) => {
+                    // The lane has already gone: drop the stale entry so the
+                    // next iteration starts a fresh one. Identity-checked
+                    // because the entry is removed by key — see the failed
+                    // blocking send below.
+                    remove_if_same(&mut senders, &session_id, &tx);
+                    pending = Some(back);
+                    None
+                }
+            }
+        };
+
+        let Some((tx, back)) = blocked else {
+            continue;
+        };
+        // The queue is full: wait for room without holding the map lock. The
+        // lane may still go idle and leave while we wait, so a failed send
+        // goes back around and starts a new lane.
+        match tx.send(back).await {
+            Ok(()) => return,
+            Err(mpsc::error::SendError(back)) => {
+                // By key would be wrong here: between the lock release above
+                // and this line the exhausted lane can have gone and the next
+                // iteration of another delivery can have installed a fresh one
+                // for the same conversation. Removing by key would then take
+                // that live lane out of the map, and the next message would
+                // start a second lane dispatching alongside it.
+                let mut senders = lanes.senders.lock().await;
+                remove_if_same(&mut senders, &session_id, &tx);
+                drop(senders);
+                pending = Some(back);
+            }
+        }
+    }
+}
+
+/// Drop `session`'s sender from the map only if it is still the channel `tx`
+/// belongs to.
+///
+/// Removing by key alone would be a race: between taking a full lane's sender
+/// out of the map and the blocking send failing, the lane can have gone idle,
+/// and another delivery can have installed a fresh lane under the same
+/// conversation. Dropping by key would then remove that *live* lane, and the
+/// next message would start a second lane dispatching alongside it.
+fn remove_if_same(
+    senders: &mut HashMap<String, mpsc::Sender<crate::inbound::RoutedMessage>>,
+    session: &str,
+    tx: &mpsc::Sender<crate::inbound::RoutedMessage>,
+) {
+    if let Some(current) = senders.get(session) {
+        if current.same_channel(tx) {
+            senders.remove(session);
+        }
+    }
+}
+
+/// One conversation's serial queue.
+///
+/// Messages for a conversation are dispatched one at a time, in order; other
+/// conversations' lanes run at the same time. The lane ends after a quiet
+/// spell and forgets its registry entry, so a gateway that has seen many
+/// conversations does not accumulate handles for them.
+async fn run_session_lane(
+    state: Arc<GatewayState>,
+    rx: mpsc::Receiver<crate::inbound::RoutedMessage>,
+    lanes: Arc<Lanes>,
+    session_id: String,
+    task_name: String,
+) {
+    run_lane(&lanes, &session_id, rx, LANE_IDLE, |routed| {
+        let state = state.clone();
+        async move {
+            dispatch_routed_message(&state, routed).await;
+        }
+    })
+    .await;
+
+    state.task_registry.forget(&task_name).await;
+    debug!("Dispatch lane for {} stopped", session_id);
+}
+
+/// The lane loop itself, with dispatch as a parameter so its one guarantee —
+/// a conversation's messages are dispatched one at a time, in the order they
+/// arrived — can be tested without an agent to dispatch to.
+async fn run_lane<F, Fut>(
+    lanes: &Arc<Lanes>,
+    session_id: &str,
+    mut rx: mpsc::Receiver<crate::inbound::RoutedMessage>,
+    idle: Duration,
+    mut dispatch: F,
+) where
+    F: FnMut(crate::inbound::RoutedMessage) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    loop {
+        match timeout(idle, rx.recv()).await {
+            Ok(Some(routed)) => dispatch(routed).await,
+            // Every sender is gone, which only happens at shutdown.
+            Ok(None) => break,
+            Err(_) => {
+                // Quiet. Leave only if the queue is empty, decided under the
+                // senders lock that `deliver_to_lane` sends under: while that
+                // lock is held here, no message can be handed to this lane and
+                // no new lane can start. Leaving with work still queued would
+                // let the next message start a second lane that dispatches
+                // alongside this one; leaving without the lock could drop a
+                // message that `try_send` accepted on the same tick.
+                let mut senders = lanes.senders.lock().await;
+                if !rx.is_empty() {
+                    drop(senders);
+                    continue;
+                }
+                senders.remove(session_id);
+                drop(senders);
+                break;
+            }
+        }
+    }
 }
 
 /// Dispatch a single `RoutedMessage` to the resolved agent.
@@ -99,10 +552,15 @@ pub(crate) async fn dispatch_routed_message(
 
     let session_id = routed.incoming.conversation_id.0.clone();
     let agent_id = routed.agent_id.clone();
-    let channel = match &routed.incoming.provenance {
-        crate::channels::InputProvenance::ExternalUser { channel, .. } => channel.clone(),
-        _ => "unknown".to_string(),
-    };
+    // The configured instance, not the channel type: the reply dispatcher
+    // registers each `[channels.<name>]` section under its own name, so a
+    // second instance of the same type would otherwise have its reply sent to
+    // the first one's endpoint.
+    let channel = routed
+        .incoming
+        .channel_key()
+        .unwrap_or("unknown")
+        .to_string();
     // Channel-layer observation carried into the turn: not debounced here
     // (this is a direct dispatch), enriched when media was attached during
     // inbound processing, routed to the resolved agent.
@@ -192,7 +650,12 @@ pub(crate) async fn dispatch_routed_message(
             let steered = {
                 let agents = state.agents.agents.read().await;
                 match agents.get(&agent_id) {
-                    Some(agent) => agent.agent.steer(routed.incoming.content.clone()).await,
+                    Some(agent) => {
+                        agent
+                            .agent
+                            .steer(&session_id, routed.incoming.content.clone())
+                            .await
+                    }
                     None => false,
                 }
             };
@@ -1417,5 +1880,624 @@ mod tests {
         flush_session_buffer(&state, "default", "s1", None, None).await;
         let buffers = state.agents.message_buffer.read().await;
         assert!(buffers.is_empty());
+    }
+
+    // ── channel answers ──────────────────────────────────────────────────
+
+    /// A message a channel user sends must be able to resolve a tool approval
+    /// their agent is blocked on. Without this an agent whose human is on WeCom
+    /// stalls to the 300 s timeout the first time a gate fires.
+    fn channel_message(session: &str, user: &str, text: &str) -> crate::channels::IncomingMessage {
+        crate::channels::IncomingMessage::new(user, session, text)
+            .with_provenance(crate::channels::InputProvenance::ExternalUser {
+                channel: "wecom".to_string(),
+                is_direct: true,
+            })
+            .with_channel_instance("wecom")
+    }
+
+    fn approval_prompt(id: &str) -> crate::gateway::channel_answers::PendingPrompt {
+        crate::gateway::channel_answers::PendingPrompt {
+            kind: crate::gateway::channel_answers::PromptKind::Approval,
+            id: id.into(),
+            options: vec![],
+            free_text: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn channel_yes_resolves_a_pending_approval() {
+        use crate::tools::approval::{ApprovalDecision, PendingApproval};
+
+        let state = Arc::new(make_test_state(GatewayConfig::default()).await);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        state
+            .tools
+            .approval_queue
+            .submit(
+                PendingApproval::new("ap-1", "shell", serde_json::json!({}), "alice")
+                    .with_response_tx(tx),
+            )
+            .await;
+        state
+            .channels
+            .channel_answers
+            .record("session-1", "wecom", approval_prompt("ap-1"))
+            .await;
+
+        let consumed =
+            answer_pending_prompt(&state, &channel_message("session-1", "alice", "yes")).await;
+        assert!(consumed, "an approval answer must not reach the model");
+        assert!(state.channels.channel_answers.is_empty().await);
+        // The decision reached the blocked tool, not just the queue table.
+        assert_eq!(rx.await.expect("decision delivered"), ApprovalDecision::Approve);
+    }
+
+    /// A `no` denies rather than approves.
+    #[tokio::test]
+    async fn channel_no_denies_a_pending_approval() {
+        use crate::tools::approval::{ApprovalDecision, PendingApproval};
+
+        let state = Arc::new(make_test_state(GatewayConfig::default()).await);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        state
+            .tools
+            .approval_queue
+            .submit(
+                PendingApproval::new("ap-5", "shell", serde_json::json!({}), "alice")
+                    .with_response_tx(tx),
+            )
+            .await;
+        state
+            .channels
+            .channel_answers
+            .record("session-1", "wecom", approval_prompt("ap-5"))
+            .await;
+
+        assert!(answer_pending_prompt(&state, &channel_message("session-1", "alice", "no")).await);
+        assert!(matches!(rx.await.expect("decision delivered"), ApprovalDecision::Deny { .. }));
+    }
+
+    /// An unrelated remark mid-prompt is an ordinary message: the prompt must
+    /// survive it, or a person loses the question by saying anything else.
+    #[tokio::test]
+    async fn unrelated_channel_text_leaves_the_prompt_pending() {
+        let state = Arc::new(make_test_state(GatewayConfig::default()).await);
+        state
+            .channels
+            .channel_answers
+            .record("session-1", "wecom", approval_prompt("ap-2"))
+            .await;
+
+        let consumed =
+            answer_pending_prompt(&state, &channel_message("session-1", "alice", "what's up?"))
+                .await;
+        assert!(!consumed);
+        assert_eq!(state.channels.channel_answers.len().await, 1);
+    }
+
+    /// A prompt recorded for one session must not be answerable from another —
+    /// two people (or two bots) asking concurrently must not settle each
+    /// other's questions.
+    #[tokio::test]
+    async fn prompts_are_scoped_to_their_session() {
+        let state = Arc::new(make_test_state(GatewayConfig::default()).await);
+        state
+            .channels
+            .channel_answers
+            .record("session-alice", "wecom", approval_prompt("ap-3"))
+            .await;
+
+        let consumed =
+            answer_pending_prompt(&state, &channel_message("session-bob", "bob", "yes")).await;
+        assert!(!consumed);
+        assert_eq!(state.channels.channel_answers.len().await, 1);
+    }
+
+    /// An answer arriving on a different channel must not resolve the prompt:
+    /// the same session key can exist on two bridges (a proxy deployment, a
+    /// test), and only the channel the question was posted to may answer it.
+    #[tokio::test]
+    async fn an_answer_from_another_channel_does_not_resolve_the_prompt() {
+        let state = Arc::new(make_test_state(GatewayConfig::default()).await);
+        state
+            .channels
+            .channel_answers
+            .record("session-1", "wecom", approval_prompt("ap-6"))
+            .await;
+
+        let elsewhere = crate::channels::IncomingMessage::new("alice", "session-1", "yes")
+            .with_provenance(crate::channels::InputProvenance::ExternalUser {
+                channel: "telegram".to_string(),
+                is_direct: true,
+            })
+            .with_channel_instance("telegram");
+        assert!(!answer_pending_prompt(&state, &elsewhere).await);
+        assert_eq!(state.channels.channel_answers.len().await, 1);
+    }
+
+    /// A free-text `ask` takes the reply verbatim.
+    #[tokio::test]
+    async fn free_text_ask_answer_is_applied() {
+        use crate::gateway::channel_answers::{PendingPrompt, PromptKind};
+        use crate::tools::ask_user::{AskRequest, PendingQuestion};
+
+        let state = Arc::new(make_test_state(GatewayConfig::default()).await);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        state
+            .tools
+            .ask_queue
+            .submit(PendingQuestion {
+                request: AskRequest {
+                    id: "ask-9".into(),
+                    conversation_id: "session-1".into(),
+                    question: "Which city?".into(),
+                    options: vec![],
+                    required: true,
+                    default: None,
+                },
+                response_tx: Some(tx),
+            })
+            .await;
+        state
+            .channels
+            .channel_answers
+            .record(
+                "session-1",
+                "wecom",
+                PendingPrompt {
+                    kind: PromptKind::Ask,
+                    id: "ask-9".into(),
+                    options: vec![],
+                    free_text: true,
+                },
+            )
+            .await;
+
+        let consumed =
+            answer_pending_prompt(&state, &channel_message("session-1", "alice", "Berlin")).await;
+        assert!(consumed);
+        assert!(state.channels.channel_answers.is_empty().await);
+        assert_eq!(rx.await.expect("answer delivered"), "Berlin");
+    }
+
+    /// Internal traffic has no channel identity, so it can never answer a
+    /// prompt — even one recorded for the very same session.
+    #[tokio::test]
+    async fn internal_traffic_cannot_answer_a_prompt() {
+        let state = Arc::new(make_test_state(GatewayConfig::default()).await);
+        state
+            .channels
+            .channel_answers
+            .record("session-1", "wecom", approval_prompt("ap-4"))
+            .await;
+
+        // Spelled out rather than left to `Default`: the default provenance is
+        // an external user, so a message that merely forgot to say it was
+        // internal would pass this gate. That fail-open is worth its own
+        // investigation, but it must not hide here.
+        let internal = crate::channels::IncomingMessage::new("alice", "session-1", "yes")
+            .with_provenance(crate::channels::InputProvenance::InternalSystem {
+                source: "cron".to_string(),
+            });
+        assert!(!answer_pending_prompt(&state, &internal).await);
+        assert_eq!(state.channels.channel_answers.len().await, 1);
+    }
+
+    // ── per-conversation dispatch lanes ─────────────────────────────────
+
+    /// Two conversations on one agent run at the same time.
+    ///
+    /// With the single routed worker, the second message could not start until
+    /// the first turn finished — one slow turn (a streamed reply, a slow tool)
+    /// held everybody else. That was the whole point of per-conversation
+    /// lanes, so it is what this asserts: the second lane reaches the middle
+    /// of its turn while the first is still parked in the middle of its own.
+    #[tokio::test]
+    async fn lanes_run_two_conversations_at_the_same_time() {
+        let lanes = new_lanes();
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+
+        // Each lane's turn parks until both have started, so the test fails on
+        // a timeout rather than passing by luck if they are serialized.
+        let both_started = Arc::new(tokio::sync::Notify::new());
+        let started = Arc::new(AtomicUsize::new(0));
+
+        let mut senders = Vec::new();
+        let mut lanes_running = Vec::new();
+        for session in ["s-a", "s-b"] {
+            let (tx, rx) = mpsc::channel::<crate::inbound::RoutedMessage>(LANE_QUEUE_DEPTH);
+            lanes
+                .senders
+                .lock()
+                .await
+                .insert(session.to_string(), tx.clone());
+            senders.push(tx);
+
+            let in_flight = in_flight.clone();
+            let peak = peak.clone();
+            let both_started = both_started.clone();
+            let started = started.clone();
+            let lanes_for_task = lanes.clone();
+            let session = session.to_string();
+            // A bare test task: nothing to shut down, and its result is
+            // asserted through the atomics the closure updates.
+            let lane = tokio::spawn(async move {
+                run_lane(&lanes_for_task, &session, rx, LANE_IDLE, move |_routed| {
+                    let in_flight = in_flight.clone();
+                    let peak = peak.clone();
+                    let both_started = both_started.clone();
+                    let started = started.clone();
+                    async move {
+                        let now = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                        peak.fetch_max(now, Ordering::SeqCst);
+                        if started.fetch_add(1, Ordering::SeqCst) + 1 == 2 {
+                            both_started.notify_waiters();
+                        }
+                        // Hold the turn until the other lane has started, or
+                        // give up after a grace period so a serialized
+                        // implementation fails instead of hanging.
+                        if timeout(Duration::from_secs(2), both_started.notified())
+                            .await
+                            .is_err()
+                        {
+                            debug!("the other lane did not start in time");
+                        }
+                        in_flight.fetch_sub(1, Ordering::SeqCst);
+                    }
+                })
+                .await;
+            });
+            lanes_running.push(lane);
+        }
+
+        // Both lanes are already registered above, so deliver straight onto
+        // them — the ordering under test is the lane's, not `deliver_to_lane`'s.
+        senders[0]
+            .send(routed_msg("default", "s-a", crate::inbound::QueueMode::Normal, false))
+            .await
+            .expect("lane s-a accepts the message");
+        senders[1]
+            .send(routed_msg("default", "s-b", crate::inbound::QueueMode::Normal, false))
+            .await
+            .expect("lane s-b accepts the message");
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while peak.load(Ordering::SeqCst) < 2 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            peak.load(Ordering::SeqCst),
+            2,
+            "the two conversations must be in their turns at the same time"
+        );
+
+        // The assertions above are the test's result. Tear down like shutdown
+        // does — drop the map's senders, then the lane's own `rx` sees the
+        // channel closed and ends — rather than leaving two parked tasks.
+        lanes.senders.lock().await.clear();
+        drop(senders);
+        for lane in lanes_running {
+            timeout(Duration::from_secs(5), lane)
+                .await
+                .expect("a lane must end once its senders are gone")
+                .expect("a lane must not panic");
+        }
+    }
+
+    /// One conversation's messages are dispatched one at a time, in order.
+    ///
+    /// Per-conversation parallelism must not become per-message parallelism: a
+    /// second message for the same conversation is the next turn, and the
+    /// agent's thread for that conversation would be corrupted by two turns
+    /// writing it at once.
+    #[tokio::test]
+    async fn lanes_dispatch_one_conversation_in_order() {
+        let lanes = new_lanes();
+        let (tx, rx) = mpsc::channel::<crate::inbound::RoutedMessage>(LANE_QUEUE_DEPTH);
+        lanes
+            .senders
+            .lock()
+            .await
+            .insert("s-1".to_string(), tx.clone());
+
+        let observed = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        // How many dispatches are inside the loop at once. Sequential
+        // dispatch never takes this above 1; the peak is what the test reads.
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let observed_for_lane = observed.clone();
+        let in_flight_for_lane = in_flight.clone();
+        let peak_for_lane = peak.clone();
+        let lanes_for_task = lanes.clone();
+        let lane = tokio::spawn(async move {
+            run_lane(&lanes_for_task, "s-1", rx, LANE_IDLE, move |routed| {
+                let observed = observed_for_lane.clone();
+                let in_flight = in_flight_for_lane.clone();
+                let peak = peak_for_lane.clone();
+                async move {
+                    let now = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(now, Ordering::SeqCst);
+                    let content = routed.incoming.content.clone();
+                    observed.lock().await.push(content);
+                    // Hold the turn briefly: a parallel dispatcher would have
+                    // its own dispatch overlap this window.
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    in_flight.fetch_sub(1, Ordering::SeqCst);
+                }
+            })
+            .await;
+        });
+
+        for content in ["first", "second", "third"] {
+            let mut routed = routed_msg("default", "s-1", crate::inbound::QueueMode::Normal, false);
+            routed.incoming.content = content.to_string();
+            tx.send(routed).await.expect("lane accepts the message");
+        }
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while observed.lock().await.len() < 3 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            *observed.lock().await,
+            vec![
+                "first".to_string(),
+                "second".to_string(),
+                "third".to_string()
+            ],
+            "messages must be dispatched in arrival order"
+        );
+        assert_eq!(
+            peak.load(Ordering::SeqCst),
+            1,
+            "one conversation must never have two dispatches in flight"
+        );
+
+        // The lane stays parked on `rx.recv()` while the map holds a sender
+        // for it. Remove the entry and drop this clone, exactly as shutdown
+        // does, so the lane sees the channel close and ends instead of idling
+        // out its window.
+        lanes.senders.lock().await.remove("s-1");
+        drop(tx);
+        timeout(Duration::from_secs(5), lane)
+            .await
+            .expect("the lane must end once its senders are gone")
+            .expect("the lane must not panic");
+    }
+
+    /// A lane with work queued does not go idle out from under it.
+    ///
+    /// The idle timeout can fire while a message is sitting in the queue — the
+    /// lane is quiet because it has not been polled yet, not because there is
+    /// nothing to do. Exiting on that timeout would drop the message along
+    /// with the receiver, so the lane checks the queue before it leaves.
+    #[tokio::test]
+    async fn an_idle_lane_checks_its_queue_before_leaving() {
+        let lanes = new_lanes();
+        let (tx, rx) = mpsc::channel::<crate::inbound::RoutedMessage>(LANE_QUEUE_DEPTH);
+        lanes
+            .senders
+            .lock()
+            .await
+            .insert("s-1".to_string(), tx.clone());
+
+        let handled = Arc::new(AtomicUsize::new(0));
+        let handled_for_lane = handled.clone();
+        let lanes_for_task = lanes.clone();
+        let lane = tokio::spawn(async move {
+            run_lane(&lanes_for_task, "s-1", rx, Duration::from_millis(5), move |_routed| {
+                let handled = handled_for_lane.clone();
+                async move {
+                    handled.fetch_add(1, Ordering::SeqCst);
+                }
+            })
+            .await;
+        });
+
+        // Queued before the lane's first poll, so the first timeout tick lands
+        // with work already waiting.
+        tx.send(routed_msg("default", "s-1", crate::inbound::QueueMode::Normal, false))
+            .await
+            .expect("lane accepts the message");
+
+        timeout(Duration::from_secs(5), lane)
+            .await
+            .expect("the lane must end once it has gone idle")
+            .expect("the lane task must not panic");
+        assert_eq!(
+            handled.load(Ordering::SeqCst),
+            1,
+            "a message queued at the idle tick must be dispatched, not dropped"
+        );
+        assert!(
+            lanes.senders.lock().await.is_empty(),
+            "the lane must remove its own entry when it leaves"
+        );
+    }
+
+    /// A stale sender must not evict a live lane installed after it.
+    ///
+    /// When a full lane's blocking send fails, the worker learns only after
+    /// the await that the lane is gone. By then the lane may have gone idle
+    /// and another delivery may have installed a fresh lane for the same
+    /// conversation. Removing by key at that point would delete the live lane,
+    /// and the next message would start a second lane dispatching alongside it
+    /// — the per-conversation ordering guarantee, and a single dispatcher for
+    /// one conversation, both gone.
+    #[tokio::test]
+    async fn a_stale_sender_does_not_evict_a_replacement_lane() {
+        let lanes = new_lanes();
+        let (old_tx, _old_rx) = mpsc::channel::<crate::inbound::RoutedMessage>(LANE_QUEUE_DEPTH);
+        let (new_tx, _new_rx) = mpsc::channel::<crate::inbound::RoutedMessage>(LANE_QUEUE_DEPTH);
+
+        lanes
+            .senders
+            .lock()
+            .await
+            .insert("s-1".to_string(), new_tx.clone());
+
+        // The old sender was handed out before the replacement was installed.
+        {
+            let mut senders = lanes.senders.lock().await;
+            remove_if_same(&mut senders, "s-1", &old_tx);
+        }
+
+        let senders = lanes.senders.lock().await;
+        let current = senders.get("s-1").expect("the live lane must survive");
+        assert!(current.same_channel(&new_tx), "the entry still names the replacement lane");
+
+        // And a sender that *is* the current one may still remove it — the
+        // check must not turn the normal stale-lane cleanup into a no-op.
+        drop(senders);
+        {
+            let mut senders = lanes.senders.lock().await;
+            remove_if_same(&mut senders, "s-1", &new_tx);
+        }
+        assert!(
+            lanes.senders.lock().await.is_empty(),
+            "the current sender removes its own entry"
+        );
+    }
+
+    /// The whole way through: two conversations on one agent overlap inside
+    /// their provider calls.
+    ///
+    /// The lane tests above prove the queue structure; this proves the
+    /// structure reaches the agent. Each turn's provider call parks until the
+    /// other has arrived, so a serialized dispatcher (the old single worker)
+    /// deadlocks into the timeout instead of passing.
+    #[tokio::test]
+    async fn routed_messages_for_two_conversations_reach_the_provider_together() {
+        let state = Arc::new(make_test_state(GatewayConfig::default()).await);
+
+        // A provider that lets both turns into its call together, then
+        // answers. The barrier times out rather than hanging on a serialized
+        // dispatcher.
+        struct RendezvousProvider {
+            arrived: Arc<AtomicUsize>,
+        }
+
+        #[async_trait::async_trait]
+        impl crate::providers::Provider for RendezvousProvider {
+            fn name(&self) -> &str {
+                "rendezvous-test"
+            }
+            fn default_model(&self) -> &str {
+                "test-model"
+            }
+            fn supports_tools(&self) -> bool {
+                false
+            }
+            fn max_context(&self) -> usize {
+                32_000
+            }
+            async fn complete(
+                &self,
+                _request: crate::providers::CompletionRequest,
+            ) -> crate::Result<crate::providers::CompletionResponse> {
+                self.arrived.fetch_add(1, Ordering::SeqCst);
+                // Park until the other turn has also arrived, so a serialized
+                // dispatcher times out instead of passing.
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+                while self.arrived.load(Ordering::SeqCst) < 2
+                    && tokio::time::Instant::now() < deadline
+                {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                Ok(crate::providers::CompletionResponse {
+                    message: crate::providers::Message::assistant("done"),
+                    model: self.default_model().to_string(),
+                    usage: Some(crate::providers::Usage::default()),
+                    finish_reason: Some("stop".to_string()),
+                })
+            }
+            async fn stream(
+                &self,
+                request: crate::providers::CompletionRequest,
+            ) -> crate::Result<crate::providers::CompletionStream> {
+                let response = self.complete(request).await?;
+                let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+                let _ = tx.send(crate::providers::CompletionChunk {
+                    content: Some(response.message.content),
+                    reasoning_content: None,
+                    tool_calls: None,
+                    is_done: true,
+                    error: None,
+                    usage: None,
+                });
+                Ok(Box::pin(tokio_stream::wrappers::UnboundedReceiverStream::new(rx)))
+            }
+            async fn health_check(&self) -> crate::Result<bool> {
+                Ok(true)
+            }
+            async fn set_credential(
+                &self,
+                _credential: crate::model_router::Credential,
+            ) -> crate::Result<()> {
+                Ok(())
+            }
+        }
+
+        let arrived = Arc::new(AtomicUsize::new(0));
+        let provider: Arc<dyn crate::providers::Provider> =
+            Arc::new(RendezvousProvider { arrived: arrived.clone() });
+        let agent = Arc::new(crate::agent::Agent::new(
+            crate::agent::AgentConfig::default(),
+            provider,
+            Arc::new(crate::tools::ToolRegistry::new()),
+        ));
+        let agent_config = crate::agent::AgentConfig::default();
+        let (tx, _agent_rx) = mpsc::channel(64);
+        let (query_tx, _query_rx) = mpsc::channel(8);
+        state.agents.agents.write().await.insert(
+            "default".to_string(),
+            crate::gateway::AgentHandle {
+                id: "default".to_string(),
+                config: agent_config.clone(),
+                base_config: agent_config,
+                tx,
+                query_tx,
+                busy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                agent,
+            },
+        );
+
+        let (routed_tx, routed_rx) = mpsc::channel(16);
+        let worker = tokio::spawn(process_routed_messages(
+            state.clone(),
+            routed_rx,
+            state.shutdown_token.clone(),
+        ));
+
+        routed_tx
+            .send(routed_msg("default", "conv-a", crate::inbound::QueueMode::Normal, false))
+            .await
+            .expect("worker accepts the message");
+        routed_tx
+            .send(routed_msg("default", "conv-b", crate::inbound::QueueMode::Normal, false))
+            .await
+            .expect("worker accepts the message");
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while arrived.load(Ordering::SeqCst) < 2 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            arrived.load(Ordering::SeqCst),
+            2,
+            "both conversations must reach the provider without waiting for the other's turn to end"
+        );
+
+        // Close the inbound side first: the worker's post-shutdown drain waits
+        // out its full window on a receiver that still has a sender, so leaving
+        // `routed_tx` alive would make this assertion race that window.
+        drop(routed_tx);
+        state.shutdown_token.cancel();
+        timeout(Duration::from_secs(10), worker)
+            .await
+            .expect("the worker must stop once shutdown is cancelled")
+            .expect("the worker must not panic");
     }
 }

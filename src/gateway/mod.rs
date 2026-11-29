@@ -22,6 +22,7 @@ use crate::channels::ChannelAcpBridge;
 use crate::hooks::ShellHookBridge;
 
 pub mod auth;
+pub mod channel_answers;
 pub mod command_provider;
 pub mod commands;
 pub mod config;
@@ -308,6 +309,9 @@ impl Gateway {
         let (inbound_entry_tx, inbound_entry_rx) =
             mpsc::channel::<crate::channels::IncomingMessage>(1000);
         let (routed_tx, routed_rx) = mpsc::channel(1000);
+        // Refusals found on the debounced path have no caller holding the
+        // outcome; the pipeline hands them here and the reply worker answers.
+        let (denied_tx, denied_rx) = mpsc::channel::<crate::inbound::DeniedMessage>(256);
         let shutdown_token = CancellationToken::new();
 
         // Explicit layout root for this instance. Supplied via options (tests /
@@ -436,6 +440,7 @@ impl Gateway {
             sqlite_pool.as_ref(),
             model_router.clone(),
             routed_tx.clone(),
+            denied_tx,
         )
         .await?;
 
@@ -495,11 +500,19 @@ impl Gateway {
                 group_manager: Arc::new(RwLock::new(crate::agent::GroupSessionManager::new())),
                 store: session_store.clone(),
                 message_buffer: Arc::new(RwLock::new(HashMap::new())),
-                route_resolver: Arc::new(crate::agent::RouteResolver::new("default")),
-                cost_guard: crate::agent::CostGuard::new(
-                    config.cost_guard.daily_limit_cents,
-                    config.cost_guard.hourly_action_limit,
-                ),
+                cost_guard: {
+                    let guard = crate::agent::CostGuard::new(
+                        config.cost_guard.daily_limit_cents,
+                        config.cost_guard.hourly_action_limit,
+                    );
+                    // Per-agent caps are a fair share, not a replacement for the
+                    // gateway-wide one; seeding them here means the first
+                    // provider call of any agent already sees its own limit.
+                    for (id, daily, hourly) in config.per_agent_cost_limits() {
+                        guard.set_agent_limits(&id, daily, hourly);
+                    }
+                    guard
+                },
                 repair_state: Arc::new(RepairState::new()),
                 acp: acp.clone(),
                 goal_cancellers: Arc::new(RwLock::new(HashMap::new())),
@@ -514,6 +527,7 @@ impl Gateway {
                 acp_bridge: Some(Arc::new(ChannelAcpBridge::new(acp.command_tx()))),
                 session_channels: Arc::new(RwLock::new(HashMap::new())),
                 webhook_sessions: Arc::new(RwLock::new(HashMap::new())),
+                channel_answers: Arc::new(crate::gateway::channel_answers::PendingPrompts::new()),
                 #[cfg(any(feature = "teams", feature = "googlechat"))]
                 webhook_verifiers: Arc::new(RwLock::new(HashMap::new())),
             },
@@ -796,6 +810,15 @@ impl Gateway {
             .task_registry
             .insert_join("message:routed", routed_handle)
             .await;
+        let denied_handle = tokio::spawn(dispatch::process_denied_messages(
+            state.clone(),
+            denied_rx,
+            shutdown_token.clone(),
+        ));
+        state
+            .task_registry
+            .insert_join("message:denied", denied_handle)
+            .await;
 
         Ok(Self { state, shutdown_token })
     }
@@ -952,6 +975,62 @@ impl Gateway {
 /// Called on the gateway startup path as well as from the auth CLI: a
 /// misconfiguration that leaves the gateway open used to be silent.
 pub(crate) fn validate_auth_config(config: &GatewayConfig) -> crate::Result<()> {
+    // An agent access token is only checked when something checks tokens at
+    // all. Under `auth_mode = "none"` the middleware short-circuits before any
+    // token, so an entry there would authenticate nobody while looking, in the
+    // config, like it restricts who reaches which agent. Refuse it rather than
+    // leave that contradiction on disk.
+    if config.security.auth_mode == crate::gateway::protocol::AuthMode::None {
+        if !config.security.agent_tokens.is_empty() {
+            return Err(crate::error::SyscityError::Validation(
+                "security.agent_tokens is configured but auth_mode is 'none', so no token is \
+                 ever checked and every client reaches every agent. Set auth_mode = \"token\" \
+                 (or \"device\") for agent tokens to mean anything."
+                    .into(),
+            ));
+        }
+    } else {
+        // A malformed entry is a config error, not a credential that silently
+        // never matches: an empty token authenticates nobody, and an entry with
+        // no `agent_id` would bind a connection to an agent that does not
+        // exist — its holder would be refused everywhere with no clue why.
+        //
+        // A token shared by two entries is the same kind of error with a
+        // nastier symptom. `agent_token_match` compares every entry (it must
+        // not return early — the scan time would then say where the match is)
+        // and keeps the *last* one that matched, so the binding a duplicated
+        // token produces depends on `HashMap` iteration order — which is
+        // randomized per process. The same Desktop would reach `alice`'s agent
+        // after one restart and `bob`'s after the next. Refuse the config and
+        // name both labels.
+        let mut seen: std::collections::HashMap<&str, &str> =
+            std::collections::HashMap::with_capacity(config.security.agent_tokens.len());
+        for (label, entry) in &config.security.agent_tokens {
+            if entry.token.trim().is_empty() {
+                return Err(crate::error::SyscityError::Validation(format!(
+                    "security.agent_tokens.{label} has no token. Set one, or remove the entry."
+                )));
+            }
+            if entry.agent_id.trim().is_empty() {
+                return Err(crate::error::SyscityError::Validation(format!(
+                    "security.agent_tokens.{label} has no agent_id. An agent token must name the \
+                     one agent it reaches."
+                )));
+            }
+            // Compared exactly as `agent_token_match` compares them: that
+            // function does no trimming, so `"tok"` and `" tok"` are two
+            // different credentials and are not a duplicate.
+            if let Some(other) = seen.insert(entry.token.as_str(), label) {
+                return Err(crate::error::SyscityError::Validation(format!(
+                    "security.agent_tokens.{label} and security.agent_tokens.{other} share the \
+                     same token, so which agent it reaches would be undecidable (the last \
+                     match wins, and map order changes between runs). Give each entry its own \
+                     token."
+                )));
+            }
+        }
+    }
+
     // Anonymous mode is loud, whatever else is configured: it is the difference
     // between "nobody has to authenticate" and "anyone who reaches this port
     // controls the machine's runtime".

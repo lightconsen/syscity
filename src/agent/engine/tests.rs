@@ -1246,7 +1246,7 @@ async fn test_cancelling_stops_a_streaming_reply() {
     let controller = crate::acp::ExecutionController::new();
     {
         let mut slot = agent.execution_controller.write().await;
-        *slot = Some(controller.clone());
+        slot.insert("conv-cancel".to_string(), controller.clone());
     }
 
     let mut context = Context::new("conv-cancel", "You are a test assistant", 100_000);

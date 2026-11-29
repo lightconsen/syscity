@@ -84,6 +84,15 @@ impl TaskRegistry {
         self.tasks.read().await.contains_key(name)
     }
 
+    /// Drop a registry entry without touching the task it names.
+    ///
+    /// For a task that has already finished on its own — it stays out of the
+    /// abort path and shutdown stops waiting on a name that is already done.
+    /// Nothing is aborted, so this cannot cut a task short.
+    pub async fn forget(&self, name: &str) {
+        self.tasks.write().await.remove(name);
+    }
+
     /// Abort and remove all tasks whose names start with `prefix`.
     pub async fn abort_matching(&self, prefix: &str) {
         let mut tasks = self.tasks.write().await;

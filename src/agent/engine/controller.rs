@@ -22,34 +22,84 @@ impl Agent {
         controller: Arc<ExecutionController>,
         max_iterations: usize,
     ) -> crate::Result<OutgoingMessage> {
-        {
-            let mut ctrl = self.execution_controller.write().await;
-            *ctrl = Some(controller);
-            let mut max_iter = self.max_tool_iterations_override.write().await;
-            *max_iter = Some(max_iterations);
-        }
+        let conversation_id = message.conversation_id.0.clone();
+        self.attach_controller(&conversation_id, controller, max_iterations)
+            .await;
 
         let result = self.process_message(message).await;
 
-        {
-            let mut ctrl = self.execution_controller.write().await;
-            *ctrl = None;
-            let mut max_iter = self.max_tool_iterations_override.write().await;
-            *max_iter = None;
-        }
+        self.detach_controller(&conversation_id).await;
 
         result
     }
 
-    /// Steer the running turn, if one is running.
+    /// Install this turn's controller and iteration budget under its
+    /// conversation id.
+    ///
+    /// Keyed by conversation because one agent runs many at once: a single
+    /// slot let the second turn to start overwrite the first's, so
+    /// `chat.abort` (and a steer) went to whichever conversation wrote last.
+    async fn attach_controller(
+        &self,
+        conversation_id: &str,
+        controller: Arc<ExecutionController>,
+        max_iterations: usize,
+    ) {
+        self.execution_controller
+            .write()
+            .await
+            .insert(conversation_id.to_string(), controller);
+        self.max_tool_iterations_override
+            .write()
+            .await
+            .insert(conversation_id.to_string(), max_iterations);
+    }
+
+    /// Remove this turn's controller and budget.
+    ///
+    /// Removes rather than clears to a `None`: another conversation's turn is
+    /// still running in the same map and must survive this one finishing.
+    async fn detach_controller(&self, conversation_id: &str) {
+        self.execution_controller
+            .write()
+            .await
+            .remove(conversation_id);
+        self.max_tool_iterations_override
+            .write()
+            .await
+            .remove(conversation_id);
+    }
+
+    /// The controller running `conversation_id`'s turn, if there is one.
+    pub(crate) async fn controller_for(
+        &self,
+        conversation_id: &str,
+    ) -> Option<Arc<ExecutionController>> {
+        self.execution_controller
+            .read()
+            .await
+            .get(conversation_id)
+            .cloned()
+    }
+
+    /// The max-iteration override for `conversation_id`'s turn, if one was
+    /// set.
+    pub(crate) async fn max_iterations_for(&self, conversation_id: &str) -> Option<usize> {
+        self.max_tool_iterations_override
+            .read()
+            .await
+            .get(conversation_id)
+            .copied()
+    }
+
+    /// Steer the running turn for `conversation_id`, if one is running.
     ///
     /// Returns `false` when no turn holds a controller — the caller then falls
     /// back to queueing the message for the next one. This is what
     /// `QueueMode::Steer` means: keep what the turn has already done and tell
     /// it the new thing, rather than throwing the turn away.
-    pub async fn steer(&self, message: impl Into<String>) -> bool {
-        let guard = self.execution_controller.read().await;
-        match guard.as_ref() {
+    pub async fn steer(&self, conversation_id: &str, message: impl Into<String>) -> bool {
+        match self.controller_for(conversation_id).await {
             Some(controller) => {
                 controller.steer(message);
                 true
@@ -216,23 +266,15 @@ impl Agent {
         controller: Arc<ExecutionController>,
         max_iterations: usize,
     ) -> crate::Result<OutgoingMessage> {
-        {
-            let mut ctrl = self.execution_controller.write().await;
-            *ctrl = Some(controller);
-            let mut max_iter = self.max_tool_iterations_override.write().await;
-            *max_iter = Some(max_iterations);
-        }
+        let conversation_id = message.conversation_id.0.clone();
+        self.attach_controller(&conversation_id, controller, max_iterations)
+            .await;
 
         let result = self
             .process_message_with_progress(message, progress_cb)
             .await;
 
-        {
-            let mut ctrl = self.execution_controller.write().await;
-            *ctrl = None;
-            let mut max_iter = self.max_tool_iterations_override.write().await;
-            *max_iter = None;
-        }
+        self.detach_controller(&conversation_id).await;
 
         result
     }
@@ -249,21 +291,12 @@ impl Agent {
     ) -> crate::Result<OutgoingMessage> {
         let conversation_id = message.conversation_id.0.clone();
 
-        {
-            let mut ctrl = self.execution_controller.write().await;
-            *ctrl = Some(controller);
-            let mut max_iter = self.max_tool_iterations_override.write().await;
-            *max_iter = Some(max_iterations);
-        }
+        self.attach_controller(&conversation_id, controller, max_iterations)
+            .await;
 
         let result = self.process_message(message).await;
 
-        {
-            let mut ctrl = self.execution_controller.write().await;
-            *ctrl = None;
-            let mut max_iter = self.max_tool_iterations_override.write().await;
-            *max_iter = None;
-        }
+        self.detach_controller(&conversation_id).await;
 
         // Run mode: discard the thread after execution
         {
@@ -272,5 +305,100 @@ impl Agent {
         }
 
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::super::super::Agent;
+    use crate::acp::ExecutionController;
+
+    fn test_agent() -> Agent {
+        Agent::new(
+            crate::agent::AgentConfig::default(),
+            Arc::new(crate::providers::mock::MockProvider::new()),
+            Arc::new(crate::tools::ToolRegistry::new()),
+        )
+    }
+
+    /// A steer must reach the conversation it names and no other.
+    ///
+    /// The slot used to be a single `Option`, so the second turn to start
+    /// overwrote the first's controller: `chat.abort` and a steer then went to
+    /// whichever conversation happened to write last. On a shared gateway that
+    /// is somebody else's turn.
+    #[tokio::test]
+    async fn steer_reaches_only_its_own_conversation() {
+        let agent = test_agent();
+        let alpha = ExecutionController::new();
+        let beta = ExecutionController::new();
+        agent.attach_controller("alpha", alpha.clone(), 10).await;
+        agent.attach_controller("beta", beta.clone(), 10).await;
+
+        assert!(agent.steer("alpha", "use the other tab").await);
+
+        assert_eq!(
+            alpha.drain_steers(),
+            vec!["use the other tab".to_string()],
+            "the steer belongs to the conversation that was named"
+        );
+        assert!(
+            beta.drain_steers().is_empty(),
+            "a steer must not leak into another conversation's turn"
+        );
+    }
+
+    /// Detaching one conversation's turn leaves the other's in place.
+    ///
+    /// Clearing the whole map on completion would cancel the live turn the
+    /// moment any other conversation finished.
+    #[tokio::test]
+    async fn detaching_one_turn_leaves_the_others_running() {
+        let agent = test_agent();
+        let alpha = ExecutionController::new();
+        let beta = ExecutionController::new();
+        agent.attach_controller("alpha", alpha.clone(), 10).await;
+        agent.attach_controller("beta", beta.clone(), 10).await;
+
+        agent.detach_controller("alpha").await;
+
+        assert!(
+            agent.controller_for("alpha").await.is_none(),
+            "the finished turn's slot is gone"
+        );
+        assert!(
+            agent.controller_for("beta").await.is_some(),
+            "the other conversation is still running"
+        );
+        assert!(agent.steer("beta", "keep going").await);
+        assert_eq!(beta.drain_steers(), vec!["keep going".to_string()]);
+        assert!(!agent.steer("alpha", "too late").await);
+    }
+
+    /// With no turn running, a steer reports that it was not delivered so the
+    /// caller can queue the message as the next turn instead.
+    #[tokio::test]
+    async fn steer_without_a_running_turn_reports_undelivered() {
+        let agent = test_agent();
+        assert!(!agent.steer("nobody-home", "hello").await);
+    }
+
+    /// The iteration budget is per-conversation for the same reason the
+    /// controller is: it is a property of the turn that asked for it.
+    #[tokio::test]
+    async fn iteration_budgets_are_per_conversation() {
+        let agent = test_agent();
+        agent
+            .attach_controller("alpha", ExecutionController::new(), 3)
+            .await;
+        agent
+            .attach_controller("beta", ExecutionController::new(), 40)
+            .await;
+
+        assert_eq!(agent.max_iterations_for("alpha").await, Some(3));
+        assert_eq!(agent.max_iterations_for("beta").await, Some(40));
+        assert_eq!(agent.max_iterations_for("gamma").await, None);
     }
 }

@@ -625,6 +625,75 @@ pub struct AgentOverrides {
     pub system_prompt: Option<String>,
     /// Maximum context window size (in tokens).
     pub max_context_tokens: Option<usize>,
+    /// Tools this agent may use, when the deployment narrows them.
+    ///
+    /// See [`AgentConfig::allowed_tools`]: `None` leaves the registry's
+    /// ordinary gates in charge, `Some` is an allowlist enforced both at
+    /// schema time and per call. Set this per agent so one employee's agent
+    /// cannot reach another's tools:
+    ///
+    /// ```toml
+    /// [agent_overrides."agent-zhangsan"]
+    /// allowed_tools = ["file_read", "file_write", "web_search", "memory"]
+    /// ```
+    pub allowed_tools: Option<Vec<String>>,
+    /// This agent's own daily LLM spend cap, in cents.
+    ///
+    /// The gateway-wide `[cost_guard]` is one budget for the whole process: on
+    /// a server hosting one agent per employee, one person's runaway loop
+    /// exhausts it and *every* agent is refused. This is that person's fair
+    /// share instead. `0` (or unset) means "no per-agent cap — the gateway-wide
+    /// one still applies".
+    pub daily_limit_cents: Option<u64>,
+    /// This agent's own provider-calls-per-hour cap.
+    ///
+    /// See [`AgentOverrides::daily_limit_cents`]. `0` (or unset) means no
+    /// per-agent cap.
+    pub hourly_action_limit: Option<u64>,
+    /// This agent's own narrowing of the gateway `[permissions]` posture.
+    ///
+    /// See [`AgentConfig::permissions`](crate::agent::AgentConfig): a stricter
+    /// mode plus extra `deny`/`ask` rules. Narrow-only — no `allow` — so an
+    /// agent's own config cannot loosen what the operator set.
+    ///
+    /// ```toml
+    /// [agent_overrides."agent-zhangsan".permissions]
+    /// mode = "plan"
+    /// deny = ["shell:rm -rf*"]
+    /// ```
+    pub permissions: Option<crate::tools::AgentPermissions>,
+    /// Who may *use* this agent, by the user id their channel established.
+    ///
+    /// Use authorization, not authentication: it decides which messages reach
+    /// this agent, after the channel has already decided who the sender is.
+    /// Unset (or containing `"*"`) means anyone who can reach the gateway may
+    /// use the agent — the behaviour before this existed.
+    ///
+    /// ```toml
+    /// [agent_overrides."agent-zhangsan"]
+    /// allowed_users = ["zhangsan"]
+    /// ```
+    ///
+    /// The id must match what the channel reports: a Telegram numeric user id,
+    /// an iMessage handle, or `"shared"` / `"tailscale"` for the gateway's own
+    /// single-identity modes. Under `shared_token` every caller resolves to
+    /// `"shared"`, so a per-agent list there cannot distinguish people — use
+    /// device pairing or channel ids if that matters.
+    pub allowed_users: Option<Vec<String>>,
+    /// The user this agent belongs to, when it is one person's assistant.
+    ///
+    /// Descriptive, not authoritative: `allowed_users` decides who may *use*
+    /// the agent, and this only records who it is *for*, so a client can group
+    /// "my agents" apart from the team's. Unset means a shared/team agent.
+    ///
+    /// ```toml
+    /// [agent_overrides."agent-zhangsan"]
+    /// owner = "zhangsan"
+    /// ```
+    ///
+    /// Set automatically by `agents.create` to the caller's principal; an
+    /// operator writing this by hand is doing the same thing expressly.
+    pub owner: Option<String>,
 }
 
 impl AgentOverrides {
@@ -637,6 +706,12 @@ impl AgentOverrides {
             && self.workspace_only.is_none()
             && self.system_prompt.is_none()
             && self.max_context_tokens.is_none()
+            && self.allowed_tools.is_none()
+            && self.daily_limit_cents.is_none()
+            && self.hourly_action_limit.is_none()
+            && self.permissions.is_none()
+            && self.allowed_users.is_none()
+            && self.owner.is_none()
     }
 
     /// Overlay every non-`None` field onto a base `AgentConfig`.
@@ -662,6 +737,15 @@ impl AgentOverrides {
         if let Some(v) = self.max_context_tokens {
             cfg.max_context_tokens = v;
         }
+        if let Some(v) = &self.allowed_tools {
+            cfg.allowed_tools = Some(v.clone());
+        }
+        if let Some(v) = &self.permissions {
+            cfg.permissions = Some(v.clone());
+        }
+        if let Some(v) = &self.owner {
+            cfg.owner = Some(v.clone());
+        }
     }
 }
 
@@ -682,6 +766,47 @@ impl Default for KnowledgeBaseConfig {
             max_concurrent_ingests: 2,
         }
     }
+}
+
+/// Parse a `config.set agent_overrides.<id>.permissions` value.
+///
+/// Shape: `{ "mode": "plan", "deny": ["shell:rm*"], "ask": ["web_fetch"] }`,
+/// every key optional. Kept apart from the big match arm so it is unit-testable
+/// on its own — this is the one arm whose whole job is refusing a bad value
+/// (a misparsed narrowing would silently widen an agent's surface).
+fn parse_agent_permissions(
+    value: &serde_json::Value,
+) -> std::result::Result<crate::tools::AgentPermissions, String> {
+    let obj = value
+        .as_object()
+        .ok_or_else(|| "permissions must be an object".to_string())?;
+    let string_list = |key: &str| -> std::result::Result<Vec<String>, String> {
+        match obj.get(key) {
+            None | Some(serde_json::Value::Null) => Ok(Vec::new()),
+            Some(serde_json::Value::Array(items)) => items
+                .iter()
+                .map(|item| {
+                    item.as_str()
+                        .map(str::to_string)
+                        .ok_or_else(|| format!("permissions.{key} must be an array of strings"))
+                })
+                .collect(),
+            Some(_) => Err(format!("permissions.{key} must be an array of strings")),
+        }
+    };
+    let mode = match obj.get("mode") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(s)) => Some(
+            crate::tools::PermissionMode::parse(s)
+                .ok_or_else(|| format!("unknown permissions.mode: '{s}'"))?,
+        ),
+        Some(_) => return Err("permissions.mode must be a string".to_string()),
+    };
+    Ok(crate::tools::AgentPermissions {
+        mode,
+        deny: string_list("deny")?,
+        ask: string_list("ask")?,
+    })
 }
 
 /// Default search provider name
@@ -1317,6 +1442,30 @@ pub struct SecurityConfig {
     /// Shared secret token for simple authentication
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shared_token: Option<String>,
+    /// Tokens that reach exactly one agent, keyed by an operator-chosen label.
+    ///
+    /// A `shared_token` says "you may use this gateway" and resolves to the
+    /// literal principal `"shared"`, so every holder is the same person. An
+    /// entry here says "you are *this person*, and you may use *this agent*":
+    /// the token authenticates as `principal`, the connection carries a
+    /// `bound_agent` that every agent-selecting surface enforces, and the
+    /// method surface narrows to what a single-agent client needs
+    /// ([`crate::gateway::ws::bound`]).
+    ///
+    /// This is what lets a Desktop app on someone's own machine be configured
+    /// with a remote gateway and one agent's credential, and be unable to reach
+    /// anything else — including the operator's config, plugins and other
+    /// agents.
+    ///
+    /// ```toml
+    /// [security.agent_tokens.alice]
+    /// token = "…"
+    /// principal = "alice"
+    /// agent_id = "secretary-alice"
+    /// scopes = ["chat", "read"]            # the default
+    /// ```
+    #[serde(default)]
+    pub agent_tokens: HashMap<String, AgentTokenEntry>,
 
     // ── Scope entitlements ───────────────────────────────────────────────
     //
@@ -1509,6 +1658,71 @@ fn default_tailscale_ttl() -> u64 {
     300
 }
 
+/// One agent-scoped credential, declared under `[security.agent_tokens.<label>]`.
+///
+/// The label is only for the operator's own bookkeeping and for log lines; what
+/// the credential is worth comes entirely from these fields. See
+/// [`SecurityConfig::agent_tokens`] for what an entry does.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct AgentTokenEntry {
+    /// The credential itself.
+    ///
+    /// Not `Option`: an entry with no token would authenticate nobody and is
+    /// almost certainly one field left unwritten, so a missing token is a
+    /// config error the loader reports rather than a silently inert entry.
+    /// Prefer `SYSCITY_AGENT_TOKEN_<LABEL>` over writing it here — a token in a
+    /// file is a token in every backup and every `git add -A`.
+    pub token: String,
+    /// The principal this credential *is* — the name the router compares
+    /// against `[agent_overrides.<agent>] allowed_users`.
+    ///
+    /// Empty means "use the label", which is the common case: the table key is
+    /// already the person's name.
+    #[serde(default)]
+    pub principal: String,
+    /// The one agent this credential may reach.
+    ///
+    /// Required. An empty agent would make the credential a weaker
+    /// `shared_token` — authenticated, scoped, and free to reach every agent —
+    /// which is not what an operator writing this table means.
+    pub agent_id: String,
+    /// What the credential is worth, subject to the same narrowing as every
+    /// other credential (`protocol::resolve_scopes`).
+    ///
+    /// Defaults to [`default_agent_token_scopes`] — `chat`, `read` and
+    /// `write`: no `admin`, no `pairing`. A person's Desktop needs to open and
+    /// manage its own sessions, and the agent-bound method surface refuses
+    /// every deployment-wide write regardless of scope, so `write` here means
+    /// "the caller's own conversations". An operator who wants less says so
+    /// explicitly (`scopes = ["chat", "read"]`).
+    #[serde(default = "default_agent_token_scopes")]
+    pub scopes: Vec<String>,
+}
+
+impl Default for AgentTokenEntry {
+    fn default() -> Self {
+        Self {
+            token: String::new(),
+            principal: String::new(),
+            agent_id: String::new(),
+            scopes: default_agent_token_scopes(),
+        }
+    }
+}
+
+impl AgentTokenEntry {
+    /// The principal name to authenticate as: the declared one, or the table
+    /// label when it was left empty.
+    pub fn principal_or_label(&self, label: &str) -> String {
+        if self.principal.trim().is_empty() {
+            label.to_string()
+        } else {
+            self.principal.trim().to_string()
+        }
+    }
+}
+
 /// Rate limiting configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 // A partial table in the config file must fill the rest from the defaults
@@ -1615,6 +1829,29 @@ pub fn default_device_scopes() -> Vec<String> {
     default_local_scopes()
 }
 
+/// Scopes an agent token is worth when its entry names none.
+///
+/// `chat` and `read` are what a conversation needs; `write` is what opening a
+/// session and managing it needs, and the runtime supports none of them
+/// without it. `write` looks dangerous on a token whose holder is not the
+/// operator — and on an *unbound* credential it would be, since it reaches
+/// `config.set`, `agents.update`, `plugins.*` and `computer.run`. An agent
+/// token cannot be unbound (`agent_id` is required), and the agent-bound
+/// method surface (`ws::bound::ALLOWED`) refuses every one of those methods
+/// before a scope is consulted for it. The only write-scoped methods left are
+/// the caller's own conversations, which is exactly what a person's Desktop
+/// is for.
+///
+/// The scope still narrows: an operator who wants a token that can read and
+/// talk but not open or change sessions writes `scopes = ["chat", "read"]`.
+pub fn default_agent_token_scopes() -> Vec<String> {
+    vec![
+        crate::gateway::protocol::SCOPE_CHAT.to_string(),
+        crate::gateway::protocol::SCOPE_READ.to_string(),
+        crate::gateway::protocol::SCOPE_WRITE.to_string(),
+    ]
+}
+
 /// Default cap on simultaneous WebSocket connections.
 pub fn default_max_ws_connections() -> usize {
     256
@@ -1628,6 +1865,7 @@ impl Default for SecurityConfig {
             pairing_required: false,
             auth_mode: crate::gateway::protocol::AuthMode::None,
             shared_token: None,
+            agent_tokens: HashMap::new(),
             local_scopes: default_local_scopes(),
             shared_token_scopes: default_shared_token_scopes(),
             device_scopes: default_device_scopes(),
@@ -1654,6 +1892,43 @@ impl Default for SecurityConfig {
             guardian: false,
             guardian_model: None,
         }
+    }
+}
+
+impl SecurityConfig {
+    /// The agent token entry `presented` matches, if any.
+    ///
+    /// Compared in constant time per entry, like
+    /// [`crate::gateway::middleware::shared_token_matches`] — a token compare
+    /// that returns early on the first differing byte leaks the length of the
+    /// shared prefix to anyone who can time the handshake.
+    ///
+    /// The scan is over the whole table regardless of where the match is, so
+    /// the number of entries compared does not depend on which one matched. An
+    /// empty configured token never matches: that shape is a config mistake,
+    /// and treating `"" == ""` as a credential would hand the agent to anyone
+    /// who sends an empty token.
+    pub fn agent_token_match(&self, presented: &str) -> Option<(&str, &AgentTokenEntry)> {
+        use subtle::ConstantTimeEq;
+        if presented.is_empty() {
+            return None;
+        }
+        let candidate = presented.as_bytes();
+        let mut found: Option<(&str, &AgentTokenEntry)> = None;
+        for (label, entry) in &self.agent_tokens {
+            if entry.token.is_empty() {
+                continue;
+            }
+            // Lengths are fixed by the token itself and are not secret; the
+            // comparison over the bytes is what is constant-time.
+            let matches: bool = entry.token.as_bytes().ct_eq(candidate).into();
+            if matches {
+                // No early return on a match: the work done must not depend on
+                // which entry matched.
+                found = Some((label.as_str(), entry));
+            }
+        }
+        found
     }
 }
 
@@ -1806,6 +2081,25 @@ pub struct ChannelConfig {
     pub block_from: Vec<String>,
     /// Agent ID to route to (None = default)
     pub agent_id: Option<String>,
+    /// Per-user agent assignments for this channel instance.
+    ///
+    /// This is what makes one bot serve several people, each with their own
+    /// agent:
+    ///
+    /// ```toml
+    /// [channels.company_wecom]
+    /// channel_type = "wecom"
+    /// [channels.company_wecom.users]
+    /// "zhangsan" = "agent-zhangsan"
+    /// "lisi"     = "agent-lisi"
+    /// ```
+    ///
+    /// A user not listed here falls back to `agent_id`, then to the global
+    /// default. Bindings are seeded into the router at startup and the router
+    /// keeps any learned during the run, so a user who is moved here takes
+    /// effect on restart, which is when the config is re-read anyway.
+    #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
+    pub users: HashMap<String, String>,
 }
 
 /// Channels default to enabled, matching what `ChannelConfig::new` sets.
@@ -1825,6 +2119,7 @@ impl ChannelConfig {
             allow_from: Vec::new(),
             block_from: Vec::new(),
             agent_id: None,
+            users: HashMap::new(),
         }
     }
 
@@ -1940,6 +2235,51 @@ impl GatewayConfig {
         }
     }
 
+    /// `(daily_cents, hourly_actions)` per-agent caps for `agent_id`.
+    ///
+    /// `(0, 0)` when the agent has no entry or leaves both unset, which the
+    /// guard reads as "no per-agent cap". These do not live on
+    /// [`AgentConfig`]: the budget belongs to the process-wide guard, not to
+    /// the agent's own description, and an agent that never runs should not
+    /// carry a counter.
+    pub fn agent_cost_limits(&self, agent_id: &str) -> (u64, u64) {
+        match self.agent_overrides.get(agent_id) {
+            Some(o) => (o.daily_limit_cents.unwrap_or(0), o.hourly_action_limit.unwrap_or(0)),
+            None => (0, 0),
+        }
+    }
+
+    /// Every `agent_overrides` entry that sets a cost cap.
+    pub fn per_agent_cost_limits(&self) -> Vec<(String, u64, u64)> {
+        self.agent_overrides
+            .iter()
+            .filter_map(|(id, o)| {
+                if o.daily_limit_cents.is_none() && o.hourly_action_limit.is_none() {
+                    return None;
+                }
+                Some((
+                    id.clone(),
+                    o.daily_limit_cents.unwrap_or(0),
+                    o.hourly_action_limit.unwrap_or(0),
+                ))
+            })
+            .collect()
+    }
+
+    /// Every `agent_overrides` entry that restricts who may use the agent.
+    ///
+    /// Mirrors [`Self::per_agent_cost_limits`]: the router is seeded from this
+    /// at startup so a configured list holds before anyone has sent a message.
+    pub fn per_agent_allowed_users(&self) -> Vec<(String, Vec<String>)> {
+        self.agent_overrides
+            .iter()
+            .filter_map(|(id, o)| {
+                let list = o.allowed_users.as_ref().filter(|l| !l.is_empty())?;
+                Some((id.clone(), list.clone()))
+            })
+            .collect()
+    }
+
     /// Apply a single per-agent override field from a `config.set` JSON value.
     ///
     /// `field` is the final path segment (e.g. `"temperature"`). A `Null`
@@ -1956,6 +2296,54 @@ impl GatewayConfig {
         let invalid = |msg: String| ConfigError::InvalidValue {
             key: format!("agent_overrides.{}.{}", agent_id, field),
             message: msg,
+        };
+
+        // A `permissions` value is parsed *before* the override entry exists:
+        // the arm below is the one whose whole job is refusing a bad value, and
+        // a refusal must not leave a phantom empty agent behind. (The numeric
+        // fields reuse `entry().or_default()` for a cheap hot path and are
+        // dropped by the empty-entry cleanup at the end on their error path.)
+        let parsed_permissions = if field == "permissions" && !value.is_null() {
+            Some(parse_agent_permissions(value).map_err(invalid)?)
+        } else {
+            None
+        };
+
+        // `allowed_users` is parsed up front for the same reason: a refused
+        // value must not leave a phantom empty entry behind, and the `?` inside
+        // the arm below would return past the empty-entry cleanup.
+        let parsed_allowed_users = if field == "allowed_users" && !value.is_null() {
+            Some(
+                value
+                    .as_array()
+                    .ok_or_else(|| invalid("allowed_users must be an array of strings".into()))?
+                    .iter()
+                    .map(|item| {
+                        item.as_str().map(str::to_string).ok_or_else(|| {
+                            invalid("allowed_users must be an array of strings".into())
+                        })
+                    })
+                    .collect::<std::result::Result<Vec<String>, ConfigError>>()?,
+            )
+        } else {
+            None
+        };
+
+        // `owner` is parsed up front for the same reason: a refused value must
+        // not leave a phantom empty entry behind, and the `?` inside the arm
+        // below would return past the empty-entry cleanup.
+        let parsed_owner = if field == "owner" && !value.is_null() {
+            let raw = value
+                .as_str()
+                .ok_or_else(|| invalid("owner must be a string".into()))?;
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        } else {
+            None
         };
 
         let overrides = self
@@ -2075,6 +2463,135 @@ impl GatewayConfig {
                     overrides.max_context_tokens = Some(v);
                     c
                 }
+            }
+            "allowed_tools" => {
+                // Null or `[]` clears the allowlist, restoring the registry's
+                // ordinary gates. An empty list is far likelier to be a caller
+                // clearing the field than an intentional full lockout.
+                if value.is_null() {
+                    let c = overrides.allowed_tools.is_some();
+                    overrides.allowed_tools = None;
+                    c
+                } else {
+                    let v: Vec<String> = value
+                        .as_array()
+                        .ok_or_else(|| invalid("allowed_tools must be an array of strings".into()))?
+                        .iter()
+                        .map(|item| {
+                            item.as_str().map(str::to_string).ok_or_else(|| {
+                                invalid("allowed_tools must be an array of strings".into())
+                            })
+                        })
+                        .collect::<std::result::Result<Vec<String>, ConfigError>>()?;
+                    if v.is_empty() {
+                        let c = overrides.allowed_tools.is_some();
+                        overrides.allowed_tools = None;
+                        c
+                    } else {
+                        let c = overrides.allowed_tools.as_ref() != Some(&v);
+                        overrides.allowed_tools = Some(v);
+                        c
+                    }
+                }
+            }
+            "daily_limit_cents" => {
+                if value.is_null() {
+                    let c = overrides.daily_limit_cents.is_some();
+                    overrides.daily_limit_cents = None;
+                    c
+                } else {
+                    let v = value.as_u64().ok_or_else(|| {
+                        invalid("daily_limit_cents must be a non-negative integer".into())
+                    })?;
+                    let c = overrides.daily_limit_cents != Some(v);
+                    overrides.daily_limit_cents = Some(v);
+                    c
+                }
+            }
+            "hourly_action_limit" => {
+                if value.is_null() {
+                    let c = overrides.hourly_action_limit.is_some();
+                    overrides.hourly_action_limit = None;
+                    c
+                } else {
+                    let v = value.as_u64().ok_or_else(|| {
+                        invalid("hourly_action_limit must be a non-negative integer".into())
+                    })?;
+                    let c = overrides.hourly_action_limit != Some(v);
+                    overrides.hourly_action_limit = Some(v);
+                    c
+                }
+            }
+            "permissions" => {
+                // Null clears the narrowing and restores the gateway posture.
+                // A `mode` that fails to parse is refused rather than silently
+                // treated as "inherit" — a typo in a narrowing must not widen
+                // the agent's surface. Parsed up front, so a refusal never
+                // creates the entry.
+                if value.is_null() {
+                    let c = overrides.permissions.is_some();
+                    overrides.permissions = None;
+                    c
+                } else {
+                    let v = match parsed_permissions {
+                        Some(v) => v,
+                        // Unreachable: parsed up front for exactly this
+                        // non-null branch. Refused rather than panicked.
+                        None => {
+                            return Err(crate::SyscityError::Config(invalid(
+                                "permissions must be an object".into(),
+                            )))
+                        }
+                    };
+                    let c = overrides.permissions.as_ref() != Some(&v);
+                    overrides.permissions = Some(v);
+                    c
+                }
+            }
+            "allowed_users" => {
+                // Null or `[]` lifts the restriction — the agent becomes
+                // usable by anyone who can reach the gateway, as before this
+                // existed. `["*"]` says the same thing explicitly. An empty
+                // list is far likelier to be a caller clearing the field than
+                // an intentional lockout, and the two would be indistinguishable
+                // in `config.get`.
+                if value.is_null() {
+                    let c = overrides.allowed_users.is_some();
+                    overrides.allowed_users = None;
+                    c
+                } else {
+                    // Parsed and validated before the entry existed; this is
+                    // only the store step.
+                    let v = match parsed_allowed_users {
+                        Some(v) => v,
+                        // Unreachable: parsed up front for this branch.
+                        None => {
+                            return Err(crate::SyscityError::Config(invalid(
+                                "allowed_users must be an array of strings".into(),
+                            )))
+                        }
+                    };
+                    if v.is_empty() {
+                        let c = overrides.allowed_users.is_some();
+                        overrides.allowed_users = None;
+                        c
+                    } else {
+                        let c = overrides.allowed_users.as_ref() != Some(&v);
+                        overrides.allowed_users = Some(v);
+                        c
+                    }
+                }
+            }
+            "owner" => {
+                // Null (or an empty/whitespace string) means "shared agent",
+                // which is what an absent owner already means. Storing the
+                // empty string instead would make `config.get` report an owner
+                // that matches no user id.
+                //
+                // Anything else that is not a string was refused up front.
+                let c = overrides.owner != parsed_owner;
+                overrides.owner = parsed_owner;
+                c
             }
             other => {
                 return Err(crate::SyscityError::Config(ConfigError::InvalidValue {
@@ -2454,6 +2971,51 @@ shared_token = "abc"
     }
 
     #[test]
+    fn allowed_tools_override_reaches_the_agent_config() {
+        let mut config = GatewayConfig::default();
+        assert!(config
+            .apply_agent_override_field(
+                "zhangsan",
+                "allowed_tools",
+                &serde_json::json!(["file_read", "web_search"])
+            )
+            .unwrap());
+
+        let mut base = AgentConfig::default();
+        assert!(base.allowed_tools.is_none());
+        config.apply_agent_overrides("zhangsan", &mut base);
+        assert_eq!(
+            base.allowed_tools.as_deref(),
+            Some(&["file_read".to_string(), "web_search".to_string()][..])
+        );
+    }
+
+    #[test]
+    fn allowed_tools_override_empty_or_null_clears() {
+        let mut config = GatewayConfig::default();
+        config
+            .apply_agent_override_field("zhangsan", "allowed_tools", &serde_json::json!(["a"]))
+            .unwrap();
+        assert!(config
+            .apply_agent_override_field("zhangsan", "allowed_tools", &serde_json::json!([]))
+            .unwrap());
+        // An empty list is a caller clearing the field, not an intentional
+        // lockout — and it drops the now-empty override entry.
+        assert!(!config.agent_overrides.contains_key("zhangsan"));
+    }
+
+    #[test]
+    fn allowed_tools_override_rejects_non_array() {
+        let mut config = GatewayConfig::default();
+        assert!(config
+            .apply_agent_override_field("zhangsan", "allowed_tools", &serde_json::json!("shell"))
+            .is_err());
+        assert!(config
+            .apply_agent_override_field("zhangsan", "allowed_tools", &serde_json::json!([1]))
+            .is_err());
+    }
+
+    #[test]
     fn clear_agent_overrides_resets_whole_agent() {
         let mut config = GatewayConfig::default();
         config
@@ -2462,6 +3024,283 @@ shared_token = "abc"
         assert!(config.agent_overrides.contains_key("coder"));
         config.clear_agent_overrides("coder");
         assert!(!config.agent_overrides.contains_key("coder"));
+    }
+
+    // ── Per-agent permission narrowing ──────────────────────────────────────
+
+    #[test]
+    fn permissions_override_reaches_the_agent_config() {
+        let mut config = GatewayConfig::default();
+        assert!(config
+            .apply_agent_override_field(
+                "zhangsan",
+                "permissions",
+                &serde_json::json!({ "mode": "plan", "deny": ["shell:rm -rf*"] })
+            )
+            .unwrap());
+
+        let mut base = AgentConfig::default();
+        assert!(base.permissions.is_none());
+        config.apply_agent_overrides("zhangsan", &mut base);
+        let perms = base.permissions.expect("the narrowing reached the agent");
+        assert_eq!(perms.mode, Some(crate::tools::PermissionMode::Plan));
+        assert_eq!(perms.deny, vec!["shell:rm -rf*".to_string()]);
+        assert!(perms.ask.is_empty());
+    }
+
+    #[test]
+    fn allowed_users_override_round_trips_and_clears() {
+        let mut config = GatewayConfig::default();
+        assert!(config
+            .apply_agent_override_field(
+                "zhangsan",
+                "allowed_users",
+                &serde_json::json!(["zhangsan", "u-42"])
+            )
+            .unwrap());
+        assert_eq!(
+            config
+                .agent_overrides
+                .get("zhangsan")
+                .unwrap()
+                .allowed_users,
+            Some(vec!["zhangsan".to_string(), "u-42".to_string()])
+        );
+        assert_eq!(
+            config.per_agent_allowed_users(),
+            vec![("zhangsan".to_string(), vec!["zhangsan".to_string(), "u-42".to_string()])]
+        );
+
+        // Same list again is no change; a different one is.
+        assert!(!config
+            .apply_agent_override_field(
+                "zhangsan",
+                "allowed_users",
+                &serde_json::json!(["zhangsan", "u-42"])
+            )
+            .unwrap());
+        assert!(config
+            .apply_agent_override_field("zhangsan", "allowed_users", &serde_json::json!(["u-42"]))
+            .unwrap());
+
+        // `[]` and null both lift the restriction, and the entry is dropped
+        // rather than lingering as an empty table.
+        assert!(config
+            .apply_agent_override_field("zhangsan", "allowed_users", &serde_json::json!([]))
+            .unwrap());
+        assert!(!config.agent_overrides.contains_key("zhangsan"));
+        assert!(config.per_agent_allowed_users().is_empty());
+
+        config
+            .apply_agent_override_field("lisi", "allowed_users", &serde_json::json!(["u-7"]))
+            .unwrap();
+        assert!(config
+            .apply_agent_override_field("lisi", "allowed_users", &serde_json::Value::Null)
+            .unwrap());
+        assert!(!config.agent_overrides.contains_key("lisi"));
+    }
+
+    /// A malformed list is refused, not silently treated as "unrestricted" —
+    /// a typo must not open an agent to everyone.
+    #[test]
+    fn allowed_users_override_rejects_junk() {
+        let mut config = GatewayConfig::default();
+        for bad in [
+            serde_json::json!("zhangsan"),
+            serde_json::json!(42),
+            serde_json::json!([1, 2]),
+            serde_json::json!({ "who": "zhangsan" }),
+        ] {
+            assert!(
+                config
+                    .apply_agent_override_field("zhangsan", "allowed_users", &bad)
+                    .is_err(),
+                "{bad} must be refused"
+            );
+            assert!(
+                !config.agent_overrides.contains_key("zhangsan"),
+                "a refused value must not leave an entry behind ({bad})"
+            );
+        }
+    }
+
+    /// An agent with no `allowed_users` never appears in the seed list, so the
+    /// router keeps treating it as unrestricted.
+    #[test]
+    fn per_agent_allowed_users_skips_unrestricted_and_empty_listings() {
+        let mut config = GatewayConfig::default();
+        config
+            .agent_overrides
+            .entry("free".to_string())
+            .or_default();
+        config
+            .apply_agent_override_field("empty", "allowed_users", &serde_json::json!(["x"]))
+            .unwrap();
+        config
+            .agent_overrides
+            .get_mut("empty")
+            .unwrap()
+            .allowed_users = Some(Vec::new());
+
+        assert!(config.per_agent_allowed_users().is_empty());
+    }
+
+    /// `owner` is stored, trimmed, and cleared like every other override — and
+    /// clearing it must drop the entry, so `config.get` cannot report a shared
+    /// agent as owned.
+    #[test]
+    fn owner_override_round_trips_and_clears() {
+        let mut config = GatewayConfig::default();
+        assert!(config
+            .apply_agent_override_field("zhangsan", "owner", &serde_json::json!("zhangsan"))
+            .unwrap());
+        assert_eq!(
+            config
+                .agent_overrides
+                .get("zhangsan")
+                .unwrap()
+                .owner
+                .as_deref(),
+            Some("zhangsan")
+        );
+
+        // Same value → no change; whitespace is trimmed before comparison.
+        assert!(!config
+            .apply_agent_override_field("zhangsan", "owner", &serde_json::json!("zhangsan"))
+            .unwrap());
+        assert!(!config
+            .apply_agent_override_field("zhangsan", "owner", &serde_json::json!("  zhangsan  "))
+            .unwrap());
+
+        // Null and the empty/whitespace string all mean "shared agent", and
+        // they drop the entry rather than leaving an empty table behind.
+        for clear in [
+            serde_json::Value::Null,
+            serde_json::json!(""),
+            serde_json::json!("   "),
+        ] {
+            config
+                .apply_agent_override_field("zhangsan", "owner", &serde_json::json!("zhangsan"))
+                .unwrap();
+            config
+                .apply_agent_override_field("zhangsan", "owner", &clear)
+                .unwrap();
+            assert!(
+                !config.agent_overrides.contains_key("zhangsan"),
+                "{clear} must clear the entry"
+            );
+        }
+    }
+
+    /// A non-string `owner` is refused outright. Quietly treating `42` as
+    /// "shared" would let a typo silently detach an agent from its owner.
+    #[test]
+    fn owner_override_rejects_non_strings() {
+        let mut config = GatewayConfig::default();
+        for bad in [
+            serde_json::json!(42),
+            serde_json::json!(["zhangsan"]),
+            serde_json::json!({}),
+        ] {
+            assert!(
+                config
+                    .apply_agent_override_field("zhangsan", "owner", &bad)
+                    .is_err(),
+                "{bad} must be refused"
+            );
+            assert!(!config.agent_overrides.contains_key("zhangsan"));
+        }
+    }
+
+    /// The override reaches the effective config through `apply_to`, which is
+    /// the only path from TOML to a running agent.
+    #[test]
+    fn owner_override_reaches_the_agent_config() {
+        let mut config = GatewayConfig::default();
+        config
+            .apply_agent_override_field("zhangsan", "owner", &serde_json::json!("zhangsan"))
+            .unwrap();
+        let mut cfg = AgentConfig::default();
+        assert_eq!(cfg.owner, None, "the base config has no owner");
+        config.apply_agent_overrides("zhangsan", &mut cfg);
+        assert_eq!(cfg.owner.as_deref(), Some("zhangsan"));
+    }
+
+    /// A `[agent_overrides.x]` table that sets only `owner` must survive
+    /// `is_empty()` — otherwise it would be dropped as an empty table and the
+    /// ownership would vanish on the next read.
+    #[test]
+    fn owner_alone_keeps_an_override_entry() {
+        let mut config = GatewayConfig::default();
+        config
+            .apply_agent_override_field("zhangsan", "owner", &serde_json::json!("zhangsan"))
+            .unwrap();
+        assert!(config.agent_overrides.contains_key("zhangsan"));
+        assert!(!config.agent_overrides.get("zhangsan").unwrap().is_empty());
+    }
+
+    /// A narrowing is narrow-only, so it must not be possible to write an
+    /// `allow` through this path — the field is not read, and a value that
+    /// carries one still produces no allow list.
+    #[test]
+    fn permissions_override_has_no_allow() {
+        let mut config = GatewayConfig::default();
+        config
+            .apply_agent_override_field(
+                "zhangsan",
+                "permissions",
+                &serde_json::json!({ "allow": ["shell:rm*"] }),
+            )
+            .unwrap();
+        let agent = config
+            .agent_overrides
+            .get("zhangsan")
+            .expect("stored")
+            .permissions
+            .clone()
+            .expect("parsed");
+        assert!(agent.is_empty(), "an allow-only value narrows nothing: {agent:?}");
+    }
+
+    #[test]
+    fn permissions_override_null_clears() {
+        let mut config = GatewayConfig::default();
+        config
+            .apply_agent_override_field(
+                "zhangsan",
+                "permissions",
+                &serde_json::json!({ "mode": "plan" }),
+            )
+            .unwrap();
+        assert!(config
+            .apply_agent_override_field("zhangsan", "permissions", &serde_json::json!(null))
+            .unwrap());
+        assert!(!config.agent_overrides.contains_key("zhangsan"));
+    }
+
+    /// A bad mode must be refused, not silently treated as "inherit": a typo in
+    /// a narrowing that widens the agent's surface is the failure this guards.
+    #[test]
+    fn permissions_override_rejects_junk() {
+        let mut config = GatewayConfig::default();
+        assert!(config
+            .apply_agent_override_field(
+                "zhangsan",
+                "permissions",
+                &serde_json::json!({ "mode": "neon" })
+            )
+            .is_err());
+        assert!(config
+            .apply_agent_override_field(
+                "zhangsan",
+                "permissions",
+                &serde_json::json!({ "deny": "shell" })
+            )
+            .is_err());
+        assert!(config
+            .apply_agent_override_field("zhangsan", "permissions", &serde_json::json!("plan"))
+            .is_err());
+        assert!(config.agent_overrides.is_empty(), "nothing was stored");
     }
 
     #[test]
@@ -2582,5 +3421,92 @@ shared_token = "abc"
         let config = GatewayConfig::default();
         let value = serde_json::to_value(&config).unwrap();
         assert_eq!(config_revision(&config), config_json_hash(&value));
+    }
+
+    /// `[security.agent_tokens.<label>]` parses, and the three ways a token can
+    /// be wrong (empty presented, empty configured, absent) all yield no
+    /// credential — an empty token must never be treated as a match, or the
+    /// agent would be open to anyone who sends nothing.
+    #[test]
+    fn agent_token_match_finds_the_entry_and_nothing_else() {
+        let mut config = GatewayConfig::default();
+        config.security.agent_tokens.insert(
+            "alice".into(),
+            AgentTokenEntry {
+                token: "tok-alice".into(),
+                principal: String::new(),
+                agent_id: "alpha".into(),
+                scopes: default_agent_token_scopes(),
+            },
+        );
+        config.security.agent_tokens.insert(
+            "bob".into(),
+            AgentTokenEntry {
+                token: String::new(),
+                principal: "robert".into(),
+                agent_id: "beta".into(),
+                scopes: default_agent_token_scopes(),
+            },
+        );
+
+        let (label, entry) = config
+            .security
+            .agent_token_match("tok-alice")
+            .expect("the configured token matches");
+        assert_eq!(label, "alice");
+        assert_eq!(entry.agent_id, "alpha");
+        assert_eq!(entry.principal_or_label(label), "alice", "an empty principal is the label");
+
+        assert!(
+            config.security.agent_token_match("tok-bob").is_none(),
+            "an entry with an empty configured token authenticates nobody"
+        );
+        assert!(
+            config.security.agent_token_match("").is_none(),
+            "an empty presented token never matches, even against an empty entry"
+        );
+        assert!(config.security.agent_token_match("tok-alice ").is_none(), "no trimming");
+        assert!(config.security.agent_token_match("tok-ali").is_none(), "no prefix match");
+    }
+
+    /// A sparse `[security.agent_tokens.<label>]` table must fill `principal`
+    /// and `scopes` from their defaults, and an entry must round-trip through
+    /// TOML — the operator writes this table by hand.
+    #[test]
+    fn agent_token_entry_parses_sparse_and_round_trips() {
+        let parsed: GatewayConfig = toml::from_str(
+            r#"
+[security]
+auth_mode = "token"
+
+[security.agent_tokens.alice]
+token = "tok"
+agent_id = "alpha"
+"#,
+        )
+        .expect("a sparse agent token table must deserialize");
+
+        let entry = parsed
+            .security
+            .agent_tokens
+            .get("alice")
+            .expect("the entry is present");
+        assert_eq!(entry.token, "tok");
+        assert_eq!(entry.agent_id, "alpha");
+        assert_eq!(entry.principal, "", "principal defaults to empty = use the label");
+        assert_eq!(entry.scopes, default_agent_token_scopes());
+        assert!(
+            entry
+                .scopes
+                .contains(&crate::gateway::protocol::SCOPE_WRITE.to_string()),
+            "sessions.create is write-scoped; without write a token holder could not \
+             open a session at all"
+        );
+        assert!(!entry
+            .scopes
+            .contains(&crate::gateway::protocol::SCOPE_ADMIN.to_string()));
+        assert!(!entry
+            .scopes
+            .contains(&crate::gateway::protocol::SCOPE_PAIRING.to_string()));
     }
 }

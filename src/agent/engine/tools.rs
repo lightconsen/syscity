@@ -195,7 +195,7 @@ impl Agent {
             // The running turn's controller, so a tool that waits on a person
             // can notice them typing instead of answering, and leave what they
             // said with the step it is about (see `attach_notices`).
-            .with_steers(self.execution_controller.read().await.clone())
+            .with_steers(self.controller_for(context.id()).await)
             // And its trace, so a step the computer ladder took is replayable
             // from `full.json` rather than only readable as result text. The
             // non-progress path has no collector, and then there is no turn
@@ -287,8 +287,8 @@ impl Agent {
 
         // Check execution controller before next iteration
         {
-            let ctrl_guard = self.execution_controller.read().await;
-            if let Some(ref ctrl) = *ctrl_guard {
+            let ctrl = self.controller_for(context.id()).await;
+            if let Some(ctrl) = ctrl {
                 // A steer that arrived during this iteration goes in *before*
                 // the gate: the gate can park the turn, and a message sitting
                 // behind a parked turn is a message the model never sees.
@@ -509,7 +509,7 @@ impl Agent {
             // The running turn's controller, so a tool that waits on a person
             // can notice them typing instead of answering, and leave what they
             // said with the step it is about (see `attach_notices`).
-            .with_steers(self.execution_controller.read().await.clone())
+            .with_steers(self.controller_for(context.id()).await)
             // And its trace, so a step the computer ladder took is replayable
             // from `full.json` rather than only readable as result text.
             .with_trace(Some(collector.trace(collector.round_count().saturating_sub(1))));
@@ -600,8 +600,8 @@ impl Agent {
 
         // Check execution controller before next iteration
         {
-            let ctrl_guard = self.execution_controller.read().await;
-            if let Some(ref ctrl) = *ctrl_guard {
+            let ctrl = self.controller_for(context.id()).await;
+            if let Some(ctrl) = ctrl {
                 if let Err(reason) = ctrl.check_and_wait().await {
                     return Ok(crate::providers::CompletionResponse {
                         message: Message {

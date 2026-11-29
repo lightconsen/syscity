@@ -11,6 +11,268 @@ if no section matches, the release falls back to auto-generated notes.
 
 ## [Unreleased]
 
+### Added
+
+- **A team member's agent token can reach shared agents, and open sessions.**
+  Agent tokens defaulted to `chat` + `read`, but `sessions.create` is
+  write-scoped — so a token holder could never open a session, and the
+  "New Session" button was a guaranteed refusal. The default now includes
+  `write` (safe: `agent_id` is mandatory and the bound method surface refuses
+  every deployment-wide write before a scope is consulted), and an operator who
+  wants a read-and-talk-only token says `scopes = ["chat", "read"]`.
+
+  The binding also used to collapse a connection to exactly one agent. Agents
+  that belong to nobody — no `allowed_users` and no agent token naming them —
+  are now reachable from a bound connection too, so a member's Desktop can talk
+  to the team secretary: `agents.list` / `agents.registry` list them (marked
+  `read_only`), `sessions.list` shows the conversations opened with them,
+  `workspace.*` reads their workspace, and `chat.send` routes to them without
+  being re-bound away. A *personal* agent — `allowed_users`, or a token — stays
+  out of another binding entirely, even when its principal appears in that
+  list.
+- **Config validation refuses an agent token shared by two entries.**
+  `agent_token_match` compares every entry and keeps the last match, so a
+  duplicated token string would bind the same Desktop to whichever agent
+  `HashMap` order visited last — and that order is randomized per process, so
+  the binding would change between restarts. Startup and the auth CLI now
+  reject such a config and name both labels.
+- **Per-user agent routing on a shared channel.** A `[channels.<name>.users]`
+  table maps a platform user id to an agent id, so one bot can serve a team and
+  each person still gets their own agent:
+
+  ```toml
+  [channels.tg_support]
+  channel_type = "telegram"
+  agent_id = "support-default"
+
+  [channels.tg_support.users]
+  "123456789" = "alice"
+  ```
+
+  The router already had a `{channel}:{user_id}` binding lookup, but nothing
+  ever wrote that key — it was dead code, so every message fell through to the
+  channel (or global) default. `init_channels` now seeds those bindings from
+  config, and the router pins a user to the agent that first answers them, so
+  their later conversations on that channel resolve by the derived key.
+- **Human-in-the-loop prompts reach chat, and can be answered there.** An agent
+  turn that hits an approval gate or calls `ask_user` used to stall to its
+  300 s timeout when its human was on a messaging channel: the prompt only ever
+  went out over the WebSocket event bus. Prompts are now also posted to the
+  channel the session belongs to, and the person's next message is checked for
+  an answer (`yes`/`1`/`/approve`, an option number, or free text) before it is
+  routed — so the answer resolves the suspended call instead of reaching the
+  model as a new request, and a confirmation is echoed back. Answers are scoped
+  to the **session** that received the prompt (the sender and the reply address
+  differ in a group chat, and the session is the one key both agree on);
+  internal traffic can never resolve one, and a prompt resolved outside chat
+  drops its entry so it cannot swallow the person's next message.
+- **Per-agent tool allowlist** — `[agent_overrides.<id>] allowed_tools`. `None`
+  leaves the registry's ordinary gates in charge; a list is enforced both at
+  schema time (the tools are not advertised) and per call (`run_gate` refuses
+  one named anyway). A delegated child inherits its parent's narrowing. This is
+  what keeps one employee's agent from reaching another's tools and workspace.
+  Settable at runtime via `config.set agent_overrides.<id>.allowed_tools`.
+- **Per-agent cost caps** — `[agent_overrides.<id>] daily_limit_cents` /
+  `hourly_action_limit`. The `[cost_guard]` budget was gateway-wide, so on a
+  per-seat deployment one person's runaway loop exhausted the shared budget and
+  refused *everybody* — the opposite of what a per-agent deployment pays for.
+  `CostGuard` now keeps a second set of counters per agent alongside the global
+  ones, checked in place of the global flag before each provider call. A
+  per-agent cap refuses only the agent it names; the gateway-wide latch is still
+  a process-wide stop. Both default to `0` (unlimited), so a single-operator
+  deployment is unchanged; the windows roll over on the same hour/day clocks,
+  `cost.reset` starts every agent's window over without removing the caps, and
+  `cost.get` reports each agent's spend and limits.
+- **Per-agent permission narrowing** — `[agent_overrides.<id>.permissions]`.
+  The `[permissions]` mode and its deny/ask rules were one block for the whole
+  process, so a deployment hosting one agent per person had no way to say "this
+  agent must ask about `web_fetch`" or "this one is read-only" without applying
+  it to everyone. `AgentPermissions` adds a per-agent narrowing that composes
+  by **strictness** — the effective mode is the stricter of the gateway/session
+  mode and the agent's own, so an agent's config can narrow the operator's
+  posture but never widen it — and whose `deny`/`ask` rules are consulted
+  ahead of the gateway `allow` rules. There is deliberately no per-agent
+  `allow`: an allow is the one rule kind that loosens the gate, and a config
+  file an employee controls must not be able to grant itself a tool the
+  operator's rules ask about. Settable at runtime via
+  `config.set agent_overrides.<id>.permissions`; a bad `mode` is refused rather
+  than read as "inherit".
+- **Per-agent entrance authorization** — `[agent_overrides.<id>] allowed_users`.
+  The other four per-agent axes decide what an agent may do; none of them
+  decided *who may reach it*. Channel routing resolves each message to an agent
+  from an `@mention`, a session or per-user binding, a channel default or the
+  global default, and every one of those steps handed the agent to whoever
+  asked. `AgentRouter` now carries a principal allowlist per agent and checks it
+  at **every** resolution step — including the global fallback, which in a
+  single-agent deployment is the only step there is — plus the two WebSocket
+  entry points that take an explicit `agent_id` (`chat.send`,
+  `sessions.create`) and the CLI `agents focus`. Two things this deliberately
+  does not do: it does not gate reads or approvals (`sessions.list`,
+  `chat.history`, `approvals.*`, `ask.respond` remain token-scoped only), and
+  under `shared_token` every WS caller is the same principal (`"shared"`), so a
+  per-person restriction there is meaningful on channels, where the bridge
+  stamps a real platform user id. An agent absent from the list is unrestricted,
+  so existing deployments are unchanged. Settable at runtime via
+  `config.set agent_overrides.<id>.allowed_users`.
+- **Agent access tokens — a Desktop on someone's own machine can be limited to
+  a single agent.** A `[security.agent_tokens.<label>]` entry binds one
+  credential to one `(principal, agent_id)`:
+
+  ```toml
+  [security.agent_tokens.alice]
+  agent_id = "secretary"
+  # token from SYSCITY_AGENT_TOKEN_ALICE (recommended) or `token = "…"`
+  ```
+
+  Where `shared_token` resolves every caller to `UserId("shared")`, an agent
+  token authenticates as a real principal — which is also what makes
+  `[agent_overrides.<id>] allowed_users` mean something over WebSocket. The
+  binding is enforced twice: a **closed** method allow-list (`ws::bound`, so a
+  future WS method is unreachable from a bound connection until someone
+  explicitly adds it, rather than reachable by omission), and a parameter check
+  refusing any `agent_id` / `id` / `session_id` / `session_ids` that names
+  another agent or another agent's conversation. Refusal, not silent narrowing:
+  a client asking for the wrong agent is told, not quietly served the right one.
+  Default scopes are `chat` + `read` — no `write` — because an agent token's
+  holder is not the operator. A ticket minted from an agent token carries the
+  binding through (`bound_agent`) so the handover cannot widen it, and the
+  `connect` handshake answers `bound_agent` so the client hides its agent
+  switcher. `auth_mode = "none"` with `agent_tokens` set is a startup error, and
+  so is an entry with no token or no `agent_id`. Tokens can be supplied as
+  `SYSCITY_AGENT_TOKEN_<LABEL>` so none needs to sit in a file. The
+  OpenAI-compatible `/v1/chat/completions` honours it too: the agent mode used
+  to hardcode the literal `default`, so that one REST surface was the hole in
+  the binding.
+- **Desktop can reach a remote gateway over TLS.** `~/.syscity/client.toml`
+  gains `tls`, and the Connection settings a "Use TLS" toggle, so remote mode
+  connects `https://` / `wss://`. The gateway itself has no TLS listener — this
+  is for a reverse proxy in front of it. The `/live` and WS-upgrade probes that
+  decide "is the remote gateway usable?" now speak TLS too (native root store,
+  no client auth), instead of failing against any gateway behind a proxy; the
+  Tauri CSP admits `https://*` / `wss://*` so the WebView may connect.
+- **Per-user personality memory.** `USER.md`, `MEMORY.md` and the dated
+  `memory/*.md` fragments were one file per agent, so on a server hosting one
+  agent per person every user's notes accumulated in the same file and every
+  prompt was handed the lot. `PersonalityMemory` now takes a user scope: the
+  identity files (`SOUL.md`, `IDENTITY.md`, `BOOTSTRAP.md`, `AGENTS.md`,
+  `TOOLS.md`, `HEARTBEAT.md`) stay shared because they describe the agent, while
+  the personal files are read and written under `users/<component>/`. A
+  user-scoped instance reads its own copy or nothing — there is deliberately no
+  fallback to the shared file, because handing one person another's `MEMORY.md`
+  would be a leak wearing the mask of a default. Dated fragments are the one
+  exception: they *merge*, with a personal fragment shadowing the shared one of
+  the same name so a day still appears once. `shared` / `anonymous` / `ws-user`
+  mean "no per-user identity exists" and keep the flat layout, so a
+  single-operator upgrade does not strand existing memory behind a new
+  directory. User ids are escaped injectively, so a path-shaped id
+  (`../../etc`) cannot walk out of the memory root.
+- **Agents and sessions are partitioned by principal over WebSocket.** The
+  per-agent `allowed_users` gate refused a message but not a listing, so a
+  caller was shown agents every action would then reject — and could read
+  another person's agent config, export its personality files or clear its
+  memory by typing the id. `agents.list` / `agents.registry` now filter by the
+  same `allows_principal` the router applies, and every handler that names an
+  agent (`agents.get`, `agents.get_config`, `agents.update`,
+  `agents.memory.get` / `.clear`, `agents.export` / `import`, and the
+  destructive `agents.delete` / `purge` / `rename`) refuses one the caller may
+  not use — a hidden name that still answers when typed is not
+  isolation. Sessions gain an owner: `sessions.create` records the caller,
+  `sessions.list` narrows to them, and a background save with no user no longer
+  erases the recorded owner (the UPSERT coalesces it). `agents.create` records
+  the caller as the new agent's `owner`, which `agents.list` / `agents.registry`
+  surface so a client can group "my agents" — descriptive only, never an
+  authorization decision. Creating a session for an agent the router restricts
+  to someone else is refused *before* the row is written, so a refusal leaves no
+  ghost session behind.
+
+- **Syscity Desktop can connect to a remote gateway on first launch.** The
+  connection setting existed and persisted correctly, but it lived in Settings —
+  which renders *after* the launch gates, and both gates need a working
+  connection to answer. A fresh install pointed at a gateway that was down (or
+  at the wrong one) sat on the startup screen indefinitely, and a fresh install
+  with no model could not be told where its model was: editing
+  `~/.syscity/client.toml` by hand was the only way out. The first-launch
+  screens now reach the same Connection form:
+  - The **welcome screen** (no model configured) offers "Choose a gateway".
+  - The **startup screen** offers "Check connection settings" once waiting has
+    stopped looking like a normal start (after the same 6 s as the "still
+    connecting" hint). It is the only way back in when remote mode is pointed
+    at a gateway that is not answering, because remote mode has no local
+    fallback.
+  Both open the real `ConnectionSettings` component, not a copy, so a field
+  added there shows up on the first-launch path too.
+- **"Save & restart" applies a connection change immediately.** Saving used to
+  only write `client.toml` and tell the person to restart; there was no button
+  and no command, and on macOS closing the window only hides it. A new
+  `relaunch_app` Tauri command calls `AppHandle::restart`, and the Connection
+  form offers it once something is saved.
+- **An impossible remote config is refused before it is written.**
+  `ConnectionConfig::validate` rejects an empty host, a pasted
+  `http://…` / `https://…` in the host field, and port 0. This matters because
+  remote mode has no local fallback: a config like that would be saved
+  silently and the next launch could not get in. A refused save leaves the
+  previous, working `client.toml` untouched.
+
+### Fixed
+
+- **`syscity agent switch` now actually changes where messages go.** The
+  command returned success but routing was untouched: `agents.default` wrote
+  the switchable default into a `RouteResolver` that nothing on the routing
+  path ever read, so every unrouted conversation still fell back to `default`.
+  The switchable default now lives in `AgentRouter` itself — the authority
+  `route()` and `resolve_by_session()` consult — and the dead `RouteResolver`
+  module is gone. Sessions already bound to an agent keep it: a switch changes
+  where *new, unrouted* conversations land. An unknown agent name is refused
+  with `AGENT_NOT_FOUND` instead of being stored, since routing every
+  unmatched message to an agent that cannot exist looks exactly like the
+  gateway silently dropping them; `agents.purge` resets a default that pointed
+  at the purged agent.
+- **A refused debounced message used to vanish.** Debounce is the normal path
+  for a plain channel message, and the pipeline flushes those batches itself —
+  so the caller that enqueued the message never sees an outcome for it, and a
+  denial found there was dropped by `route_one`'s catch-all. Only the
+  bypass-the-debouncer path (commands, interrupts) could report a refusal. The
+  pipeline now hands refusals from the debounced path to a denial channel the
+  gateway drains, and both paths share one `announce_denied` reply, so the
+  sender is told either way.
+
+- **Channel instance names now reach routing.** `init_channels` registers a
+  channel default under the config **section name**, but the router looked up
+  the hardcoded channel **type** baked into message provenance. Only a channel
+  section named after its type ever matched, so e.g. `[channels.tg_alice]`
+  silently routed every message to the global default agent. Messages now carry
+  their instance name, and routing, outbound reply dispatch, session ownership
+  and access checks all key by it. `IncomingMessage::channel_key()` is the one
+  accessor to use.
+
+- **The desktop Connection form's fields were unlabelled.** The `<label>`
+  elements were adjacent to their inputs but never associated (no `htmlFor` /
+  `id`), so a screen reader announced three anonymous text boxes and the token
+  field — a credential — had no accessible name at all.
+- **UI tests inherited the developer's provider credentials.** The gateway
+  fixture passed the whole environment through, and `apply_env_provider_overrides`
+  inserts a provider from `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` whenever the
+  config has none. On a machine with those set, a test gateway started with *no*
+  provider still reported a full model list, so "no model configured" was
+  untestable and every spec's catalog silently grew an unrelated section. The
+  fixture now strips those variables; a UI test owns its gateway's config.
+- **The fake provider handed the cache classifier a scripted turn.** A plain
+  chat turn makes a non-streaming side call first — `should_use_cache_llm`, an
+  LLM yes/no about caching — to the same provider the turn uses. The fake
+  provider answered *every* completion from the script and advanced it, so the
+  classifier consumed step 0 (the tool call) and the real turn was left with
+  nothing; the transcript showed a "thinking" bubble and no tool card, which
+  reads exactly like a rendering bug. This was latent: on a machine with
+  `ANTHROPIC_API_KEY` set the classifier went to the ambient provider instead,
+  so `tools.spec.mjs` only failed where the credentials had been stripped. Side
+  calls are now answered separately and never advance the script.
+- **The sidebar scroll test needed more than the suite's default budget.**
+  Fourteen sequential turns through the real gateway is a minute and a half of
+  real work; at the 60 s default the last iteration timed out waiting for
+  `composer-send`, which reads like a hang. It sets its own 180 s timeout now —
+  the session count is what makes the list overflow, so the budget moves
+  rather than the premise.
+
 ### Security
 
 - **`glob` 11 → 14 and `minimatch` 10 → 11 in the web workspace, past two
