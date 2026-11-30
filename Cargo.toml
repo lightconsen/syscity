@@ -231,7 +231,7 @@ pdf-extract = "0.12"
 scraper = "0.29"
 
 # SVG rasterization
-resvg = "0.48"
+resvg = "0.50"
 
 # Database
 sqlx = { version = "0.9", features = ["runtime-tokio", "tls-rustls", "sqlite-bundled", "migrate", "chrono"] }
