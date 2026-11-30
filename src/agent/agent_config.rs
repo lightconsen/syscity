@@ -12,8 +12,15 @@ pub struct AgentConfig {
     pub system_prompt: String,
     /// Maximum context window size (in tokens)
     pub max_context_tokens: usize,
-    /// Maximum number of concurrent tool calls
-    pub max_concurrent_tools: usize,
+    /// How many calls of one assistant message's tool batch are executed.
+    ///
+    /// A model may propose more calls in one message than the engine will act
+    /// on; the rest of the batch is dropped, not deferred, and the model is
+    /// told which calls did not run. This is a per-round breadth cap, not a
+    /// limit on how many calls run at once — concurrency inside a round is the
+    /// tools' decision (see `ToolCapabilities::may_run_concurrently`) and the
+    /// loop's to schedule.
+    pub max_tools_per_round: usize,
     /// Default temperature for completions
     pub temperature: f32,
     /// Maximum tokens per completion
@@ -197,7 +204,7 @@ Use rich formatting for lists, structured data, and technical content:
         Self {
             system_prompt,
             max_context_tokens: 16384,
-            max_concurrent_tools: 5,
+            max_tools_per_round: 5,
             temperature: 0.7,
             max_tokens: 2048,
             skills_prompt: None,

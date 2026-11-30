@@ -73,6 +73,7 @@ impl Tool for ImageTool {
             requires_approval: false,
             risk_level: crate::tools::approval::RiskLevel::Low,
             categories: vec!["media".to_string(), "image".to_string()],
+            may_run_concurrently: true,
             ..Default::default()
         }
     }

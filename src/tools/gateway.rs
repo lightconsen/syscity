@@ -36,7 +36,7 @@ const ALLOWED_CONFIG_PATHS: &[&str] = &[
     // default_agent subfields — map to AgentConfig struct fields
     "default_agent.system_prompt",
     "default_agent.max_context_tokens",
-    "default_agent.max_concurrent_tools",
+    "default_agent.max_tools_per_round",
     "default_agent.temperature",
     "default_agent.max_tokens",
     "default_agent.skills_prompt",

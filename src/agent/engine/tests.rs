@@ -1599,3 +1599,269 @@ async fn a_turn_is_persisted_once_and_sent_once() {
     assert_eq!(count("hello"), 1, "earlier turn replayed once, got {second:?}");
     assert_eq!(count("again"), 1, "current turn sent once, got {second:?}");
 }
+
+// ── concurrent tool execution vs. the ordered loop ───────────────────────
+
+/// A tool that records how many copies of it are running at once, then sleeps
+/// long enough for a second copy to overlap it.
+///
+/// `read_only` alone is not the gate the engine uses: the tool has to opt in
+/// with `may_run_concurrently`, so `read_only` is a parameter here too.
+struct OverlapTool {
+    name: &'static str,
+    read_only: bool,
+    may_run_concurrently: bool,
+    live: Arc<AtomicUsize>,
+    peak: Arc<AtomicUsize>,
+    runs: Arc<AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl crate::tools::Tool for OverlapTool {
+    fn name(&self) -> &str {
+        self.name
+    }
+
+    fn description(&self) -> &str {
+        "counts how many copies of itself ran at once"
+    }
+
+    fn parameters_schema(&self) -> serde_json::Value {
+        serde_json::json!({ "type": "object" })
+    }
+
+    fn capabilities(&self) -> crate::tools::sdk::ToolCapabilities {
+        crate::tools::sdk::ToolCapabilities {
+            read_only: self.read_only,
+            may_run_concurrently: self.may_run_concurrently,
+            ..Default::default()
+        }
+    }
+
+    async fn execute(
+        &self,
+        _args: serde_json::Value,
+        _context: &crate::tools::ToolContext,
+    ) -> crate::Result<crate::tools::ToolExecutionResult> {
+        let live = self.live.fetch_add(1, Ordering::SeqCst) + 1;
+        self.peak.fetch_max(live, Ordering::SeqCst);
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        self.live.fetch_sub(1, Ordering::SeqCst);
+        let n = self.runs.fetch_add(1, Ordering::SeqCst);
+        Ok(crate::tools::ToolExecutionResult::success(format!("{} ran #{n}", self.name)))
+    }
+}
+
+/// A provider that proposes `names` in one message, then answers once it sees
+/// any tool result.
+struct OneBatchProvider {
+    names: Vec<String>,
+    arguments: Vec<String>,
+}
+
+#[async_trait::async_trait]
+impl Provider for OneBatchProvider {
+    fn name(&self) -> &str {
+        "one-batch-test"
+    }
+    fn default_model(&self) -> &str {
+        "test-model"
+    }
+    fn supports_tools(&self) -> bool {
+        true
+    }
+    fn max_context(&self) -> usize {
+        128_000
+    }
+    async fn complete(&self, request: CompletionRequest) -> crate::Result<CompletionResponse> {
+        if request
+            .messages
+            .iter()
+            .any(|m| m.role == crate::providers::Role::Tool)
+        {
+            return Ok(CompletionResponse {
+                message: Message::assistant("done"),
+                model: self.default_model().to_string(),
+                usage: Some(Usage::default()),
+                finish_reason: Some("stop".to_string()),
+            });
+        }
+        let mut message = Message::assistant("");
+        message.tool_calls = Some(
+            self.names
+                .iter()
+                .zip(self.arguments.iter())
+                .enumerate()
+                .map(|(i, (name, args))| crate::providers::ToolCall {
+                    id: format!("call_{i}"),
+                    call_type: "function".to_string(),
+                    function: crate::providers::FunctionCall {
+                        name: name.clone(),
+                        arguments: args.clone(),
+                    },
+                    index: None,
+                    result: None,
+                })
+                .collect(),
+        );
+        Ok(CompletionResponse {
+            message,
+            model: self.default_model().to_string(),
+            usage: Some(Usage::default()),
+            finish_reason: Some("tool_calls".to_string()),
+        })
+    }
+    async fn stream(&self, _request: CompletionRequest) -> crate::Result<CompletionStream> {
+        unimplemented!("non-streaming test");
+    }
+    async fn health_check(&self) -> crate::Result<bool> {
+        Ok(true)
+    }
+    async fn set_credential(
+        &self,
+        _credential: crate::model_router::Credential,
+    ) -> crate::Result<()> {
+        Ok(())
+    }
+}
+
+/// Run one round of `calls` and report `(peak_overlap, run_count)` for the
+/// first named tool, plus the conversation the turn appended.
+async fn run_a_round(
+    names: &[&'static str],
+    read_only: bool,
+    may_run_concurrently: bool,
+) -> (usize, usize) {
+    let live = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let runs = Arc::new(AtomicUsize::new(0));
+
+    let mut registry = crate::tools::ToolRegistry::new();
+    let mut seen_names = Vec::new();
+    for name in names {
+        if seen_names.contains(name) {
+            continue;
+        }
+        seen_names.push(*name);
+        registry.register(Box::new(OverlapTool {
+            name,
+            read_only,
+            may_run_concurrently,
+            live: live.clone(),
+            peak: peak.clone(),
+            runs: runs.clone(),
+        }));
+    }
+
+    let provider = Arc::new(OneBatchProvider {
+        names: names.iter().map(|n| n.to_string()).collect(),
+        arguments: vec!["{}".to_string(); names.len()],
+    });
+    let agent = Agent::new(AgentConfig::default(), provider, Arc::new(registry));
+
+    let mut context = Context::new("conv-overlap", "You are a test assistant", 100_000);
+    context.add_message(Message::user("read both"));
+    let response = agent.get_completion(&mut context, "user").await.unwrap();
+    assert_eq!(response.message.content, "done");
+    (peak.load(Ordering::SeqCst), runs.load(Ordering::SeqCst))
+}
+
+/// Two read-only tools that opted in run beside each other.
+///
+/// This is the whole point of the change: a research turn that asks for two
+/// fetches in one message used to wait on them one after the other.
+#[tokio::test]
+async fn two_opted_in_reads_run_concurrently() {
+    let (peak, runs) = run_a_round(&["read_a", "read_b"], true, true).await;
+    assert_eq!(runs, 2, "both calls ran");
+    assert!(peak >= 2, "the calls overlapped, peak was {peak}");
+}
+
+/// A read-only tool that did not opt in keeps the sequential loop: being
+/// read-only is necessary, not sufficient.
+#[tokio::test]
+async fn a_read_only_tool_without_the_opt_in_stays_sequential() {
+    let (peak, runs) = run_a_round(&["read_a", "read_b"], true, false).await;
+    assert_eq!(runs, 2, "both calls still ran");
+    assert_eq!(peak, 1, "they must not overlap");
+}
+
+/// A batch with one writer keeps the model's order: the writer is its own
+/// sequential segment. The reads ahead of it are a segment of one (there is
+/// nothing to overlap), so the whole round is sequential here.
+#[tokio::test]
+async fn a_batch_with_a_writer_stays_sequential() {
+    // First tool is a writer (read_only = false), second is a reader that
+    // would otherwise pair with it.
+    let live = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let mut registry = crate::tools::ToolRegistry::new();
+    registry.register(Box::new(OverlapTool {
+        name: "write_a",
+        read_only: false,
+        may_run_concurrently: true,
+        live: live.clone(),
+        peak: peak.clone(),
+        runs: Arc::new(AtomicUsize::new(0)),
+    }));
+    registry.register(Box::new(OverlapTool {
+        name: "read_b",
+        read_only: true,
+        may_run_concurrently: true,
+        live: live.clone(),
+        peak: peak.clone(),
+        runs: Arc::new(AtomicUsize::new(0)),
+    }));
+    let provider = Arc::new(OneBatchProvider {
+        names: vec!["write_a".to_string(), "read_b".to_string()],
+        arguments: vec!["{}".to_string(), "{}".to_string()],
+    });
+    let agent = Agent::new(AgentConfig::default(), provider, Arc::new(registry));
+    let mut context = Context::new("conv-writer", "You are a test assistant", 100_000);
+    context.add_message(Message::user("write then read"));
+    let _ = agent.get_completion(&mut context, "user").await.unwrap();
+    assert_eq!(peak.load(Ordering::SeqCst), 1, "a writer closes the batch");
+}
+
+/// Results stay in the order the model proposed them, whatever order the
+/// calls actually finished in.
+#[tokio::test]
+async fn concurrent_results_keep_the_proposed_order() {
+    let mut registry = crate::tools::ToolRegistry::new();
+    // Same 150 ms sleep for both, so completion order is not what orders the
+    // transcript; the planner's index order is.
+    for name in ["slow_a", "slow_b"] {
+        registry.register(Box::new(OverlapTool {
+            name,
+            read_only: true,
+            may_run_concurrently: true,
+            live: Arc::new(AtomicUsize::new(0)),
+            peak: Arc::new(AtomicUsize::new(0)),
+            runs: Arc::new(AtomicUsize::new(0)),
+        }));
+    }
+    let provider = Arc::new(OneBatchProvider {
+        names: vec!["slow_a".to_string(), "slow_b".to_string()],
+        arguments: vec!["{}".to_string(), "{}".to_string()],
+    });
+    let agent = Agent::new(AgentConfig::default(), provider, Arc::new(registry));
+    let mut context = Context::new("conv-order", "You are a test assistant", 100_000);
+    context.add_message(Message::user("read both"));
+    let _ = agent.get_completion(&mut context, "user").await.unwrap();
+
+    let tool_messages: Vec<String> = context
+        .to_messages()
+        .into_iter()
+        .filter(|m| m.role == crate::providers::Role::Tool)
+        .map(|m| m.content)
+        .collect();
+    assert_eq!(tool_messages.len(), 2);
+    assert!(
+        tool_messages[0].contains("slow_a"),
+        "first proposed call's result comes first: {tool_messages:?}"
+    );
+    assert!(
+        tool_messages[1].contains("slow_b"),
+        "second proposed call's result comes second: {tool_messages:?}"
+    );
+}

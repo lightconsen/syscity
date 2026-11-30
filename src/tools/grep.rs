@@ -291,6 +291,7 @@ Supports regex patterns and can search recursively through directories."#
             risk_level: crate::tools::approval::RiskLevel::Medium,
             categories: vec!["file".to_string(), "search".to_string()],
             idempotent: true,
+            may_run_concurrently: true,
             ..Default::default()
         }
     }

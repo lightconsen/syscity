@@ -90,6 +90,7 @@ impl Tool for SttTool {
             requires_approval: false,
             risk_level: crate::tools::approval::RiskLevel::Low,
             categories: vec!["media".to_string(), "audio".to_string()],
+            may_run_concurrently: true,
             ..Default::default()
         }
     }

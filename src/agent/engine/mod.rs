@@ -2,6 +2,7 @@
 //! and quality monitoring. Split by concern into `impl Agent` blocks across
 //! submodules.
 
+mod batch;
 mod completion;
 mod controller;
 mod monitor;

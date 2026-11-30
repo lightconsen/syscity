@@ -617,8 +617,11 @@ pub struct AgentOverrides {
     pub max_tokens: Option<u32>,
     /// Hard cap on conversation turns kept in context.
     pub max_turns: Option<usize>,
-    /// Maximum number of concurrent tool calls.
-    pub max_concurrent_tools: Option<usize>,
+    /// How many of one round's proposed tool calls the engine executes.
+    ///
+    /// A per-round breadth cap, not a concurrency limit — see
+    /// [`AgentConfig::max_tools_per_round`](crate::agent::AgentConfig).
+    pub max_tools_per_round: Option<usize>,
     /// Restrict file operations to the agent's workspace directory.
     pub workspace_only: Option<bool>,
     /// Overrides the personality-derived system prompt when set.
@@ -702,7 +705,7 @@ impl AgentOverrides {
         self.temperature.is_none()
             && self.max_tokens.is_none()
             && self.max_turns.is_none()
-            && self.max_concurrent_tools.is_none()
+            && self.max_tools_per_round.is_none()
             && self.workspace_only.is_none()
             && self.system_prompt.is_none()
             && self.max_context_tokens.is_none()
@@ -725,8 +728,8 @@ impl AgentOverrides {
         if let Some(v) = self.max_turns {
             cfg.max_turns = Some(v);
         }
-        if let Some(v) = self.max_concurrent_tools {
-            cfg.max_concurrent_tools = v;
+        if let Some(v) = self.max_tools_per_round {
+            cfg.max_tools_per_round = v;
         }
         if let Some(v) = self.workspace_only {
             cfg.workspace_only = v;
@@ -2400,20 +2403,20 @@ impl GatewayConfig {
                     c
                 }
             }
-            "max_concurrent_tools" => {
+            "max_tools_per_round" => {
                 if value.is_null() {
-                    let c = overrides.max_concurrent_tools.is_some();
-                    overrides.max_concurrent_tools = None;
+                    let c = overrides.max_tools_per_round.is_some();
+                    overrides.max_tools_per_round = None;
                     c
                 } else {
                     let v = value
                         .as_u64()
                         .and_then(|n| usize::try_from(n).ok())
                         .ok_or_else(|| {
-                            invalid("max_concurrent_tools must be a non-negative integer".into())
+                            invalid("max_tools_per_round must be a non-negative integer".into())
                         })?;
-                    let c = overrides.max_concurrent_tools != Some(v);
-                    overrides.max_concurrent_tools = Some(v);
+                    let c = overrides.max_tools_per_round != Some(v);
+                    overrides.max_tools_per_round = Some(v);
                     c
                 }
             }
@@ -2909,7 +2912,7 @@ shared_token = "abc"
         assert_eq!(base.max_tokens, 4096);
         assert_eq!(base.system_prompt, "You are a code reviewer");
         // Unset fields keep the base value.
-        assert_eq!(base.max_concurrent_tools, AgentConfig::default().max_concurrent_tools);
+        assert_eq!(base.max_tools_per_round, AgentConfig::default().max_tools_per_round);
     }
 
     #[test]

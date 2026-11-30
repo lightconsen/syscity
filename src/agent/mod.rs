@@ -416,7 +416,7 @@ mod tests {
     fn test_agent_config_default() {
         let config = AgentConfig::default();
         assert_eq!(config.max_context_tokens, 16384);
-        assert_eq!(config.max_concurrent_tools, 5);
+        assert_eq!(config.max_tools_per_round, 5);
         assert_eq!(config.temperature, 0.7);
         assert_eq!(config.max_tokens, 2048);
         assert!(config.skills_prompt.is_none());
@@ -453,7 +453,7 @@ mod tests {
         let config = AgentConfig {
             system_prompt: "test prompt".to_string(),
             max_context_tokens: 8192,
-            max_concurrent_tools: 3,
+            max_tools_per_round: 3,
             temperature: 0.5,
             max_tokens: 1024,
             skills_prompt: Some("skills".to_string()),
@@ -486,7 +486,7 @@ mod tests {
         assert_eq!(restored.max_context_tokens, 8192);
         assert_eq!(restored.temperature, 0.5);
         assert_eq!(restored.max_tokens, 1024);
-        assert_eq!(restored.max_concurrent_tools, 3);
+        assert_eq!(restored.max_tools_per_round, 3);
         assert_eq!(restored.max_turns, Some(10));
         assert_eq!(restored.compaction_model, Some("claude-haiku".to_string()));
 

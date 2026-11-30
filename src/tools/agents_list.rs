@@ -46,6 +46,7 @@ impl Tool for AgentsListTool {
             risk_level: crate::tools::approval::RiskLevel::Low,
             categories: vec!["system".to_string(), "info".to_string()],
             idempotent: true,
+            may_run_concurrently: true,
             ..Default::default()
         }
     }

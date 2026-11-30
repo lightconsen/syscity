@@ -17,8 +17,8 @@ pub fn read_config_scalar(config: &GatewayConfig, path: &str) -> Option<f64> {
         "default_agent.temperature" => Some(config.default_agent.temperature as f64),
         "default_agent.max_tokens" => Some(config.default_agent.max_tokens as f64),
         "default_agent.max_turns" => config.default_agent.max_turns.map(|v| v as f64),
-        "default_agent.max_concurrent_tools" => {
-            Some(config.default_agent.max_concurrent_tools as f64)
+        "default_agent.max_tools_per_round" => {
+            Some(config.default_agent.max_tools_per_round as f64)
         }
         "default_agent.max_context_tokens" => Some(config.default_agent.max_context_tokens as f64),
         _ => None,
@@ -51,9 +51,9 @@ pub fn apply_config_path(config: &mut GatewayConfig, path: &str, value: &Value) 
             config.default_agent.max_turns = value.as_u64().map(|v| v as usize);
             true
         }
-        "default_agent.max_concurrent_tools" => {
+        "default_agent.max_tools_per_round" => {
             if let Some(v) = value.as_u64() {
-                config.default_agent.max_concurrent_tools = v as usize;
+                config.default_agent.max_tools_per_round = v as usize;
             }
             true
         }

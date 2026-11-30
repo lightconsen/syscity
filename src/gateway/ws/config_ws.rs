@@ -17,7 +17,7 @@ pub(super) async fn handle_config_get(req: &WsRequest, state: &Arc<GatewayState>
                 "temperature": config.default_agent.temperature,
                 "max_tokens": config.default_agent.max_tokens,
                 "max_turns": config.default_agent.max_turns,
-                "max_concurrent_tools": config.default_agent.max_concurrent_tools,
+                "max_tools_per_round": config.default_agent.max_tools_per_round,
                 "max_context_tokens": config.default_agent.max_context_tokens,
                 "system_prompt": config.default_agent.system_prompt,
                 "workspace_only": config.default_agent.workspace_only,

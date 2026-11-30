@@ -10,7 +10,7 @@ export interface AgentParamOverrides {
   temperature?: number | null;
   max_tokens?: number | null;
   max_turns?: number | null;
-  max_concurrent_tools?: number | null;
+  max_tools_per_round?: number | null;
   workspace_only?: boolean | null;
   system_prompt?: string | null;
   max_context_tokens?: number | null;
@@ -24,7 +24,7 @@ export interface SyscityConfig {
     temperature?: number;
     max_tokens?: number;
     max_turns?: number | null;
-    max_concurrent_tools?: number;
+    max_tools_per_round?: number;
     max_context_tokens?: number;
     system_prompt?: string;
     workspace_only?: boolean;
@@ -340,7 +340,7 @@ export function useSettingsData(
       "temperature",
       "max_tokens",
       "max_turns",
-      "max_concurrent_tools",
+      "max_tools_per_round",
       "workspace_only",
       "system_prompt",
       "max_context_tokens",

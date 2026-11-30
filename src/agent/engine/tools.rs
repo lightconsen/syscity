@@ -4,9 +4,10 @@
 use crate::agent::turns::ToolCallRecord;
 use crate::observe::TurnMetricsCollector;
 use crate::providers::{Message, Role, ToolCall, ToolResult};
-use tracing::{debug, error, info, warn};
+use tracing::{debug, info, warn};
 
 use super::super::*;
+use super::batch;
 
 /// Tools whose success changes on-disk state, invalidating any earlier
 /// identical read/run result. After one of these succeeds the cross-turn
@@ -125,7 +126,7 @@ impl Agent {
         // which is required by APIs like DeepSeek that enforce strict pairing.
         let filtered_tool_calls: Vec<ToolCall> = tool_calls
             .iter()
-            .take(cfg.max_concurrent_tools)
+            .take(cfg.max_tools_per_round)
             .filter(|tc| {
                 let tool_name = &tc.function.name;
                 let tool_args = &tc.function.arguments;
@@ -210,47 +211,56 @@ impl Agent {
 
         let mut results = Vec::new();
 
-        for tool_call in &filtered_tool_calls {
-            let tool_name = tool_call.function.name.clone();
-            let tool_args = tool_call.function.arguments.clone();
+        // A round's calls are an ordered program. `results` keeps that order
+        // either way; the planner only decides *when* each call runs (see
+        // `batch::plan`). A maximal run of two or more calls that all declared
+        // they may run beside the others executes concurrently; a write,
+        // approval or streaming tool is its own sequential segment and the
+        // segments keep the model's order.
+        let context_id = context.id().to_string();
 
-            // Record this tool call before executing
-            context.record_tool_call(&tool_name, &tool_args);
+        for (parallel, indices) in batch::plan(&self.tools, &filtered_tool_calls) {
+            // Record each call just before it runs, not for the whole round up
+            // front: a `file_write` clears the executed-call set, and
+            // pre-recording the calls after it would erase their entries.
+            for &i in &indices {
+                let tool_call = &filtered_tool_calls[i];
+                context.record_tool_call(&tool_call.function.name, &tool_call.function.arguments);
+            }
 
-            debug!("Executing tool: {}", tool_name);
-
-            let result = match self
-                .tools
-                .execute_call(&tool_call.function, &tool_context)
-                .await
-            {
-                Ok(exec_result) => {
-                    // Reset circuit-breaker on success
-                    self.tools.reset_failure(&tool_call.function.name);
-                    // Filesystem state changed: earlier identical reads/runs may
-                    // now be re-run legitimately (edit → re-run same command).
-                    if tool_mutates_filesystem(&tool_call.function.name) {
+            if parallel {
+                debug!("Executing {} independent read-only tools concurrently", indices.len());
+                let futures = indices.iter().map(|&i| {
+                    self.run_buffered_call(&filtered_tool_calls[i], &tool_context, &context_id)
+                });
+                let done = futures::future::join_all(futures).await;
+                for (&i, result) in indices.iter().zip(done) {
+                    let tool_call = &filtered_tool_calls[i];
+                    if !result.is_error.unwrap_or(false)
+                        && tool_mutates_filesystem(&tool_call.function.name)
+                    {
                         context.clear_executed_tool_calls();
                     }
-                    let tool_result = exec_result.to_tool_result(&tool_call.id);
-                    // Extract artifacts from successful tool results
-                    self.extract_and_store_artifacts(
-                        context.id(),
-                        &tool_result.content,
-                        &tool_call.function.name,
-                    );
-                    info!("Tool {} executed successfully", tool_call.function.name);
-                    tool_result
+                    results.push(result);
                 }
-                Err(e) => {
-                    // Record failure for circuit-breaker
-                    self.tools.record_failure(&tool_call.function.name);
-                    error!("Tool {} failed: {}", tool_call.function.name, e);
-                    ToolResult::error(&tool_call.id, format!("Tool execution failed: {}", e))
+            } else {
+                for &i in &indices {
+                    let tool_call = &filtered_tool_calls[i];
+                    debug!("Executing tool: {}", tool_call.function.name);
+                    let result = self
+                        .run_buffered_call(tool_call, &tool_context, &context_id)
+                        .await;
+                    // Filesystem state changed: earlier identical reads/runs
+                    // may now be re-run legitimately (edit → re-run same
+                    // command).
+                    if !result.is_error.unwrap_or(false)
+                        && tool_mutates_filesystem(&tool_call.function.name)
+                    {
+                        context.clear_executed_tool_calls();
+                    }
+                    results.push(result);
                 }
-            };
-
-            results.push(result);
+            }
         }
 
         attach_notices(&tool_context, &mut results);
@@ -400,7 +410,7 @@ impl Agent {
         // which is required by APIs like DeepSeek that enforce strict pairing.
         let filtered_tool_calls: Vec<ToolCall> = tool_calls
             .iter()
-            .take(cfg.max_concurrent_tools)
+            .take(cfg.max_tools_per_round)
             .filter(|tc| {
                 let tool_name = &tc.function.name;
                 let tool_args = &tc.function.arguments;
@@ -516,50 +526,92 @@ impl Agent {
 
         let mut results = Vec::new();
 
-        for tool_call in &filtered_tool_calls {
-            let tool_name = tool_call.function.name.clone();
-            let tool_args = tool_call.function.arguments.clone();
+        // Same planning as the plain path. The progress callback is called
+        // concurrently inside a concurrent segment (notifications interleave);
+        // that is only honest because every call in one is read-only, so no
+        // call needs the ordered side-effect boundary that keeps writers
+        // sequential.
+        let context_id = context.id().to_string();
 
-            // Record this tool call before executing
-            context.record_tool_call(&tool_name, &tool_args);
-
-            // Notify tool calling
-            (progress_cb)(ProgressEvent::ToolCalling {
-                name: tool_name.clone(),
-                arguments: tool_args,
-            })
-            .await;
-
-            debug!("Executing tool: {}", tool_name);
-
-            let _start = std::time::Instant::now();
-            let result = self
-                .execute_single_tool(tool_call, &tool_context, &progress_cb, context.id())
-                .await;
-
-            info!(
-                "handle_tool_calls_with_progress: tool={} executed in {:?}",
-                tool_name,
-                _start.elapsed()
-            );
-
-            // Filesystem state changed on success: earlier identical reads/runs
-            // may now be re-run legitimately (edit → re-run same test command).
-            if !result.is_error.unwrap_or(false) && tool_mutates_filesystem(&tool_name) {
-                context.clear_executed_tool_calls();
+        for (parallel, indices) in batch::plan(&self.tools, &filtered_tool_calls) {
+            // Record each call just before it runs (same reason as the plain
+            // path: a `file_write` clears the executed-call set).
+            for &i in &indices {
+                let tool_call = &filtered_tool_calls[i];
+                context.record_tool_call(&tool_call.function.name, &tool_call.function.arguments);
             }
 
-            let rec = ToolCallRecord {
-                name: tool_name.clone(),
-                args: tool_call.function.arguments.to_string(),
-                result: result.content.clone(),
-                success: !result.is_error.unwrap_or(false),
-                duration_ms: _start.elapsed().as_millis() as u64,
-            };
-            collector.record_tool(&rec);
-            context.push_tool_call_record(rec);
+            if parallel {
+                debug!(
+                    "handle_tool_calls_with_progress: executing {} independent read-only tools \
+                     concurrently",
+                    indices.len()
+                );
+                let futures = indices.iter().map(|&i| {
+                    self.run_progress_call(
+                        &filtered_tool_calls[i],
+                        &tool_context,
+                        &progress_cb,
+                        &context_id,
+                    )
+                });
+                let done = futures::future::join_all(futures).await;
+                for (&i, (result, record)) in indices.iter().zip(done) {
+                    let tool_call = &filtered_tool_calls[i];
+                    if !result.is_error.unwrap_or(false)
+                        && tool_mutates_filesystem(&tool_call.function.name)
+                    {
+                        context.clear_executed_tool_calls();
+                    }
+                    collector.record_tool(&record);
+                    context.push_tool_call_record(record);
+                    results.push(result);
+                }
+            } else {
+                for &i in &indices {
+                    let tool_call = &filtered_tool_calls[i];
+                    let tool_name = tool_call.function.name.clone();
+                    let tool_args = tool_call.function.arguments.clone();
 
-            results.push(result);
+                    // Notify tool calling
+                    (progress_cb)(ProgressEvent::ToolCalling {
+                        name: tool_name.clone(),
+                        arguments: tool_args,
+                    })
+                    .await;
+
+                    debug!("Executing tool: {}", tool_name);
+
+                    let _start = std::time::Instant::now();
+                    let result = self
+                        .execute_single_tool(tool_call, &tool_context, &progress_cb, context.id())
+                        .await;
+
+                    info!(
+                        "handle_tool_calls_with_progress: tool={} executed in {:?}",
+                        tool_name,
+                        _start.elapsed()
+                    );
+
+                    // Filesystem state changed on success: earlier identical
+                    // reads/runs may now be re-run legitimately.
+                    if !result.is_error.unwrap_or(false) && tool_mutates_filesystem(&tool_name) {
+                        context.clear_executed_tool_calls();
+                    }
+
+                    let rec = ToolCallRecord {
+                        name: tool_name.clone(),
+                        args: tool_call.function.arguments.to_string(),
+                        result: result.content.clone(),
+                        success: !result.is_error.unwrap_or(false),
+                        duration_ms: _start.elapsed().as_millis() as u64,
+                    };
+                    collector.record_tool(&rec);
+                    context.push_tool_call_record(rec);
+
+                    results.push(result);
+                }
+            }
         }
 
         // Build a map of tool_call_id -> result content for history persistence

@@ -70,7 +70,7 @@ export function AgentsSettings({
     temperature: ov.temperature ?? num(da.temperature) ?? 0.7,
     max_tokens: ov.max_tokens ?? num(da.max_tokens) ?? 2048,
     max_turns: ov.max_turns ?? num(da.max_turns) ?? null,
-    max_concurrent_tools: ov.max_concurrent_tools ?? num(da.max_concurrent_tools) ?? 5,
+    max_tools_per_round: ov.max_tools_per_round ?? num(da.max_tools_per_round) ?? 5,
     max_context_tokens: ov.max_context_tokens ?? num(da.max_context_tokens) ?? 4096,
     workspace_only: ov.workspace_only ?? (da.workspace_only as boolean | undefined) ?? true,
   };
@@ -243,8 +243,8 @@ export function AgentsSettings({
                     <div className="text-sm text-primary">{String((selectedAgentDetail.config as Record<string, unknown>).max_turns ?? "—")}</div>
                   </div>
                   <div className="px-3 py-2 rounded-lg bg-card">
-                    <div className="text-[10px] uppercase tracking-wider text-secondary/70">{t("AgentsSettings.maxConcurrentTools")}</div>
-                    <div className="text-sm text-primary">{String((selectedAgentDetail.config as Record<string, unknown>).max_concurrent_tools ?? "—")}</div>
+                    <div className="text-[10px] uppercase tracking-wider text-secondary/70">{t("AgentsSettings.maxToolsPerRound")}</div>
+                    <div className="text-sm text-primary">{String((selectedAgentDetail.config as Record<string, unknown>).max_tools_per_round ?? "—")}</div>
                   </div>
                 </div>
                 {"workspace_only" in (selectedAgentDetail.config as Record<string, unknown>) && (
@@ -314,13 +314,13 @@ export function AgentsSettings({
               </div>
               <div>
                 <div className="flex items-center justify-between mb-1">
-                  <label className="block text-sm text-secondary">{t("AgentsSettings.maxConcurrentTools")}</label>
-                  {overrideHint("max_concurrent_tools")}
+                  <label className="block text-sm text-secondary">{t("AgentsSettings.maxToolsPerRound")}</label>
+                  {overrideHint("max_tools_per_round")}
                 </div>
                 <Input
                   type="number"
-                  value={eff.max_concurrent_tools}
-                  onChange={(e) => writeNumber("max_concurrent_tools", e.target.value)}
+                  value={eff.max_tools_per_round}
+                  onChange={(e) => writeNumber("max_tools_per_round", e.target.value)}
                 />
               </div>
             </div>

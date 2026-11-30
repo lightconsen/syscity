@@ -122,7 +122,7 @@ pub(crate) async fn handle_agents_create(
                 "owner": owner,
                 "config": {
                     "max_context_tokens": config.max_context_tokens,
-                    "max_concurrent_tools": config.max_concurrent_tools,
+                    "max_tools_per_round": config.max_tools_per_round,
                     "temperature": config.temperature,
                     "max_tokens": config.max_tokens,
                 },

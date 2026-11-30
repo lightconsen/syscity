@@ -326,8 +326,8 @@ fn apply_scalar_to_config(cfg: &mut AgentConfig, path: &str, proposed: &serde_js
             cfg.max_context_tokens = num as usize;
             true
         }
-        "default_agent.max_concurrent_tools" => {
-            cfg.max_concurrent_tools = num as usize;
+        "default_agent.max_tools_per_round" => {
+            cfg.max_tools_per_round = num as usize;
             true
         }
         _ => false,
@@ -444,10 +444,10 @@ mod tests {
 
         assert!(apply_scalar_to_config(
             &mut cfg,
-            "default_agent.max_concurrent_tools",
+            "default_agent.max_tools_per_round",
             &serde_json::json!(4.0)
         ));
-        assert_eq!(cfg.max_concurrent_tools, 4);
+        assert_eq!(cfg.max_tools_per_round, 4);
 
         // Unknown path → no field is applied, config left unchanged.
         let before = cfg.clone();
@@ -459,6 +459,6 @@ mod tests {
         assert_eq!(cfg.temperature, before.temperature);
         assert_eq!(cfg.max_tokens, before.max_tokens);
         assert_eq!(cfg.max_context_tokens, before.max_context_tokens);
-        assert_eq!(cfg.max_concurrent_tools, before.max_concurrent_tools);
+        assert_eq!(cfg.max_tools_per_round, before.max_tools_per_round);
     }
 }

@@ -88,7 +88,7 @@
   "AgentsSettings.temperature": "温度",
   "AgentsSettings.maxTokens": "最大 Token 数",
   "AgentsSettings.maxTurns": "最大轮次",
-  "AgentsSettings.maxConcurrentTools": "最大并发工具数",
+  "AgentsSettings.maxToolsPerRound": "每轮工具上限",
   "AgentsSettings.maxContextTokens": "最大上下文 Token 数",
   "AgentsSettings.workspaceOnly": "仅限工作区",
   "AgentsSettings.defaultParams": "默认智能体参数",

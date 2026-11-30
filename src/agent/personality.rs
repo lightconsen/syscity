@@ -361,7 +361,7 @@ impl AgentPersonality {
         AgentConfig {
             system_prompt,
             max_context_tokens: 4096,
-            max_concurrent_tools: 5,
+            max_tools_per_round: 5,
             temperature: 0.7,
             max_tokens: 2048,
             skills_prompt: None,

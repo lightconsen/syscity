@@ -47,6 +47,7 @@ impl Tool for SessionsListTool {
             requires_approval: false,
             risk_level: crate::tools::approval::RiskLevel::Medium,
             categories: vec!["system".to_string()],
+            may_run_concurrently: true,
             ..Default::default()
         }
     }
@@ -174,6 +175,7 @@ impl Tool for SessionsHistoryTool {
             requires_approval: false,
             risk_level: crate::tools::approval::RiskLevel::Medium,
             categories: vec!["system".to_string()],
+            may_run_concurrently: true,
             ..Default::default()
         }
     }
@@ -529,6 +531,7 @@ impl Tool for SessionStatusTool {
             requires_approval: false,
             risk_level: crate::tools::approval::RiskLevel::Medium,
             categories: vec!["system".to_string()],
+            may_run_concurrently: true,
             ..Default::default()
         }
     }
