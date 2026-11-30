@@ -826,18 +826,17 @@ impl Agent {
             }
         }
 
-        // Set dynamic tool iteration limit based on message complexity
-        let dynamic_limit = Context::calculate_dynamic_limit(user_message);
-        context.set_max_tool_iterations(dynamic_limit);
-        info!(
-            "Set dynamic tool iteration limit: {} for conversation {}",
-            dynamic_limit, conversation_id
-        );
-
-        // Apply ACP max iteration override if set
+        // Give the fresh context a usable budget now, so a caller that uses it
+        // without going through a turn (branch / restore) still has one. The
+        // turn loop recomputes it per message; see `begin_turn_tool_budget`.
         let override_opt = self.max_iterations_for(conversation_id).await;
+        context.begin_turn_tool_budget(user_message, None, override_opt);
+        info!(
+            "Set tool iteration budget: {} for conversation {}",
+            context.max_tool_iterations(),
+            conversation_id
+        );
         if let Some(max_iter) = override_opt {
-            context.set_max_tool_iterations(max_iter);
             info!(
                 "Applied ACP max iteration override: {} for conversation {}",
                 max_iter, conversation_id

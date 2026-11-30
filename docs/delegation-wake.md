@@ -297,8 +297,8 @@ Without guards, wake could loop or duplicate turns:
    with a pending wake; if a wake is already scheduled for a session, append
    the extra result to a pending buffer instead of opening another turn.
 3. **Termination:** the model decides "done" → the woken turn ends naturally.
-   `max_iterations` (`Context.set_max_tool_iterations`, `src/agent/context.rs:251`)
-   is the backstop. If the parent session has been closed/removed → no-op.
+   `max_iterations` (applied per turn by `Context::begin_turn_tool_budget`,
+   `src/agent/context.rs`) is the backstop. If the parent session has been closed/removed → no-op.
 4. **Context growth (v3):** every wake appends the child result to the parent's
    context; deep trees inflate it. Summarization/pruning is out of scope for v2.
 
@@ -419,7 +419,9 @@ cargo test --lib delegation::
 - Session → agent routing: `src/inbound/router.rs` (`resolve_by_session`: `:603`,
   `bind_session`: `:519`)
 - Wake precedent: `src/heartbeat/runner.rs` (agent wake: `:338-409`, busy retry: `:286-304`)
-- Iteration backstop: `src/agent/context.rs:251` (`set_max_tool_iterations`)
+- Iteration backstop: `Context::begin_turn_tool_budget` in
+  `src/agent/context.rs` — resets the counter and sets the limit every turn;
+  `CostGuard` (`src/agent/cost_guard.rs`) is the cost backstop, not this counter
 - Shared task state / task rows: `src/delegation/` (`task_state_tool.rs`,
   `state.rs`, `scope.rs`)
 
