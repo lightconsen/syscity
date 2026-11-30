@@ -158,7 +158,7 @@ pub(super) async fn handle_agents_get(
                         "temperature": cfg.temperature,
                         "max_tokens": cfg.max_tokens,
                         "max_turns": cfg.max_turns,
-                        "max_concurrent_tools": cfg.max_concurrent_tools,
+                        "max_tools_per_round": cfg.max_tools_per_round,
                         "workspace_only": cfg.workspace_only,
                         "compaction_model": cfg.compaction_model,
                         "system_prompt": cfg.system_prompt,

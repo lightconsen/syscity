@@ -478,8 +478,8 @@ fn apply_scalar_to_config(cfg: &mut AgentConfig, path: &str, proposed: &serde_js
             cfg.max_context_tokens = num as usize;
             true
         }
-        "default_agent.max_concurrent_tools" => {
-            cfg.max_concurrent_tools = num as usize;
+        "default_agent.max_tools_per_round" => {
+            cfg.max_tools_per_round = num as usize;
             true
         }
         _ => false,

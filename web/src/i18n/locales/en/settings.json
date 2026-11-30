@@ -88,7 +88,7 @@
   "AgentsSettings.temperature": "Temperature",
   "AgentsSettings.maxTokens": "Max Tokens",
   "AgentsSettings.maxTurns": "Max Turns",
-  "AgentsSettings.maxConcurrentTools": "Max Concurrent Tools",
+  "AgentsSettings.maxToolsPerRound": "Max Tools per Round",
   "AgentsSettings.maxContextTokens": "Max Context Tokens",
   "AgentsSettings.workspaceOnly": "Workspace Only",
   "AgentsSettings.defaultParams": "Default Agent Parameters",

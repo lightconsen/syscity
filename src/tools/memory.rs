@@ -463,6 +463,7 @@ Actions:
             requires_approval: false,
             risk_level: crate::tools::approval::RiskLevel::Low,
             categories: vec!["memory".to_string(), "search".to_string()],
+            may_run_concurrently: true,
             ..Default::default()
         }
     }
@@ -642,6 +643,7 @@ Actions:
             requires_approval: false,
             risk_level: crate::tools::approval::RiskLevel::Low,
             categories: vec!["memory".to_string()],
+            may_run_concurrently: true,
             ..Default::default()
         }
     }

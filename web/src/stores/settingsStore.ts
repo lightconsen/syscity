@@ -7,7 +7,7 @@ export interface SyscityConfig {
     temperature?: number;
     max_tokens?: number;
     max_turns?: number | null;
-    max_concurrent_tools?: number;
+    max_tools_per_round?: number;
     system_prompt?: string;
     workspace_only?: boolean;
   };

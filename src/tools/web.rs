@@ -355,6 +355,7 @@ impl Tool for WebFetchTool {
             requires_approval: false,
             risk_level: crate::tools::approval::RiskLevel::Medium,
             categories: vec!["network".to_string(), "web".to_string()],
+            may_run_concurrently: true,
             ..Default::default()
         }
     }
@@ -1805,6 +1806,7 @@ impl Tool for WebSearchTool {
             requires_approval: false,
             risk_level: crate::tools::approval::RiskLevel::Low,
             categories: vec!["network".to_string(), "web".to_string()],
+            may_run_concurrently: true,
             ..Default::default()
         }
     }

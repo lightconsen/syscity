@@ -45,6 +45,7 @@ impl std::error::Error for ToolSdkError {}
 
 /// Capabilities advertised by a tool.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ToolCapabilities {
     /// Whether this tool requires human approval.
     pub requires_approval: bool,
@@ -95,6 +96,26 @@ pub struct ToolCapabilities {
     /// this guard was written for. Tools that track mutable external state opt
     /// out and say why here.
     pub deduplicate_identical_calls: bool,
+    /// Whether this tool may run at the same time as another call in the same
+    /// batch.
+    ///
+    /// The engine executes a batch sequentially unless *every* call in it is
+    /// safe to run beside the others; a batch is admitted to the parallel path
+    /// only when each call declares `may_run_concurrently`, is read-only, needs
+    /// no approval and does not stream. The default is the careful `false`, so
+    /// a tool that has not thought about it keeps the ordered, one-at-a-time
+    /// path it has today.
+    ///
+    /// A tool opts in when its result depends on nothing but its arguments and
+    /// on world state none of its siblings write (two searches, two fetches,
+    /// two reads of different files). A tool whose effect is the action itself
+    /// — a click, a keypress, a shell command — must stay off: "run at the same
+    /// time" would make the order of its side effects the scheduler's choice.
+    ///
+    /// [`read_only`](Self::read_only) is a necessary neighbour but not a
+    /// substitute: `ios_shortcut_results` is a read that *consumes* what it
+    /// reads, so two concurrent calls would not see the same world.
+    pub may_run_concurrently: bool,
 }
 
 impl ToolCapabilities {
@@ -118,6 +139,7 @@ impl Default for ToolCapabilities {
             compensation: None,
             read_only: false,
             deduplicate_identical_calls: true,
+            may_run_concurrently: false,
         }
     }
 }
@@ -508,6 +530,7 @@ mod tests {
             compensation: Some("delete the file it wrote"),
             read_only: false,
             deduplicate_identical_calls: true,
+            may_run_concurrently: false,
         };
         let json = serde_json::to_string(&caps).unwrap();
         assert!(json.contains("requires_approval"));

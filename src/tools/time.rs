@@ -286,6 +286,7 @@ Use this for:
             requires_approval: false,
             risk_level: crate::tools::approval::RiskLevel::Low,
             categories: vec!["system".to_string(), "info".to_string()],
+            may_run_concurrently: true,
             ..Default::default()
         }
     }

@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use crate::agent::turns::ToolCallRecord;
 use crate::channels::{IncomingMessage, OutgoingMessage};
 use crate::providers::{ToolCall, ToolResult};
 use crate::tools::{ToolContext, ToolExecutionChunk};
@@ -256,6 +257,86 @@ impl Agent {
                 ToolResult::error(&tool_call.id, error_msg)
             }
         }
+    }
+
+    /// Execute one buffered call and turn the outcome into a [`ToolResult`].
+    ///
+    /// Shared by the sequential loop and the concurrent segments: what differs
+    /// between them is only whether the futures are awaited one at a time or as
+    /// a set. Circuit-breaker bookkeeping, artifact extraction and the error
+    /// shape stay here so both paths report a failure the same way.
+    pub(crate) async fn run_buffered_call(
+        &self,
+        tool_call: &ToolCall,
+        tool_context: &ToolContext,
+        context_id: &str,
+    ) -> ToolResult {
+        let tool_name = &tool_call.function.name;
+        match self
+            .tools
+            .execute_call(&tool_call.function, tool_context)
+            .await
+        {
+            Ok(exec_result) => {
+                // Reset circuit-breaker on success
+                self.tools.reset_failure(tool_name);
+                let tool_result = exec_result.to_tool_result(&tool_call.id);
+                // Extract artifacts from successful tool results
+                self.extract_and_store_artifacts(context_id, &tool_result.content, tool_name);
+                info!("Tool {} executed successfully", tool_name);
+                tool_result
+            }
+            Err(e) => {
+                // Record failure for circuit-breaker
+                self.tools.record_failure(tool_name);
+                error!("Tool {} failed: {}", tool_name, e);
+                ToolResult::error(&tool_call.id, format!("Tool execution failed: {}", e))
+            }
+        }
+    }
+
+    /// Execute one call through the progress-reporting path, returning both the
+    /// [`ToolResult`] the model sees and the [`ToolCallRecord`] the turn keeps.
+    ///
+    /// Used inside a concurrent segment so that a batch running together is not
+    /// silent: `ToolCalling` and the per-tool result notification are emitted
+    /// exactly as in the sequential loop. `record_tool_call` stays with the
+    /// caller because it must happen for every call in a segment before any of
+    /// them starts, and because a successful writer clears the recorded set.
+    pub(crate) async fn run_progress_call(
+        &self,
+        tool_call: &ToolCall,
+        tool_context: &ToolContext,
+        progress_cb: &ProgressCallback,
+        context_id: &str,
+    ) -> (ToolResult, ToolCallRecord) {
+        let tool_name = tool_call.function.name.clone();
+
+        (progress_cb)(ProgressEvent::ToolCalling {
+            name: tool_name.clone(),
+            arguments: tool_call.function.arguments.clone(),
+        })
+        .await;
+
+        let start = std::time::Instant::now();
+        let result = self
+            .execute_single_tool(tool_call, tool_context, progress_cb, context_id)
+            .await;
+
+        info!(
+            "handle_tool_calls_with_progress: tool={} executed in {:?}",
+            tool_name,
+            start.elapsed()
+        );
+
+        let record = ToolCallRecord {
+            name: tool_name,
+            args: tool_call.function.arguments.to_string(),
+            result: result.content.clone(),
+            success: !result.is_error.unwrap_or(false),
+            duration_ms: start.elapsed().as_millis() as u64,
+        };
+        (result, record)
     }
 
     /// Process a message with progress callbacks and an execution controller.

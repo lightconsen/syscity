@@ -164,7 +164,9 @@ fn path_specs(oc: &ScalarOptimizerConfig) -> Vec<PathSpec> {
             perturb: Perturb::Factor(1.5),
         },
         PathSpec {
-            path: "default_agent.max_concurrent_tools",
+            // A per-round breadth cap: how many of one batch's proposed calls
+            // the engine acts on. Distinct from how many run at once.
+            path: "default_agent.max_tools_per_round",
             bounds: [1.0, 16.0],
             perturb: Perturb::Step(1.0),
         },

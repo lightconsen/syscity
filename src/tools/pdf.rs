@@ -230,6 +230,7 @@ impl Tool for PdfTool {
             requires_approval: false,
             risk_level: crate::tools::approval::RiskLevel::Low,
             categories: vec!["file".to_string(), "read".to_string()],
+            may_run_concurrently: true,
             ..Default::default()
         }
     }

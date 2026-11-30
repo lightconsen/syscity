@@ -124,6 +124,10 @@ impl Tool for FileReadTool {
             risk_level: crate::tools::approval::RiskLevel::Medium,
             categories: vec!["file".to_string(), "read".to_string()],
             idempotent: true,
+            // Two reads of the same immutable inputs cannot disagree. The
+            // engine only runs a batch concurrently when *every* call in it
+            // is read-only and opted in, so a writer never shares the batch.
+            may_run_concurrently: true,
             ..Default::default()
         }
     }
@@ -594,6 +598,7 @@ impl Tool for GlobTool {
             risk_level: crate::tools::approval::RiskLevel::Low,
             categories: vec!["file".to_string(), "search".to_string()],
             idempotent: true,
+            may_run_concurrently: true,
             ..Default::default()
         }
     }
