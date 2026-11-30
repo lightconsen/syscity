@@ -28,6 +28,38 @@ async fn wait_goal_cleaned_up(client: &mut FrontendSimulator, goal_id: &str) {
     panic!("goal {} persisted state not cleaned up after cancel", goal_id);
 }
 
+/// Poll `/goal list` until `goal_id` appears under **Suspended Goals** with
+/// `reason`.
+///
+/// The runner emits `goal.aborted` *before* it writes the terminal checkpoint
+/// (`emit` then `save_terminal` in `src/goal/runner.rs`), and `list_suspended`
+/// only sees goals whose checkpoint has no live canceller entry. So a single
+/// `list` right after the aborted event can legitimately show the goal as
+/// still running — the abort is observable before the state it describes is
+/// durable. Wait for the transition rather than racing it, and panic with the
+/// last listing when it never arrives.
+async fn wait_for_goal_suspended(client: &mut FrontendSimulator, goal_id: &str, reason: &str) {
+    let mut last = String::new();
+    for _ in 0..40 {
+        let list = exec_goal(client, "list").await;
+        let text = list
+            .get("payload")
+            .and_then(|p| p.get("text"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        if text.contains("Suspended Goals") && text.contains(goal_id) && text.contains(reason) {
+            return;
+        }
+        last = text;
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    panic!(
+        "goal {} never became suspended with reason {:?}; last listing: {}",
+        goal_id, reason, last
+    );
+}
+
 /// Cancel a goal and wait for its persisted state to be gone.
 ///
 /// `cancel` only fires the runner's token; the runner deletes its checkpoint
@@ -387,15 +419,11 @@ async fn test_goal_blocked_persists_reason_and_resumes() {
     );
 
     // Blocked goal persists: /goal list shows it as suspended with the reason.
-    let list = exec_goal(&mut client, "list").await;
-    let text = list
-        .get("payload")
-        .and_then(|p| p.get("text"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    assert!(text.contains("Suspended Goals"), "expected suspended section: {}", text);
-    assert!(text.contains(&goal_id), "goal must be listed: {}", text);
-    assert!(text.contains("loop-detected"), "reason must be listed: {}", text);
+    //
+    // The aborted event above can be observed before the terminal checkpoint
+    // is written, so this waits for the listing to show the goal as suspended
+    // instead of asserting on the first read.
+    wait_for_goal_suspended(&mut client, &goal_id, "loop-detected").await;
 
     // Explicit resume re-arms the runner.
     let resume = exec_goal(&mut client, &format!("resume {}", goal_id)).await;
