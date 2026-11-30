@@ -127,6 +127,19 @@ impl Agent {
         })
     }
 
+    /// The current turn's tool-iteration budget for a conversation, if the
+    /// thread exists.
+    ///
+    /// Separate from [`context_info`](Self::context_info) rather than a sixth
+    /// tuple element: the tuple has a positional consumer in the gateway, and a
+    /// reader that wants the budget should not have to depend on the shape of
+    /// an unrelated struct.
+    pub async fn tool_budget(&self, conv_id: &str) -> Option<(usize, usize)> {
+        let map = self.thread_map.lock().await;
+        map.get(conv_id)
+            .map(|t| (t.context.tool_iterations(), t.context.max_tool_iterations()))
+    }
+
     /// Compact the context for a conversation using the Summarize strategy.
     ///
     /// Returns `(before_message_count, after_message_count)` or `None` if the

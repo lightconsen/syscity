@@ -4,6 +4,7 @@ use super::monitor::{judge_summary, should_deep_judge};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
+use crate::channels::IncomingMessage;
 use crate::error::SyscityError;
 use crate::memory::ChatHistoryStore;
 use crate::providers::{
@@ -1863,5 +1864,178 @@ async fn concurrent_results_keep_the_proposed_order() {
     assert!(
         tool_messages[1].contains("slow_b"),
         "second proposed call's result comes second: {tool_messages:?}"
+    );
+}
+
+// ── the tool-iteration budget is per turn, not per conversation ───────────
+
+/// Proposes one tool call on every round it is asked; answers once it has seen
+/// a tool result. Counts its own rounds so a test can tell one turn's work from
+/// the next.
+///
+/// The counting must be per-request rather than per-turn by some other signal,
+/// because the framework injects its own user-shaped state-snapshot message —
+/// "the last message is a user message" is true in every turn.
+struct OneToolRoundProvider {
+    round: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl Provider for OneToolRoundProvider {
+    fn name(&self) -> &str {
+        "one-tool-round"
+    }
+    fn default_model(&self) -> &str {
+        "test-model"
+    }
+    fn supports_tools(&self) -> bool {
+        true
+    }
+    fn max_context(&self) -> usize {
+        128_000
+    }
+    async fn complete(&self, request: CompletionRequest) -> crate::Result<CompletionResponse> {
+        // Alternating by request is the only signal that survives both the
+        // rehydrated history (which already holds an earlier turn's tool
+        // results) and the state-snapshot user message the framework appends
+        // after them. Every turn this provider sees is exactly two requests:
+        // one proposing the call, one answering the result.
+        let n = self.round.fetch_add(1, Ordering::SeqCst);
+        if n % 2 == 1 {
+            return Ok(CompletionResponse {
+                message: Message::assistant("done"),
+                model: self.default_model().to_string(),
+                usage: Some(Usage::default()),
+                finish_reason: Some("stop".to_string()),
+            });
+        }
+        let mut message = Message::assistant("");
+        message.tool_calls = Some(vec![crate::providers::ToolCall {
+            id: format!("call_{n}"),
+            call_type: "function".to_string(),
+            function: crate::providers::FunctionCall {
+                name: "read_once".to_string(),
+                // Unique per proposal: the duplicate guard would otherwise
+                // reject the identical repeat and end the turn unexecuted.
+                arguments: format!("{{\"n\": {n}}}"),
+            },
+            index: None,
+            result: None,
+        }]);
+        Ok(CompletionResponse {
+            message,
+            model: self.default_model().to_string(),
+            usage: Some(Usage::default()),
+            finish_reason: Some("tool_calls".to_string()),
+        })
+    }
+    async fn stream(&self, _request: CompletionRequest) -> crate::Result<CompletionStream> {
+        unimplemented!("non-streaming test");
+    }
+    async fn health_check(&self) -> crate::Result<bool> {
+        Ok(true)
+    }
+    async fn set_credential(
+        &self,
+        _credential: crate::model_router::Credential,
+    ) -> crate::Result<()> {
+        Ok(())
+    }
+}
+
+/// Two turns that each spend one tool round each get a fresh budget.
+///
+/// This is the regression: the counter lives on the `Context`, which outlives
+/// every turn in `thread_map`. Before the per-turn reset, turn 2 started at 1
+/// and the "10 tool rounds" limit was really a whole-conversation lifetime cap
+/// that a long chat marched toward regardless of what each message asked.
+#[tokio::test]
+async fn each_turn_starts_with_a_fresh_tool_budget() {
+    let live = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let runs = Arc::new(AtomicUsize::new(0));
+    let mut registry = crate::tools::ToolRegistry::new();
+    registry.register(Box::new(OverlapTool {
+        name: "read_once",
+        read_only: true,
+        may_run_concurrently: false,
+        live: live.clone(),
+        peak: peak.clone(),
+        runs: runs.clone(),
+    }));
+
+    let agent = Agent::new(
+        AgentConfig::default(),
+        Arc::new(OneToolRoundProvider { round: AtomicUsize::new(0) }),
+        Arc::new(registry),
+    );
+
+    let conversation = "conv-fresh-budget";
+    agent
+        .process_message(IncomingMessage::new("anonymous", conversation, "first question"))
+        .await
+        .unwrap();
+    assert_eq!(
+        agent.context_info(conversation).await.map(|info| info.4),
+        Some(1),
+        "the first turn spent exactly one tool round"
+    );
+
+    agent
+        .process_message(IncomingMessage::new("anonymous", conversation, "second question"))
+        .await
+        .unwrap();
+    assert_eq!(
+        agent.context_info(conversation).await.map(|info| info.4),
+        Some(1),
+        "a new turn resets the counter instead of inheriting turn 1's spend"
+    );
+    assert_eq!(runs.load(Ordering::SeqCst), 2, "both turns really executed their tool call");
+}
+
+/// A follow-up's budget follows *its* message, not the first message of the
+/// conversation.
+///
+/// The limit used to be computed once, in `build_fresh_context`, so a short
+/// follow-up inherited the base budget and a long "step by step, first, second"
+/// first message kept its inflated one for the rest of the thread.
+#[tokio::test]
+async fn a_follow_up_gets_a_budget_from_its_own_message() {
+    let agent = Agent::new(
+        AgentConfig::default(),
+        Arc::new(OneToolRoundProvider { round: AtomicUsize::new(0) }),
+        Arc::new(crate::tools::ToolRegistry::new()),
+    );
+
+    let conversation = "conv-budget-per-message";
+    // A first message with no complexity markers → the base budget.
+    agent
+        .process_message(IncomingMessage::new("anonymous", conversation, "hi"))
+        .await
+        .unwrap();
+    let (base_used, base_limit) = agent
+        .tool_budget(conversation)
+        .await
+        .expect("thread exists");
+    assert_eq!(base_used, 1, "the short message spent exactly one tool round");
+    assert_eq!(base_limit, 20, "base budget for a short message");
+
+    // A follow-up asking for a multi-step task gets the larger budget.
+    agent
+        .process_message(IncomingMessage::new(
+            "anonymous",
+            conversation,
+            "step by step: first list the files, then read each one, then summarise",
+        ))
+        .await
+        .unwrap();
+    let (used, limit) = agent
+        .tool_budget(conversation)
+        .await
+        .expect("thread exists");
+    assert_eq!(used, 1, "the follow-up's own counter, not a running total");
+    assert!(
+        limit > 20,
+        "the multi-step follow-up raised the budget from its own message, got {limit}"
     );
 }

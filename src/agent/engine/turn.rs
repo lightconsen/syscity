@@ -50,6 +50,42 @@ impl Agent {
             todo_state.clear_conversation(conversation_id).await;
         }
     }
+
+    /// Start this turn's tool budget: zero the counter and set the cap.
+    ///
+    /// Must run at the top of every user turn, after any delegation scope has
+    /// been applied, because the counter lives on the `Context` — and a
+    /// `Context` lives for the whole conversation in `thread_map`. Without the
+    /// reset, turn N's budget is turn 1's less everything spent since, so a
+    /// long chat's tenth tool round is its last no matter what any individual
+    /// message asked for.
+    ///
+    /// The cap is recomputed from *this* message too. The limit used to be
+    /// computed once in `build_fresh_context`, so a short follow-up inherited a
+    /// long first message's inflated budget and vice versa.
+    ///
+    /// Precedence: an ACP per-turn override, then a delegation scope's cap,
+    /// then the message-shape heuristic (which honours
+    /// `SYSCITY_MAX_TOOL_ITERATIONS`). This is a loop breaker, not a cost
+    /// ceiling — `CostGuard` and the run budget bound spend.
+    fn begin_turn_tool_budget(
+        &self,
+        thread: &mut Thread,
+        content: &str,
+        conversation_id: &str,
+        acp_limit: Option<usize>,
+    ) {
+        let delegation_limit = thread.context.delegation().and_then(|s| s.max_iterations);
+        thread
+            .context
+            .begin_turn_tool_budget(content, delegation_limit, acp_limit);
+        if let Some(max_iter) = acp_limit {
+            info!(
+                "Applied ACP max iteration override: {} for conversation {}",
+                max_iter, conversation_id
+            );
+        }
+    }
     pub async fn process_message(
         &self,
         message: IncomingMessage,
@@ -261,15 +297,9 @@ impl Agent {
         let thread = guard.get_mut();
         // Safe: from here on, guard.thread is always Some until into_thread().
 
-        // Apply ACP max iteration override for existing threads
-        let override_opt = self.max_iterations_for(&conversation_id).await;
-        if let Some(max_iter) = override_opt {
-            thread.context.set_max_tool_iterations(max_iter);
-            info!(
-                "Applied ACP max iteration override to existing thread: {} for conversation {}",
-                max_iter, conversation_id
-            );
-        }
+        // Start this turn's tool budget (see `begin_turn_tool_budget`).
+        let acp_limit = self.max_iterations_for(&conversation_id).await;
+        self.begin_turn_tool_budget(thread, &content, &conversation_id, acp_limit);
 
         // Reset tool tracking and add user message for this turn.
         thread.context.clear_tools_used();
@@ -610,10 +640,10 @@ impl Agent {
             match serde_json::from_value::<crate::delegation::DelegationScope>(scope_value.clone())
             {
                 Ok(scope) => {
+                    // The scope's `max_iterations` is applied by
+                    // `begin_turn_tool_budget` below, after the reset, so it
+                    // cannot be overwritten by the counter's old value.
                     thread.context.set_delegation(Some(scope.clone()));
-                    if let Some(max_iter) = scope.max_iterations {
-                        thread.context.set_max_tool_iterations(max_iter);
-                    }
                     info!(
                         delegation_root = %scope.root_id,
                         delegation_task = %scope.task_id,
@@ -631,15 +661,9 @@ impl Agent {
             }
         }
 
-        // Apply ACP max iteration override for existing threads
-        let override_opt = self.max_iterations_for(&conversation_id).await;
-        if let Some(max_iter) = override_opt {
-            thread.context.set_max_tool_iterations(max_iter);
-            info!(
-                "Applied ACP max iteration override to existing thread: {} for conversation {}",
-                max_iter, conversation_id
-            );
-        }
+        // Start this turn's tool budget (see `begin_turn_tool_budget`).
+        let acp_limit = self.max_iterations_for(&conversation_id).await;
+        self.begin_turn_tool_budget(thread, &content, &conversation_id, acp_limit);
 
         // Reset tool tracking and add user message for this turn.
         thread.context.clear_tools_used();

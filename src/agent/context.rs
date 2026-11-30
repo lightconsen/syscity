@@ -76,7 +76,11 @@ fn state_snapshot_message() -> Message {
 
 impl Context {
     /// Default maximum tool iterations to prevent infinite loops
-    pub const DEFAULT_MAX_TOOL_ITERATIONS: usize = 10;
+    ///
+    /// This is only the value a `Context` starts with and the fallback for a
+    /// context built without [`calculate_dynamic_limit`](Self::calculate_dynamic_limit);
+    /// the per-turn budget is decided at the start of each turn.
+    pub const DEFAULT_MAX_TOOL_ITERATIONS: usize = 20;
 
     /// Create a new context
     pub fn new(id: impl Into<String>, system_prompt: impl Into<String>, max_tokens: usize) -> Self {
@@ -275,8 +279,46 @@ impl Context {
         self.tool_iterations < self.max_tool_iterations
     }
 
-    /// Calculate dynamic tool limit based on task complexity
-    /// Can be overridden by SYSCITY_MAX_TOOL_ITERATIONS env var
+    /// Start a turn's tool budget: zero the counter, then set this turn's cap.
+    ///
+    /// The counter measures one *turn's* tool rounds, not the conversation's
+    /// lifetime: a `Context` outlives many turns in `thread_map`, so without
+    /// this reset the tenth tool round of a conversation's life is its last,
+    /// however many separate questions the user has since asked.
+    ///
+    /// Reset and limit are one call so they cannot drift apart — a reset
+    /// without a recomputed limit leaves the *previous* turn's shape (a long
+    /// multi-part question followed by "thanks" would still carry the old,
+    /// larger budget), and a limit without a reset carries the old spend.
+    ///
+    /// Precedence, lowest to highest: the heuristic in
+    /// [`calculate_dynamic_limit`](Self::calculate_dynamic_limit) (or
+    /// `SYSCITY_MAX_TOOL_ITERATIONS` inside it), a delegation scope's cap, and
+    /// an ACP per-turn override.
+    pub fn begin_turn_tool_budget(
+        &mut self,
+        message: &str,
+        delegation_limit: Option<usize>,
+        acp_limit: Option<usize>,
+    ) {
+        self.tool_iterations = 0;
+        let limit = acp_limit
+            .or(delegation_limit)
+            .unwrap_or_else(|| Self::calculate_dynamic_limit(message));
+        self.set_max_tool_iterations(limit);
+    }
+
+    /// Calculate this turn's tool-iteration budget from the message's shape.
+    ///
+    /// The base is 20 with a hard cap of 60, up from 10 / 30. Those numbers came
+    /// from GAIA L1, where six trials hit the old cap and five lost — mid-chain,
+    /// in `search → fetch → search` research, not spinning in a loop. This
+    /// counter is a loop breaker, not a cost ceiling: [`CostGuard`]
+    /// (daily spend, hourly provider calls) and the run budget are what bound
+    /// cost. See [`begin_turn_tool_budget`](Self::begin_turn_tool_budget) for
+    /// why the counter is per-turn and not per-conversation.
+    ///
+    /// [`CostGuard`]: crate::agent::cost_guard::CostGuard
     pub fn calculate_dynamic_limit(message_content: &str) -> usize {
         // Check for env var override first
         if let Ok(limit) = std::env::var("SYSCITY_MAX_TOOL_ITERATIONS") {
@@ -285,8 +327,8 @@ impl Context {
             }
         }
 
-        // Base limit: 10
-        let base_limit = 10;
+        // Base limit: 20
+        let base_limit = 20;
 
         // Scale based on message complexity indicators
         let mut complexity = 0;
@@ -307,8 +349,8 @@ impl Context {
             complexity += 5;
         }
 
-        // Cap at reasonable maximum (30)
-        std::cmp::min(30, base_limit + complexity)
+        // Cap at reasonable maximum (60)
+        std::cmp::min(60, base_limit + complexity)
     }
 
     /// Get current tool iteration count
@@ -917,5 +959,46 @@ mod tests {
         // Hard-blocked tools stay blocked regardless of depth.
         assert!(!manager.is_tool_allowed("execute_code"));
         assert!(!leaf.is_tool_allowed("send_message"));
+    }
+
+    #[test]
+    fn begin_turn_budget_zeroes_the_counter_and_recomputes_the_cap() {
+        let mut ctx = Context::new("test", "System", 10_000);
+        ctx.set_max_tool_iterations(60);
+        for _ in 0..7 {
+            assert!(ctx.increment_tool_iteration());
+        }
+        assert_eq!(ctx.tool_iterations(), 7);
+
+        // A plain message: the base budget, and the spend starts over.
+        ctx.begin_turn_tool_budget("hi", None, None);
+        assert_eq!(ctx.tool_iterations(), 0, "the new turn starts with no spend");
+        assert_eq!(ctx.max_tool_iterations(), 20, "base budget");
+
+        // A delegation cap outranks the heuristic, and the spent counter is
+        // still cleared: a child's cap is not inherited across a reuse of the
+        // same context, and the counter must not carry the parent turn's work.
+        for _ in 0..4 {
+            assert!(ctx.increment_tool_iteration());
+        }
+        ctx.begin_turn_tool_budget("step by step, first, then, finally", Some(5), None);
+        assert_eq!(ctx.tool_iterations(), 0);
+        assert_eq!(ctx.max_tool_iterations(), 5);
+
+        // …and an ACP per-turn override outranks the delegation cap.
+        ctx.begin_turn_tool_budget("hi", Some(5), Some(64));
+        assert_eq!(ctx.max_tool_iterations(), 64);
+    }
+
+    #[test]
+    fn dynamic_limit_scales_with_the_message_and_is_capped() {
+        assert_eq!(Context::calculate_dynamic_limit("hi"), 20);
+        // Longer than 200 chars: +5.
+        assert_eq!(Context::calculate_dynamic_limit(&"x".repeat(201)), 25);
+        // "steps": +5 on top of the base.
+        assert_eq!(Context::calculate_dynamic_limit("do this step by step"), 25);
+        // Commas add 2 each, but the hard cap is 60.
+        let many_parts = "a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t, u, v, w";
+        assert_eq!(Context::calculate_dynamic_limit(many_parts), 60);
     }
 }
