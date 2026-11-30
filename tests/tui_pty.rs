@@ -37,6 +37,17 @@ use tokio::net::TcpStream;
 /// debug build of a big binary starting under a pty is not fast.
 const WAIT: Duration = Duration::from_secs(60);
 
+/// Budget for getting a TUI under a pty in the first place: gateway startup,
+/// `openpty` and exec of a ~450 MB debug binary.
+///
+/// Separate from [`WAIT`] because every *post-spawn* wait already bounds
+/// itself, while the spawn is one blocking call with no deadline of its own.
+/// On a loaded CI runner that call can sit for the whole job: libtest reports
+/// nothing, the pty tests never announce themselves as slow, and the job dies
+/// at `timeout-minutes` instead of failing here with a message. A hung spawn
+/// must fail in minutes, not in an hour.
+const SPAWN_WAIT: Duration = Duration::from_secs(120);
+
 /// A running `syscity tui` under a pty, plus the master end we drive.
 struct Running {
     /// `None` once it has been moved into the waiter.
@@ -105,16 +116,35 @@ impl Running {
 
     async fn wait_exit(&mut self) -> portable_pty::ExitStatus {
         let child = self.child.take().expect("the child is still running");
-        tokio::time::timeout(
-            WAIT,
-            tokio::task::spawn_blocking(move || {
-                let mut child = child;
-                child.wait().expect("wait")
-            }),
-        )
-        .await
-        .expect("the TUI exited within its budget")
-        .expect("the waiter did not panic")
+        // `wait()` blocks. It runs on a plain OS thread rather than tokio's
+        // blocking pool: a runtime drop waits indefinitely for in-flight
+        // blocking tasks, so a `spawn_blocking` that outlives its deadline
+        // turns one timed-out test into a whole-job hang (the shape of the
+        // 60-minute `local-embeddings` job — four tests "running for over 60
+        // seconds", then nothing). A detached thread is abandoned on timeout
+        // instead, and the child is killed so it returns on its own.
+        let mut killer = child.clone_killer();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        thread::spawn(move || {
+            let mut child = child;
+            // Propagate a wait error (the child could not be reaped) instead
+            // of swallowing it: a dropped sender would otherwise read as
+            // "the waiting thread panicked", which is a different bug.
+            let _ = tx.send(child.wait());
+        });
+
+        match tokio::time::timeout(WAIT, rx).await {
+            Ok(Ok(Ok(status))) => status,
+            Ok(Ok(Err(e))) => panic!("waiting for the TUI exited with an error: {e}"),
+            Ok(Err(_)) => panic!("the child waiter thread panicked"),
+            Err(_) => {
+                if let Err(e) = killer.kill() {
+                    eprintln!("wait_exit: could not kill the hung child (already gone?): {e}");
+                }
+                let text = plain(&self.snapshot());
+                panic!("the TUI did not exit within {WAIT:?}: {text}");
+            }
+        }
     }
 
     fn terminate(&self) {
@@ -174,11 +204,6 @@ impl QueryScanner {
         self.carry = scanned[scanned.len().saturating_sub(2)..].to_vec();
         found
     }
-}
-
-/// Spawn `syscity tui --port <port>` under a fresh pty against `port`.
-fn spawn_tui(port: u16) -> Running {
-    spawn_tui_with(port, &[])
 }
 
 /// The same, with extra environment for the child (a debug drill, say).
@@ -376,6 +401,45 @@ fn free_port() -> u16 {
         .port()
 }
 
+/// Put a TUI under a pty, on a plain OS thread with a deadline.
+///
+/// `spawn_tui_with` blocks (`openpty`, then exec of a ~450 MB debug binary), so
+/// it must not run on the async runtime — and it must not run on tokio's
+/// blocking pool either. A runtime drop waits for in-flight blocking tasks, so
+/// a spawn stuck past its budget would hold the `#[serial]` lock and starve
+/// every later PTY test until the CI job's timeout, printing no failure at
+/// all. A detached thread can be abandoned; on timeout this panics here, by
+/// name.
+async fn spawn_tui_async(port: u16) -> Running {
+    spawn_tui_with_async(port, &[]).await
+}
+
+/// The same, with extra environment for the child.
+async fn spawn_tui_with_async(port: u16, extra_env: &[(&str, &str)]) -> Running {
+    let extra: Vec<(String, String)> = extra_env
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    thread::spawn(move || {
+        // `spawn_tui_with` panics on a pty/setup failure; that panic must
+        // surface as this test's failure rather than a silently dropped
+        // channel.
+        let borrowed: Vec<(&str, &str)> = extra
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let running = spawn_tui_with(port, &borrowed);
+        let _ = tx.send(running);
+    });
+
+    match tokio::time::timeout(SPAWN_WAIT, rx).await {
+        Ok(Ok(running)) => running,
+        Ok(Err(_)) => panic!("the TUI spawn thread panicked before handing back a pty"),
+        Err(_) => panic!("spawning the TUI under a pty did not complete within {SPAWN_WAIT:?}"),
+    }
+}
+
 /// Typing `/` shows the command candidates — the completion state and the
 /// Tab key existed for a while, but nothing rendered the list, so a slash
 /// looked exactly like a dead key.
@@ -383,9 +447,7 @@ fn free_port() -> u16 {
 #[serial]
 async fn a_slash_shows_command_hints() {
     let port = start_gateway().await;
-    let mut tui = tokio::task::spawn_blocking(move || spawn_tui(port))
-        .await
-        .expect("spawn");
+    let mut tui = spawn_tui_async(port).await;
 
     tui.expect_output("> ", "the composer").await;
     tui.feed("/");
@@ -408,9 +470,7 @@ async fn a_slash_shows_command_hints() {
 #[serial]
 async fn startup_queries_the_cursor_and_paints_the_composer() {
     let port = start_gateway().await;
-    let mut tui = tokio::task::spawn_blocking(move || spawn_tui(port))
-        .await
-        .expect("spawn");
+    let mut tui = spawn_tui_async(port).await;
 
     tui.expect_output("connected", "the greeting").await;
     assert!(
@@ -433,9 +493,7 @@ async fn startup_queries_the_cursor_and_paints_the_composer() {
 #[serial]
 async fn cjk_text_is_written_without_padding() {
     let port = start_gateway().await;
-    let mut tui = tokio::task::spawn_blocking(move || spawn_tui(port))
-        .await
-        .expect("spawn");
+    let mut tui = spawn_tui_async(port).await;
 
     tui.expect_output("> ", "the composer").await;
     // The submitted line echoes into scrollback through `insert_before` — the
@@ -471,9 +529,7 @@ async fn cjk_text_is_written_without_padding() {
 #[serial]
 async fn quit_restores_the_terminal() {
     let port = start_gateway().await;
-    let mut tui = tokio::task::spawn_blocking(move || spawn_tui(port))
-        .await
-        .expect("spawn");
+    let mut tui = spawn_tui_async(port).await;
 
     tui.expect_output("> ", "the composer").await;
     assert!(!is_cooked(&tui.tty), "the running TUI owns the tty — it must be raw");
@@ -491,9 +547,7 @@ async fn quit_restores_the_terminal() {
 #[serial]
 async fn terminate_restores_the_terminal() {
     let port = start_gateway().await;
-    let mut tui = tokio::task::spawn_blocking(move || spawn_tui(port))
-        .await
-        .expect("spawn");
+    let mut tui = spawn_tui_async(port).await;
 
     tui.expect_output("> ", "the composer").await;
     assert!(!is_cooked(&tui.tty), "raw while running");
@@ -510,9 +564,7 @@ async fn terminate_restores_the_terminal() {
 #[serial]
 async fn interrupt_restores_the_terminal() {
     let port = start_gateway().await;
-    let mut tui = tokio::task::spawn_blocking(move || spawn_tui(port))
-        .await
-        .expect("spawn");
+    let mut tui = spawn_tui_async(port).await;
 
     tui.expect_output("> ", "the composer").await;
     assert!(!is_cooked(&tui.tty), "raw while running");
@@ -532,11 +584,7 @@ async fn interrupt_restores_the_terminal() {
 #[serial]
 async fn a_panic_restores_the_terminal() {
     let port = start_gateway().await;
-    let mut tui = tokio::task::spawn_blocking(move || {
-        spawn_tui_with(port, &[("SYSCITY_TUI_DEBUG_PANIC", "1")])
-    })
-    .await
-    .expect("spawn");
+    let mut tui = spawn_tui_with_async(port, &[("SYSCITY_TUI_DEBUG_PANIC", "1")]).await;
 
     let status = tui.wait_exit().await;
     assert!(!status.success(), "a panic is not a clean exit: {status:?}");
@@ -555,11 +603,7 @@ async fn a_panic_restores_the_terminal() {
 #[serial]
 async fn a_fatal_error_restores_the_terminal() {
     let port = start_gateway().await;
-    let mut tui = tokio::task::spawn_blocking(move || {
-        spawn_tui_with(port, &[("SYSCITY_TUI_DEBUG_FATAL", "1")])
-    })
-    .await
-    .expect("spawn");
+    let mut tui = spawn_tui_with_async(port, &[("SYSCITY_TUI_DEBUG_FATAL", "1")]).await;
 
     let status = tui.wait_exit().await;
     assert!(!status.success(), "a fatal error is not a clean exit: {status:?}");
@@ -580,9 +624,7 @@ async fn a_fatal_error_restores_the_terminal() {
 #[serial]
 async fn a_resize_redraws_within_the_new_bounds() {
     let port = start_gateway().await;
-    let mut tui = tokio::task::spawn_blocking(move || spawn_tui(port))
-        .await
-        .expect("spawn");
+    let mut tui = spawn_tui_async(port).await;
 
     tui.expect_output("> ", "the composer").await;
     // Bytes written before this point were legitimately drawn at 80 columns;
