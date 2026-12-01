@@ -895,20 +895,19 @@ async fn cmd_feedback(dir: Option<PathBuf>, channel: Option<String>, verbose: bo
         }
         "ops" => {
             println!("═══ Feedback Pipeline: Ops ═══");
-            println!("  Online experience signals: not connected");
-            println!("  Human takeover rate:       N/A");
-            println!("  Repeat query rate:         N/A");
-            println!("  Complaint rate:            N/A");
+            println!("  Not implemented: this gateway emits no online experience signals.");
             println!();
-            println!("  Wire `FeedbackCollector::update_online()` to populate.");
+            println!("  Human takeover / repeat query / complaint counts would need an");
+            println!("  event source (helpdesk or product telemetry) that does not exist");
+            println!("  here. The old output named an API that nothing ever populated,");
+            println!("  which read as 'connected but idle' rather than 'absent'.");
         }
         "model" => {
             println!("═══ Feedback Pipeline: Model ═══");
-            println!("  Model quality signals: not connected");
-            println!("  Task completion rate:   N/A");
-            println!("  Order closure rate:     N/A");
+            println!("  Not implemented: no business-result signals are emitted.");
             println!();
-            println!("  Wire `FeedbackCollector::update_business()` to populate.");
+            println!("  Task completion / order closure come from a business system, not");
+            println!("  from this gateway.");
         }
         _ => {
             eprintln!("❌ Unknown channel '{}'. Use: eval, ops, or model", channel);

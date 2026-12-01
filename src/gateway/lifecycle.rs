@@ -2151,14 +2151,17 @@ async fn run_quality_gate_check(
     let gate = gate
         .with_stores(state.infra.pending_badcase_store.clone(), state.infra.sample_store.clone());
 
-    // 6. Run the gate (returns result + release decision)
-    let (result, decision) = gate.check().await;
+    // 6. Run the gate (returns result + release decision). Dispatch by level so
+    // a configured ShadowTraffic gate actually replays its sampled turns; the
+    // offline half is the same `check()` under both levels.
+    let result = gate.check_with_level().await;
+    let decision = crate::gateway::quality_gate::ReleaseSignals::from_gate_result(&result)
+        .decide(config.quality_gate.min_tool_call_success_rate);
 
     // 7. Print results
     let decision_label = match &decision {
         crate::gateway::quality_gate::ReleaseDecision::Proceed => "PROCEED",
         crate::gateway::quality_gate::ReleaseDecision::Rollback => "ROLLBACK",
-        crate::gateway::quality_gate::ReleaseDecision::Degrade => "DEGRADE",
     };
     info!("{}", result);
     info!("Release decision: {}", decision_label);
@@ -2181,10 +2184,6 @@ async fn run_quality_gate_check(
                 warn!("{} (shutdown_on_failure disabled, continuing)", err);
                 Ok(())
             }
-        }
-        crate::gateway::quality_gate::ReleaseDecision::Degrade => {
-            warn!("⚠️ Quality gate DEGRADE — starting in degraded mode");
-            Ok(())
         }
     }
 }
