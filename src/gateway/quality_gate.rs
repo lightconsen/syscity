@@ -1,13 +1,19 @@
 //! Quality Gates — pre-release gating integrated with Gateway lifecycle.
 //!
-//! Implements §09: four-level ship gates that run eval suites before
-//! allowing deployment, model switches, or traffic rollouts.
+//! Runs eval suites before allowing deployment and folds the results into a
+//! release decision. Two levels, in increasing cost:
 //!
-//! Gate levels:
-//! - OfflineDiff: paired comparison with baseline
-//! - ShadowTraffic: run new agent on prod traffic (no user-facing)
-//! - ABWithGuardrails: 10% traffic with guardrail triggers
-//! - PhasedRollout: 1% → 10% → 50% → 100%
+//! - `OfflineDiff`: the configured suites plus the badcase regression suite,
+//!   checked against pass-rate / P0 / no-regression criteria.
+//! - `ShadowTraffic`: additionally replays the most recent sampled production
+//!   turns through the same harness (N=1).
+//!
+//! What does *not* exist here, deliberately: there is no traffic splitting, no
+//! A/B arm and no phased rollout, because the gateway has no request router to
+//! split on — a gate level that sampled 10% of a slice it was handed is a
+//! number with no source behind it. The same goes for human-takeover and
+//! complaint rates: no component emits them, so a release signal fed from them
+//! would be invented. Add the signal source first, then the signal.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -27,6 +33,13 @@ use crate::gateway::shadow_replay::{replay_shadow, samples_to_replay_turns};
 /// Number of most-recent sampled production turns replayed by the shadow gate.
 const SHADOW_SAMPLE_LIMIT: u32 = 50;
 
+/// Pass rate the shadow replay must reach to pass its criterion.
+///
+/// `SHADOW_SAMPLE_LIMIT` turns is a small sample, so this is a regression
+/// tripwire rather than a quality score — see the bias note in the criterion's
+/// detail string.
+const SHADOW_MIN_PASS_RATE: f64 = 0.8;
+
 /// Load badcase regression suite for auto-inclusion in gate (§09).
 fn load_badcase_regression_suite(evals_dir: &std::path::Path) -> Option<crate::eval::EvalSuite> {
     match crate::eval::load_badcase_suite(evals_dir) {
@@ -37,22 +50,20 @@ fn load_badcase_regression_suite(evals_dir: &std::path::Path) -> Option<crate::e
 
 // ── Gate levels ────────────────────────────────────────────────────────
 
-/// Gate level — maps to the four-level ship gate from §09.
+/// Gate level — how much evidence a run collects.
+///
+/// This is *not* a traffic-width control: nothing here splits live requests.
+/// `ShadowTraffic` replays already-sampled turns, nothing else.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GateLevel {
-    /// Offline comparison: N trials on both old + new, paired bootstrap.
+    /// Offline comparison: N trials on the configured suites, paired bootstrap.
     #[serde(rename = "offline_diff")]
     #[default]
     OfflineDiff,
-    /// Shadow traffic: run new agent on production traffic, no user-facing.
+    /// Offline suites plus a replay of sampled production turns, no
+    /// user-facing impact.
     #[serde(rename = "shadow")]
     ShadowTraffic,
-    /// A/B with guardrails: 10% traffic, guardrail triggers early stop.
-    #[serde(rename = "ab")]
-    ABWithGuardrails,
-    /// Phased rollout: 1% → 10% → 50% → 100%.
-    #[serde(rename = "phased")]
-    PhasedRollout,
 }
 
 // ── Criteria ───────────────────────────────────────────────────────────
@@ -250,6 +261,14 @@ pub struct QualityGateConfig {
     pub shutdown_on_failure: bool,
     #[serde(default)]
     pub cron_schedule: Option<String>,
+    /// Minimum tool-call success rate a run must reach, over the trials that
+    /// recorded tool calls.
+    ///
+    /// `None` (the default) leaves tool health out of the decision: the gate
+    /// judges what it can attribute to a change — pass rate and P0 risk — and a
+    /// threshold nobody chose must not roll back a deploy.
+    #[serde(default)]
+    pub min_tool_call_success_rate: Option<f64>,
     /// 压缩低保留率门禁（§十二 ⑧）：窗口内 `online:risk` 低保留率 flag 超过阈值
     /// 即判门禁失败。默认关（`None` = 不参与判定）。
     #[serde(default)]
@@ -271,8 +290,6 @@ pub struct QualityGate {
     pub harness: EvalHarness,
     pub evals_dir: PathBuf,
     pub baseline_store: BaselineStore,
-    /// Layout root the gate's persisted state resolves against.
-    paths: std::sync::Arc<crate::dirs::SyscityPaths>,
     /// Governance rules applied to the auto-included badcase regression suite
     /// (expiry / dedup / downgrade, §十二 回归集治理). `None` falls back to the
     /// raw `load_badcase_suite` auto-include.
@@ -281,10 +298,13 @@ pub struct QualityGate {
     /// (§十二 ⑧). `None` leaves that criterion inert.
     pub pending_badcase_store: Option<Arc<PendingBadcaseStore>>,
     /// Sampled production-turn store backing the shadow gate's online replay
-    /// (§09 · N=1). `None` falls back to an empty shadow report.
+    /// (N=1). `None` means the shadow level has no evidence to add.
     pub turn_sample_store: Option<Arc<TurnSampleStore>>,
     /// Compression low-retention gate configuration (§十二 ⑧). Default off.
     pub compression_gate: Option<CompressionGateConfig>,
+    /// Minimum tool-call success rate enforced by the release decision.
+    /// `None` (the default) leaves tool health out of the decision.
+    pub min_tool_call_success_rate: Option<f64>,
 }
 
 impl QualityGate {
@@ -305,11 +325,11 @@ impl QualityGate {
             harness,
             evals_dir,
             baseline_store: BaselineStore::load(&paths),
-            paths,
             badcase_governance: None,
             pending_badcase_store: None,
             turn_sample_store: None,
             compression_gate: None,
+            min_tool_call_success_rate: None,
         }
     }
 
@@ -405,11 +425,11 @@ impl QualityGate {
             harness,
             evals_dir,
             baseline_store: BaselineStore::load(&paths),
-            paths,
             badcase_governance: None,
             pending_badcase_store: None,
             turn_sample_store: None,
             compression_gate: config.compression_gate.clone(),
+            min_tool_call_success_rate: config.min_tool_call_success_rate,
         })
     }
 
@@ -530,7 +550,8 @@ impl QualityGate {
             started_at,
             completed_at: SystemTime::now(),
         };
-        let decision = ReleaseSignals::from_gate_result(&result).decide();
+        let decision =
+            ReleaseSignals::from_gate_result(&result).decide(self.min_tool_call_success_rate);
         (result, decision)
     }
 
@@ -577,150 +598,39 @@ impl QualityGate {
         Ok(SuiteSummary::from_tasks(suite_id.to_string(), summaries))
     }
 
-    /// Shadow traffic: run agent on prod traffic snapshots, no user-facing
-    /// impact.
-    pub async fn run_shadow(&self, turns: &[ProdTurn]) -> ShadowReport {
-        let total = turns.len();
-        if total == 0 {
-            return ShadowReport {
-                total_turns: 0,
-                pass_rate: 1.0,
-                avg_latency_ms: 0.0,
-                tool_accuracy: 1.0,
-            };
-        }
-
-        let mut passed = 0usize;
-        let mut total_latency = 0u64;
-
-        for turn in turns {
-            // Run the agent on the prod input (no user-facing output)
-            // We use a single-trial eval with a trivial pass condition
-            let task = crate::eval::EvalTask {
-                id: format!("shadow_{}", short_id()),
-                input: turn.input.clone(),
-                ..Default::default()
-            };
-            if let Ok(summary) = self.harness.run(task, 1).await {
-                if summary.pass_rate > 0.0 {
-                    passed += 1;
-                }
-                total_latency += summary.avg_duration_ms as u64;
+    /// Shadow traffic: replay sampled production turns through the harness.
+    ///
+    /// Evidence source, not a traffic source: the turns were already sampled by
+    /// the gateway's live sampling hook, and this replays them (N=1) so a model
+    /// or prompt change can be observed before it reaches a user. A missing
+    /// sample store, an empty store, or a store read failure yields `None` —
+    /// "no evidence", which the caller must not read as a pass.
+    pub async fn run_shadow(&self) -> Option<ShadowReport> {
+        let store = match &self.turn_sample_store {
+            Some(store) => store,
+            None => {
+                warn!("Shadow gate: no turn sample store attached — no shadow evidence");
+                return None;
             }
-        }
-
-        ShadowReport {
-            total_turns: total,
-            pass_rate: if total > 0 {
-                passed as f64 / total as f64
-            } else {
-                1.0
-            },
-            avg_latency_ms: if total > 0 {
-                total_latency as f64 / total as f64
-            } else {
-                0.0
-            },
-            tool_accuracy: 1.0, // simplified; real impl would check tool call correctness
-        }
-    }
-
-    /// A/B with guardrails: run on a fraction of traffic, check guardrails.
-    pub async fn run_ab(&self, turns: &[ProdTurn], fraction: f64) -> ABReport {
-        let sample_count = (turns.len() as f64 * fraction.clamp(0.0, 1.0)) as usize;
-        let sampled: Vec<&ProdTurn> = turns.iter().take(sample_count).collect();
-        let total = sampled.len();
-
-        if total == 0 {
-            return ABReport {
-                total_turns: 0,
-                pass_rate: 1.0,
-                guardrail_pass: true,
-                latency_p99_ms: 0.0,
-                error_rate: 0.0,
-                human_takeover_rate: 0.0,
-            };
-        }
-
-        let mut passed = 0usize;
-        let mut latencies: Vec<f64> = Vec::with_capacity(total);
-        let mut errors = 0usize;
-
-        for turn in &sampled {
-            let _start = std::time::Instant::now();
-            let task = crate::eval::EvalTask {
-                id: format!("ab_{}", short_id()),
-                input: turn.input.clone(),
-                ..Default::default()
-            };
-            match self.harness.run(task, 1).await {
-                Ok(summary) => {
-                    if summary.pass_rate > 0.0 {
-                        passed += 1;
-                    } else {
-                        errors += 1;
-                    }
-                    latencies.push(summary.avg_duration_ms);
-                }
-                Err(_) => {
-                    errors += 1;
-                }
-            }
-        }
-
-        // Compute p99 latency
-        latencies.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        let p99 = if latencies.is_empty() {
-            0.0
-        } else {
-            let idx = ((latencies.len() as f64) * 0.99).ceil() as usize - 1;
-            latencies[idx.min(latencies.len() - 1)]
         };
-
-        let error_rate = if total > 0 {
-            errors as f64 / total as f64
-        } else {
-            0.0
-        };
-
-        ABReport {
-            total_turns: total,
-            pass_rate: if total > 0 {
-                passed as f64 / total as f64
-            } else {
-                1.0
-            },
-            guardrail_pass: error_rate < 0.1 && p99 < 5000.0, // < 10% errors, < 5s p99
-            latency_p99_ms: p99,
-            error_rate,
-            human_takeover_rate: 0.0, // placeholder; real impl from signal source
-        }
-    }
-
-    /// Phased rollout: run the offline gate and advance phase if signals pass.
-    pub async fn run_phased(&self) -> (GateResult, PhaseStore) {
-        let mut phase = PhaseStore::load(&self.name, &self.paths.data_dir());
-        let (result, _decision) = self.check().await;
-
-        if result.passed {
-            if phase.advance() {
-                info!(
-                    "Phased rollout '{}' advanced to {:.0}%",
-                    self.name,
-                    phase.current_phase * 100.0
-                );
-            } else {
-                info!("Phased rollout '{}' is at 100%", self.name);
+        let samples = match store.list_recent(SHADOW_SAMPLE_LIMIT).await {
+            Ok(samples) => samples,
+            Err(e) => {
+                warn!("Shadow gate: failed to read turn samples: {}", e);
+                return None;
             }
-        } else {
-            warn!(
-                "Phased rollout '{}' gate failed at {:.0}% — not advancing",
-                self.name,
-                phase.current_phase * 100.0
-            );
+        };
+        if samples.is_empty() {
+            warn!("Shadow gate: no sampled turns recorded yet — no shadow evidence");
+            return None;
         }
 
-        (result, phase)
+        let turns = samples_to_replay_turns(&samples);
+        let report = replay_shadow(&self.harness, &turns, 1).await;
+        if report.total_turns == 0 {
+            return None;
+        }
+        Some(report)
     }
 
     /// Dispatch gate execution by level.
@@ -728,85 +638,55 @@ impl QualityGate {
         match self.level {
             GateLevel::OfflineDiff => self.check().await.0,
             GateLevel::ShadowTraffic => {
-                // Shadow mode: replay the most recent sampled production turns
-                // through the harness (§09 · N=1 online shadow). Falls back to
-                // an empty shadow report when no sample store is wired or no
-                // samples exist yet.
-                let report = match &self.turn_sample_store {
-                    Some(store) => match store.list_recent(SHADOW_SAMPLE_LIMIT).await {
-                        Ok(samples) => {
-                            let turns = samples_to_replay_turns(&samples);
-                            replay_shadow(&self.harness, &turns, 1).await
-                        }
-                        Err(e) => {
-                            warn!("Shadow gate: failed to read turn samples: {}", e);
-                            self.run_shadow(&[]).await
-                        }
-                    },
-                    None => self.run_shadow(&[]).await,
-                };
-                let passed = report.pass_rate >= 0.8;
-                GateResult {
-                    gate_name: self.name.clone(),
-                    passed,
-                    criteria_results: vec![CriterionResult {
-                        criterion: "shadow_pass_rate".into(),
-                        passed,
-                        actual: report.pass_rate,
-                        threshold: 0.8,
-                        detail: format!(
-                            "Shadow traffic: {}/{} passed, avg latency {:.0}ms",
-                            (report.pass_rate * report.total_turns as f64) as usize,
+                let (mut result, _decision) = self.check().await;
+                // Shadow evidence is additive: the offline criteria either
+                // passed or they did not, and the replay is one more criterion
+                // on top. With no evidence the gate keeps whatever the offline
+                // half decided and says so in the log — it must not pass *or*
+                // fail on an absent measurement.
+                if let Some(report) = self.run_shadow().await {
+                    if report.total_turns > 0 {
+                        let passed = report.pass_rate >= SHADOW_MIN_PASS_RATE;
+                        info!(
+                            "Gate criterion 'shadow_pass_rate': passed={} ({}/{} turns, avg {:.0}ms)",
+                            passed,
+                            (report.pass_rate * report.total_turns as f64).round() as usize,
                             report.total_turns,
                             report.avg_latency_ms,
-                        ),
-                    }],
-                    suite_results: vec![],
-                    started_at: SystemTime::now(),
-                    completed_at: SystemTime::now(),
-                }
-            }
-            GateLevel::ABWithGuardrails => {
-                let report = self.run_ab(&[], 0.1).await;
-                let passed = report.guardrail_pass && report.pass_rate >= 0.8;
-                GateResult {
-                    gate_name: self.name.clone(),
-                    passed,
-                    criteria_results: vec![
-                        CriterionResult {
-                            criterion: "ab_guardrail".into(),
-                            passed: report.guardrail_pass,
-                            actual: 1.0 - report.error_rate,
-                            threshold: 0.9,
-                            detail: format!(
-                                "Guardrail: p99={:.0}ms, error_rate={:.1}%",
-                                report.latency_p99_ms,
-                                report.error_rate * 100.0
-                            ),
-                        },
-                        CriterionResult {
-                            criterion: "ab_pass_rate".into(),
-                            passed: report.pass_rate >= 0.8,
+                        );
+                        result.criteria_results.push(CriterionResult {
+                            criterion: "shadow_pass_rate".into(),
+                            passed,
                             actual: report.pass_rate,
-                            threshold: 0.8,
-                            detail: format!("A/B pass rate: {:.1}%", report.pass_rate * 100.0),
-                        },
-                    ],
-                    suite_results: vec![],
-                    started_at: SystemTime::now(),
-                    completed_at: SystemTime::now(),
+                            threshold: SHADOW_MIN_PASS_RATE,
+                            detail: format!(
+                                "Shadow replay: {}/{} sampled turns passed, avg latency {:.0}ms{}{}",
+                                (report.pass_rate * report.total_turns as f64).round() as usize,
+                                report.total_turns,
+                                report.avg_latency_ms,
+                                match report.tool_call_success_rate {
+                                    Some(rate) => format!(
+                                        ", tool call success {:.1}%",
+                                        rate * 100.0
+                                    ),
+                                    None => String::new(),
+                                },
+                                if report.total_turns < SHADOW_SAMPLE_LIMIT as usize {
+                                    " (small sample: treat the rate as a hint, not a score)"
+                                } else {
+                                    ""
+                                },
+                            ),
+                        });
+                        result.passed = result.criteria_results.iter().all(|r| r.passed);
+                    }
+                } else {
+                    warn!(
+                        "Shadow gate '{}': no shadow evidence — offline criteria alone decide",
+                        self.name
+                    );
                 }
-            }
-            GateLevel::PhasedRollout => {
-                let (result, phase) = self.run_phased().await;
-                GateResult {
-                    gate_name: format!("{} (phase={:.0}%)", self.name, phase.current_phase * 100.0),
-                    passed: result.passed,
-                    criteria_results: result.criteria_results,
-                    suite_results: result.suite_results,
-                    started_at: result.started_at,
-                    completed_at: result.completed_at,
-                }
+                result
             }
         }
     }
@@ -1012,180 +892,87 @@ impl std::fmt::Display for GateResult {
 
 // ── Shadow/AB/Phased types (§09) ───────────────────────────────────────
 
-/// A single production turn for shadow traffic evaluation.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ProdTurn {
-    /// The user input.
-    pub input: String,
-    /// Optional session context.
-    pub context: Option<String>,
-}
-
 /// Shadow traffic evaluation report.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ShadowReport {
+    /// Number of sampled turns replayed.
     pub total_turns: usize,
+    /// Fraction of replayed turns whose eval passed.
     pub pass_rate: f64,
+    /// Average replayed turn duration.
     pub avg_latency_ms: f64,
-    pub tool_accuracy: f64,
+    /// Fraction of tool calls that executed successfully, over the trials that
+    /// actually recorded tool calls.
+    ///
+    /// `None` when no replayed trial recorded them — the harness falls back to
+    /// outgoing-message stubs (all `success: true`) when it cannot read the
+    /// thread, and averaging those would report perfect tool health no matter
+    /// what happened. An absent measurement is reported as absent.
+    pub tool_call_success_rate: Option<f64>,
 }
 
-/// A/B guardrail evaluation report.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ABReport {
-    pub total_turns: usize,
-    pub pass_rate: f64,
-    pub guardrail_pass: bool,
-    pub latency_p99_ms: f64,
-    pub error_rate: f64,
-    pub human_takeover_rate: f64,
-}
-
-/// Phased rollout state, persisted to `~/.syscity/phase.json`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PhaseStore {
-    pub gate_name: String,
-    pub current_phase: f64, // 0.01, 0.10, 0.50, or 1.00
-    pub phases: Vec<f64>,
-    /// Where this state persists. Not part of the serialized payload.
-    #[serde(skip)]
-    path: PathBuf,
-}
-
-impl PhaseStore {
-    /// Load phase state from `<data_dir>/phase.json`.
-    pub fn load(gate_name: &str, data_dir: &std::path::Path) -> Self {
-        let path = data_dir.join("phase.json");
-        let content = std::fs::read_to_string(&path).unwrap_or_default();
-        let mut store: Self = serde_json::from_str(&content).unwrap_or_else(|_| Self {
-            gate_name: gate_name.to_string(),
-            current_phase: 0.01,
-            phases: vec![0.01, 0.10, 0.50, 1.00],
-            path: PathBuf::new(),
-        });
-        store.path = path;
-        store
-    }
-
-    /// Advance to the next phase and persist.
-    pub fn advance(&mut self) -> bool {
-        if let Some(pos) = self
-            .phases
-            .iter()
-            .position(|p| (*p - self.current_phase).abs() < 1e-6)
-        {
-            if pos + 1 < self.phases.len() {
-                self.current_phase = self.phases[pos + 1];
-                self.save();
-                return true;
-            }
-        }
-        false // already at 100%
-    }
-
-    /// Persist phase state to disk.
-    fn save(&self) {
-        if let Some(parent) = self.path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        if let Ok(json) = serde_json::to_string_pretty(self) {
-            let _ = std::fs::write(&self.path, &json);
-        }
-    }
-}
-
-/// Feedback collector for online/business signals (§09).
+/// Success rate of tool calls across trials that recorded them.
 ///
-/// Provides a shared holder for externally-populated signals (e.g., from
-/// a webhook or monitoring system). The gateway can periodically poll
-/// `current_signals()` to make release decisions.
-#[derive(Debug, Clone)]
-pub struct FeedbackCollector {
-    pub online_signals: Option<OnlineExperienceSignal>,
-    pub business_signals: Option<BusinessResultSignal>,
-}
-
-impl FeedbackCollector {
-    pub fn new() -> Self {
-        Self {
-            online_signals: None,
-            business_signals: None,
+/// Trials without a recorded tool-call list are skipped entirely rather than
+/// counted as "no failures": see [`ShadowReport::tool_call_success_rate`] for
+/// why the stubs must not be trusted. Returns `None` when there is nothing to
+/// measure.
+pub(crate) fn tool_call_success_rate(summaries: &[EvalSummary]) -> Option<f64> {
+    let (mut total, mut ok) = (0usize, 0usize);
+    for trial in summaries.iter().flat_map(|s| s.per_trial.iter()) {
+        if !trial.tool_calls_recorded {
+            continue;
+        }
+        for call in &trial.tool_calls {
+            total += 1;
+            ok += usize::from(call.success);
         }
     }
-
-    /// Update online experience signals (called by external
-    /// webhook/monitoring).
-    pub fn update_online(&mut self, signal: OnlineExperienceSignal) {
-        self.online_signals = Some(signal);
-    }
-
-    /// Update business result signals (called by external webhook/monitoring).
-    pub fn update_business(&mut self, signal: BusinessResultSignal) {
-        self.business_signals = Some(signal);
-    }
-
-    /// Compute current release signals, including any populated online/business
-    /// data.
-    pub fn current_signals(&self, gate_result: &GateResult) -> ReleaseSignals {
-        let mut signals = ReleaseSignals::from_gate_result(gate_result);
-        signals.online_experience = self.online_signals.clone();
-        signals.business_results = self.business_signals.clone();
-        signals
-    }
-}
-
-impl Default for FeedbackCollector {
-    fn default() -> Self {
-        Self::new()
-    }
+    (total > 0).then(|| ok as f64 / total as f64)
 }
 
 // ── Release signals ────────────────────────────────────────────────────
 
-/// Three release signals tracked after passing the gate (§09).
+/// One release signal set. Only offline quality exists as a measurement.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReleaseSignals {
-    /// Offline quality: pass rate, P0 count, tool param accuracy.
+    /// Offline quality, measured from the suites the gate ran.
     pub offline_quality: OfflineQualitySignal,
-    /// Online experience: human takeover rate, repeat rate, satisfaction.
-    pub online_experience: Option<OnlineExperienceSignal>,
-    /// Business results: task completion, order closure rate.
-    pub business_results: Option<BusinessResultSignal>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OfflineQualitySignal {
+    /// Mean pass rate across the suites that ran.
     pub pass_rate: f64,
+    /// Criteria that failed with an `actual` below 0.5.
     pub p0_risk_count: usize,
-    pub tool_param_accuracy: f64,
+    /// Fraction of tool calls that executed successfully, over trials that
+    /// recorded them. `None` when no surviving trial recorded any — the gate
+    /// cannot attribute tool health it did not observe.
+    pub tool_call_success_rate: Option<f64>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct OnlineExperienceSignal {
-    pub human_takeover_rate: f64,
-    pub repeat_query_rate: f64,
-    pub complaint_rate: f64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct BusinessResultSignal {
-    pub task_completion_rate: f64,
-    pub order_closure_rate: f64,
-}
-
-/// Release decision based on signals (§09).
+/// Release decision derived from the gate's own measurements.
+///
+/// Only two outcomes, because only two are decidable here: the offline criteria
+/// passed, or they did not, plus whatever config asks to be enforced on top.
+/// There is no "degraded" middle state — that would need an online signal
+/// source (human takeover / complaint rate), and nothing in this gateway emits
+/// one; inventing the field would make the decision look better-informed than
+/// the data behind it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReleaseDecision {
     Proceed,
     Rollback,
-    Degrade,
 }
 
 impl ReleaseSignals {
-    /// Build release signals from a gate result (§09).
+    /// Build release signals from a gate result.
     ///
-    /// Computes pass rate and P0 count from the gate's criteria results,
-    /// leaving online/business signals as `None` for external population.
+    /// Everything here is measured, not assumed: pass rate comes from the
+    /// suites that actually ran, P0 count from criteria that actually failed,
+    /// and tool health from trials that actually recorded tool calls (so it is
+    /// `None` when none did).
     pub fn from_gate_result(result: &GateResult) -> Self {
         let suite_count = result.suite_results.len().max(1);
         let pass_rate = result
@@ -1201,42 +988,45 @@ impl ReleaseSignals {
             .filter(|cr| !cr.passed && cr.actual < 0.5)
             .count();
 
+        let summaries: Vec<EvalSummary> = result
+            .suite_results
+            .iter()
+            .flat_map(|s| s.task_summaries.iter().cloned())
+            .collect();
+        let tool_call_success_rate = tool_call_success_rate(&summaries);
+
         ReleaseSignals {
             offline_quality: OfflineQualitySignal {
                 pass_rate,
                 p0_risk_count,
-                tool_param_accuracy: 1.0, // placeholder; real impl from tool call analysis
+                tool_call_success_rate,
             },
-            online_experience: None,
-            business_results: None,
         }
     }
 
-    /// Compute release decision from all available signals.
-    pub fn decide(&self) -> ReleaseDecision {
-        // Offline quality must pass
+    /// Compute the release decision.
+    ///
+    /// `min_tool_call_success_rate` is `None` unless the operator set a
+    /// threshold: the default gate judges pass rate and P0 risk, which are the
+    /// numbers it can attribute to a change.
+    pub fn decide(&self, min_tool_call_success_rate: Option<f64>) -> ReleaseDecision {
         if self.offline_quality.pass_rate < 0.8 || self.offline_quality.p0_risk_count > 0 {
             return ReleaseDecision::Rollback;
         }
 
-        // If online signals are available, check them
-        if let Some(ref online) = self.online_experience {
-            if online.human_takeover_rate > 0.3 || online.complaint_rate > 0.05 {
-                return ReleaseDecision::Degrade;
+        // Only enforced when a threshold is configured *and* the gate actually
+        // measured tool health — an unmeasured rate must not silently pass a
+        // configured threshold.
+        if let (Some(min), Some(actual)) =
+            (min_tool_call_success_rate, self.offline_quality.tool_call_success_rate)
+        {
+            if actual < min {
+                return ReleaseDecision::Rollback;
             }
         }
 
         ReleaseDecision::Proceed
     }
-}
-
-/// Generate a short unique ID for shadow/AB tasks.
-fn short_id() -> String {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let dur = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
-    format!("{:x}", dur.subsec_nanos())
 }
 
 // ── Tests ──────────────────────────────────────────────────────────────
@@ -1362,12 +1152,10 @@ mod tests {
             offline_quality: OfflineQualitySignal {
                 pass_rate: 0.95,
                 p0_risk_count: 0,
-                tool_param_accuracy: 0.9,
+                tool_call_success_rate: Some(0.9),
             },
-            online_experience: None,
-            business_results: None,
         };
-        assert_eq!(signals.decide(), ReleaseDecision::Proceed);
+        assert_eq!(signals.decide(None), ReleaseDecision::Proceed);
     }
 
     #[test]
@@ -1376,30 +1164,111 @@ mod tests {
             offline_quality: OfflineQualitySignal {
                 pass_rate: 0.6,
                 p0_risk_count: 0,
-                tool_param_accuracy: 0.5,
+                tool_call_success_rate: Some(0.5),
             },
-            online_experience: None,
-            business_results: None,
         };
-        assert_eq!(signals.decide(), ReleaseDecision::Rollback);
+        assert_eq!(signals.decide(None), ReleaseDecision::Rollback);
     }
 
+    /// A configured tool-health threshold only rolls back when the gate
+    /// actually measured tool health; an absent measurement must not decide
+    /// either way.
     #[test]
-    fn test_release_decision_degrade_high_complaint() {
-        let signals = ReleaseSignals {
+    fn test_release_decision_respects_tool_threshold_only_when_measured() {
+        let measured_low = ReleaseSignals {
             offline_quality: OfflineQualitySignal {
                 pass_rate: 0.95,
                 p0_risk_count: 0,
-                tool_param_accuracy: 0.9,
+                tool_call_success_rate: Some(0.5),
             },
-            online_experience: Some(OnlineExperienceSignal {
-                human_takeover_rate: 0.1,
-                repeat_query_rate: 0.2,
-                complaint_rate: 0.1,
-            }),
-            business_results: None,
         };
-        assert_eq!(signals.decide(), ReleaseDecision::Degrade);
+        assert_eq!(measured_low.decide(Some(0.8)), ReleaseDecision::Rollback);
+        assert_eq!(measured_low.decide(None), ReleaseDecision::Proceed);
+
+        let unmeasured = ReleaseSignals {
+            offline_quality: OfflineQualitySignal {
+                pass_rate: 0.95,
+                p0_risk_count: 0,
+                tool_call_success_rate: None,
+            },
+        };
+        assert_eq!(unmeasured.decide(Some(0.8)), ReleaseDecision::Proceed);
+
+        let measured_ok = ReleaseSignals {
+            offline_quality: OfflineQualitySignal {
+                pass_rate: 0.95,
+                p0_risk_count: 0,
+                tool_call_success_rate: Some(0.9),
+            },
+        };
+        assert_eq!(measured_ok.decide(Some(0.8)), ReleaseDecision::Proceed);
+    }
+
+    /// A trial whose tool calls are all `success`/`failure` as given, with the
+    /// `recorded` flag that says whether those results are real.
+    fn trial_with(recorded: bool, successes: &[bool]) -> crate::eval::TrialResult {
+        crate::eval::TrialResult {
+            trial_index: 0,
+            response: String::new(),
+            tool_calls: successes
+                .iter()
+                .map(|&success| crate::eval::ToolCallSummary {
+                    name: "shell".into(),
+                    args: "{}".into(),
+                    result: String::new(),
+                    success,
+                    duration_ms: 0,
+                })
+                .collect(),
+            tool_calls_recorded: recorded,
+            token_usage: None,
+            duration_ms: 0,
+            condition_results: vec![],
+            conditions_passed: false,
+            critique: None,
+            critique_passed: false,
+            skill_results: None,
+            skill_passed: true,
+            turn_results: vec![],
+            session_condition_results: vec![],
+            session_conditions_passed: true,
+            passed: false,
+        }
+    }
+
+    /// Tool health must be computed only over trials that recorded their tool
+    /// calls: the outgoing-message fallback fills every call with
+    /// `success: true`, so counting it would report 100% no matter what the
+    /// agent did. A measured trial with no tool calls is a real "no tools"; an
+    /// unrecorded one is "unknown" and is skipped.
+    #[test]
+    fn test_tool_call_success_rate_only_counts_recorded_trials() {
+        let summary = EvalSummary {
+            per_trial: vec![
+                trial_with(true, &[true, false]), // measured: 1 of 2 ok
+                trial_with(false, &[true, true]), // stubs: must be ignored
+                trial_with(true, &[]),            // measured, no calls
+            ],
+            ..dummy_summary()
+        };
+
+        let rate = tool_call_success_rate(&[summary]).expect("recorded calls exist");
+        assert!((rate - 0.5).abs() < 1e-9, "got {rate}");
+
+        // Recorded trials that made no calls measure nothing.
+        let no_calls = EvalSummary {
+            per_trial: vec![trial_with(true, &[])],
+            ..dummy_summary()
+        };
+        assert!(tool_call_success_rate(&[no_calls]).is_none());
+
+        // Stub-only trials measure nothing either — the old behaviour would
+        // have reported 1.0 here.
+        let stubs = EvalSummary {
+            per_trial: vec![trial_with(false, &[true, true])],
+            ..dummy_summary()
+        };
+        assert!(tool_call_success_rate(&[stubs]).is_none());
     }
 
     fn dummy_summary() -> EvalSummary {

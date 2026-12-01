@@ -94,7 +94,7 @@ statistics are computed.
 | Context | Where | What runs | Implementation |
 |---------|-------|-----------|----------------|
 | ① Inline (response path) | per-turn hook in the daemon | deterministic `GoalCondition`, programmatic metrics (token/latency/cost), `RiskSignalChecker` risk scan, suspicious-badcase tagging | post-turn hooks: `scan_turn_for_badcase` (risk coarse filter → LLM judge deep review on high risk → pending pool) and `sample_turn` (production sampling) |
-| ② Process gate | startup / cron | full eval harness + thresholds (`min_pass_rate` / `require_zero_p0` / `max_degradation`) → `Proceed` / `Rollback` / `Degrade` | `gateway/quality_gate.rs`, `lifecycle.rs` |
+| ② Process gate | startup / cron | full eval harness + thresholds (`min_pass_rate` / `require_zero_p0` / `max_degradation`, optional `min_tool_call_success_rate`) → `Proceed` / `Rollback` | `gateway/quality_gate.rs`, `lifecycle.rs` |
 | ③ Offline batch | `syscity eval` (separate process, or daemon background job) | multi-trial + Wilson CI, LLM judge (critic / multi-judge), paired bootstrap significance, RCA, calibration | `standalone.rs` + `eval/harness.rs` |
 
 **Boundary discipline (a core design rule):**
@@ -336,15 +336,19 @@ produced:
 ## 8. The Release Gate
 
 `QualityGate` (`gateway/quality_gate.rs`) runs at startup and on cron. It
-combines a **regression suite** with **online signals** and produces a release
-decision.
+combines a **regression suite** with the shadow level's **sampled-turn replay**
+and produces a release decision. Everything it decides on is measured by the
+run: there are only two outcomes because an online-experience tier (human
+takeover / complaint rate) has no signal source in this gateway.
 
 - **Criteria** (`GateCriterion`): each yields a `CriterionResult`
   (criterion, passed, actual, threshold, detail). `check()` folds them into a
   `GateResult`.
-- **Release decision** (`ReleaseDecision`): `Proceed` / `Rollback` / `Degrade`,
-  with `shutdown_on_failure` controlling whether a failing gate blocks startup
-  or just warns.
+- **Release decision** (`ReleaseDecision`): `Proceed` / `Rollback`, with
+  `shutdown_on_failure` controlling whether a failing gate blocks startup or
+  just warns. Tool health only participates when `min_tool_call_success_rate`
+  is configured *and* the run recorded tool calls — an unmeasured rate does not
+  silently pass a configured threshold.
 - **Step 1b — governed badcase suite**: `BadcaseGovernance::from_config` +
   `load_governed_badcase_suite` actually load and run the regression suite at
   gate time (expiry / de-dup / demotion / difficulty weighting take effect).
@@ -355,17 +359,23 @@ decision.
   counts `online:risk` low-retention flags within a window; exceeding
   `max_flagged_in_window` fails the gate. Enabled via `compression_gate`
   config (default off). A store read error fails *closed*.
-- **Shadow traffic branch**: `check_with_level`'s `ShadowTraffic` arm replays
-  the most recent sampled production turns (`samples_to_replay_turns` →
-  `replay_shadow`) instead of an empty placeholder.
+- **Shadow traffic level**: `check_with_level`'s `ShadowTraffic` arm runs the
+  same offline criteria and *adds* a `shadow_pass_rate` criterion from
+  replaying the most recent sampled production turns (`samples_to_replay_turns`
+  → `replay_shadow`). With no store, no samples, or a store read error it adds
+  no criterion and the offline half decides — absent evidence is never a pass.
+  `ShadowReport::tool_call_success_rate` is `None` in the same way: the harness
+  falls back to outgoing-message stubs (all `success: true`) when it cannot
+  read the thread, so those trials are excluded from the average rather than
+  counted as perfect.
 
 ### 8.1 Rollback signals
 
-`BaselineStore` keeps a baseline pass-rate snapshot per suite. Rollback is
-triggered by **either** of two signals: a `Regressed` verdict from
-`comparison.rs`, or an online-signal anomaly (rising dislike rate / risk-signal
-hit rate) — the latter catches hot regressions *before* the next offline eval
-would notice.
+`BaselineStore` keeps a baseline pass-rate snapshot per suite, and rollback is
+triggered by a `Regressed` verdict from `comparison.rs` or by a failing gate
+criterion. A separate online-signal anomaly check (rising dislike rate /
+risk-signal hit rate) exists in the optimizer's own guardrails
+(`eval/guardrail.rs`); it is not wired into this gate.
 
 ---
 
@@ -462,7 +472,7 @@ Key sections in `EvalConfig` / `QualityGateConfig`:
 | Structural proposer | `eval/proposer.rs` | LLM variants as data samples |
 | Online shadow replay (N=1) | `gateway/shadow_replay.rs`, `eval/guardrail.rs` (`RealTurnCandidateVerifier`) | `replay_shadow` default off |
 | Compression low-retention gate | `eval/compression_gate.rs` (`compression_criterion`), `quality_gate.rs` Step 2b | default off |
-| Release gate + governance + baseline rollback | `gateway/quality_gate.rs`, `gateway/lifecycle.rs` | `Proceed`/`Rollback`/`Degrade` |
+| Release gate + governance + baseline rollback | `gateway/quality_gate.rs`, `gateway/lifecycle.rs` | `Proceed`/`Rollback` |
 | Reflection engine | `agent/reflection/` | background trajectory self-critique |
 | Eval dashboard trends | WS `eval.dashboard` (14-day), web Eval page | |
 
@@ -523,8 +533,8 @@ N=1 architectural limits, some are "implemented but not yet exercised".
   if sampling is enabled and rows matter.
 - **Fail-closed gates.** The compression gate fails closed on store read error.
   That is safe (never pass on missing data) but means a storage hiccup at gate
-  time blocks/degrades a release. Decide whether gate-time store outages should
-  be `Degrade` rather than `Rollback`.
+  time blocks a release. There is no `Degrade` outcome to fall back on: it was
+  removed along with the online signals that would have justified it.
 - **Shadow gate reads the whole recent window.** `ShadowTraffic` replays up to
   a fixed number of recent samples with N=1 trials each; each replay is a real
   model run, so this is real cost at gate time. A large window or slow model

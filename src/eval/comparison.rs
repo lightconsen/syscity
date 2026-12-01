@@ -298,6 +298,7 @@ mod tests {
             trial_index: 0,
             response: String::new(),
             tool_calls: vec![],
+            tool_calls_recorded: false,
             token_usage: None,
             duration_ms: 0,
             condition_results: vec![],

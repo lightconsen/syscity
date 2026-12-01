@@ -11,16 +11,14 @@
 //! - [`compare_replays`] bootstrap-compares a baseline vs a candidate pass/fail
 //!   sequence, producing a [`VersionComparison`].
 //!
-//! The `ShadowReport` type and aggregation logic mirror
-//! [`crate::gateway::quality_gate::ShadowReport`] / `run_shadow`; this module
-//! cannot reuse `QualityGate` directly because it is fed from the sampled-turn
-//! store rather than a caller-provided slice of `ProdTurn`s.
+//! `QualityGate::run_shadow` reads the sampled-turn store and delegates here;
+//! the split exists so the replay can be tested without a gate.
 
 use tracing::warn;
 
 use crate::eval::harness::EvalHarness;
-use crate::eval::{compare_versions, EvalTask, TurnSample, VersionComparison};
-use crate::gateway::quality_gate::ShadowReport;
+use crate::eval::{compare_versions, EvalSummary, EvalTask, TurnSample, VersionComparison};
+use crate::gateway::quality_gate::{tool_call_success_rate, ShadowReport};
 
 /// A single production turn selected for online shadow replay.
 #[derive(Debug, Clone)]
@@ -85,10 +83,14 @@ pub fn compare_replays(baseline: &[bool], candidate: &[bool]) -> VersionComparis
 /// Replay sampled production turns through a harness and aggregate a
 /// [`ShadowReport`].
 ///
-/// Aggregation mirrors `QualityGate::run_shadow`: a turn counts as passed when
+/// A turn counts as passed when
 /// its summary has `pass_rate > 0.0`, and latency is averaged from the
 /// per-turn summaries. `trials` controls the harness trial count per turn —
 /// `1` is the natural N=1 online shadow form.
+///
+/// An empty `turns` yields a *neutral* report (`total_turns: 0`,
+/// `pass_rate: 0.0`) rather than a passing one: no evidence must never read as
+/// evidence of health, or an unwired sample store fails the gate open.
 pub async fn replay_shadow(
     harness: &EvalHarness,
     turns: &[ReplayTurn],
@@ -98,14 +100,15 @@ pub async fn replay_shadow(
     if total == 0 {
         return ShadowReport {
             total_turns: 0,
-            pass_rate: 1.0,
+            pass_rate: 0.0,
             avg_latency_ms: 0.0,
-            tool_accuracy: 1.0,
+            tool_call_success_rate: None,
         };
     }
 
     let mut passed = 0usize;
     let mut total_latency = 0u64;
+    let mut measured: Vec<EvalSummary> = Vec::with_capacity(total);
 
     for turn in turns {
         // Trivial single-task eval whose id traces back to the sampled turn.
@@ -120,6 +123,7 @@ pub async fn replay_shadow(
                     passed += 1;
                 }
                 total_latency += summary.avg_duration_ms as u64;
+                measured.push(summary);
             }
             Err(e) => warn!("shadow replay turn '{}' failed: {}", turn.turn_id, e),
         }
@@ -129,7 +133,7 @@ pub async fn replay_shadow(
         total_turns: total,
         pass_rate: passed as f64 / total as f64,
         avg_latency_ms: total_latency as f64 / total as f64,
-        tool_accuracy: 1.0, // simplified; real impl would check tool call correctness
+        tool_call_success_rate: tool_call_success_rate(&measured),
     }
 }
 
@@ -200,6 +204,28 @@ mod tests {
         // contains 0.
         assert!(comp.delta.abs() < f64::EPSILON);
         assert_eq!(comp.verdict, ComparisonVerdict::NoSignificantChange);
+    }
+
+    #[tokio::test]
+    async fn an_empty_replay_is_neutral_not_passing() {
+        // No evidence must never read as evidence of health: a shadow gate wired
+        // to an empty store has to say "nothing measured", and the gate above
+        // treats that as no criterion at all. The harness is never run — the
+        // early return must happen before the agent is touched.
+        use crate::agent::{Agent, AgentConfig};
+        use crate::providers::mock::MockProvider;
+        use crate::tools::ToolRegistry;
+        use std::sync::Arc;
+
+        let agent = Arc::new(Agent::new(
+            AgentConfig::default(),
+            Arc::new(MockProvider::new()),
+            Arc::new(ToolRegistry::new()),
+        ));
+        let report = replay_shadow(&EvalHarness::new(agent, None), &[], 1).await;
+        assert_eq!(report.total_turns, 0);
+        assert_eq!(report.pass_rate, 0.0);
+        assert!(report.tool_call_success_rate.is_none());
     }
 
     #[test]

@@ -33,10 +33,7 @@ pub mod middleware;
 pub mod protocol;
 pub mod quality_gate;
 pub mod shadow_replay;
-pub use quality_gate::{
-    ABReport, FeedbackCollector, PhaseStore, ProdTurn, ReleaseDecision, ReleaseSignals,
-    ShadowReport,
-};
+pub use quality_gate::{ReleaseDecision, ReleaseSignals, ShadowReport};
 pub mod prompt_queue;
 pub mod rate_limit;
 pub mod send_policy;

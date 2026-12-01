@@ -71,6 +71,17 @@ pub struct TrialResult {
     pub response: String,
     /// Tool calls made during this trial.
     pub tool_calls: Vec<ToolCallSummary>,
+    /// Whether `tool_calls` came from the agent's recorded turns, rather than
+    /// from the outgoing-message stubs.
+    ///
+    /// The fallback path ([`Self::collect_tool_calls_from_outgoing`]) fills
+    /// every call with `success: true` because the outgoing message carries no
+    /// result, so a metric computed over it would read 100% regardless of what
+    /// happened. Aggregations that report tool health must only count trials
+    /// where this is `true` — an empty `tool_calls` on a recorded trial is a
+    /// real "the agent used no tools", an unrecorded one is "we don't know".
+    #[serde(default)]
+    pub tool_calls_recorded: bool,
     /// Token usage (if available).
     pub token_usage: Option<TurnUsage>,
     /// Wall-clock duration in milliseconds.
@@ -580,6 +591,7 @@ impl EvalHarness {
                         trial_index,
                         response: String::new(),
                         tool_calls: vec![],
+                        tool_calls_recorded: false,
                         token_usage: None,
                         duration_ms: 0,
                         condition_results: vec![],
@@ -773,6 +785,7 @@ impl EvalHarness {
 
         // ── Step 6: Fetch thread turns for real tool call data ──────────
         let turns = self.get_thread_turns(&conv_id.0).await;
+        let tool_calls_recorded = turns.is_some();
         let real_tool_calls = if let Some(ref turns) = turns {
             Self::collect_tool_calls_from_turns(turns)
         } else {
@@ -866,6 +879,7 @@ impl EvalHarness {
             trial_index: trial,
             response: final_response,
             tool_calls: real_tool_calls,
+            tool_calls_recorded,
             token_usage,
             duration_ms: elapsed.as_millis() as u64,
             condition_results,
@@ -1078,6 +1092,7 @@ mod tests {
                 trial_index: 0,
                 response: "ok".into(),
                 tool_calls: vec![],
+                tool_calls_recorded: false,
                 token_usage: None,
                 duration_ms: 100,
                 condition_results: vec![],
@@ -1095,6 +1110,7 @@ mod tests {
                 trial_index: 1,
                 response: "ok".into(),
                 tool_calls: vec![],
+                tool_calls_recorded: false,
                 token_usage: None,
                 duration_ms: 200,
                 condition_results: vec![],
@@ -1173,6 +1189,7 @@ mod tests {
             trial_index: 0,
             response: String::new(),
             tool_calls: vec![],
+            tool_calls_recorded: false,
             token_usage: None,
             duration_ms: 0,
             condition_results: vec![],
