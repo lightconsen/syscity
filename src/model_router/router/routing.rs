@@ -103,6 +103,7 @@ impl ModelRouter {
         // looks at the model, not the sampling knobs.
         request.temperature = params.temperature;
         request.max_tokens = params.max_tokens;
+        request.extra = params.extra;
         let providers_to_try = self
             .get_providers_to_try(&provider, &model_id, &request)
             .await;
@@ -165,6 +166,7 @@ impl ModelRouter {
             self.build_request(model_id, messages, tools, true).await?;
         request.temperature = params.temperature;
         request.max_tokens = params.max_tokens;
+        request.extra = params.extra;
         let providers_to_try = self
             .get_providers_to_try(&provider, &model_id, &request)
             .await;
@@ -894,9 +896,11 @@ mod tests {
             .register(ModelCatalogEntry::new("m1", "m1", "recording"))
             .await;
 
+        let thinking = serde_json::json!({"thinking": {"type": "enabled", "budget_tokens": 2048}});
         let params = CompletionParams {
             temperature: Some(0.25),
             max_tokens: Some(1234),
+            extra: Some(thinking.clone()),
         };
         router
             .complete_with_route_and_params("m1", vec![Message::user("hi")], None, params)
@@ -906,6 +910,11 @@ mod tests {
         let seen = provider.last();
         assert_eq!(seen.temperature, Some(0.25), "temperature must reach the provider");
         assert_eq!(seen.max_tokens, Some(1234), "max_tokens must reach the provider");
+        assert_eq!(
+            seen.extra,
+            Some(thinking),
+            "provider-specific extra params (the thinking budget) must reach the provider"
+        );
 
         // Unset knobs stay unset: the provider applies its own default, which is
         // what a caller that does not care asked for.
@@ -916,6 +925,7 @@ mod tests {
         let seen = provider.last();
         assert_eq!(seen.temperature, None);
         assert_eq!(seen.max_tokens, None);
+        assert_eq!(seen.extra, None);
     }
 
     /// `cloud/<bare>` selects the cloud proxy, and the model that reaches the

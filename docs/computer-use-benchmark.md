@@ -237,8 +237,8 @@ pub struct RemoteDesktop {
 }
 ```
 
-- 不实现"远程传输层"抽象。HTTP 够用；VNC/RDP 是另一条产品线（`remote_control` 已有），
-  不要为了复用把它硬套进来。
+- 不实现"远程传输层"抽象。HTTP 够用；VNC/RDP 是另一条产品线（`remote_control` 目前只有 SSH，
+  尚无 VNC/RDP 实现），不要为了复用把它硬套进来。
 - `resolve_target` 复制本地适配器的规则：平台 id / 无快照的 id 先懒读一次树；快照 id 不懒读，
   过期就是过期（`ResolveError::Stale → ComputerError::StaleElement`）。
 

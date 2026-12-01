@@ -1,8 +1,20 @@
 //! Tool sandboxing
 //!
-//! [`SandboxedTool`] wraps any [`Tool`] with path-access restrictions, network
-//! access control, and a hard execution timeout.  Violations return
+//! [`SandboxedTool`] wraps any [`Tool`] with path-argument restrictions and a
+//! hard execution timeout. Violations return
 //! [`SyscityError::SandboxViolation`] rather than panicking.
+//!
+//! This wrapper is a *policy* layer, not a kernel fence: it can refuse an
+//! argument that names a blocked path, but it cannot stop a syscall. The real
+//! network / filesystem / namespace boundary is enforced where the process is
+//! actually spawned — see [`crate::tools::process_runner`], driven by
+//! [`ToolContext::fence_network`](crate::tools::ToolContext::fence_network)
+//! and [`ToolContext::fence_namespaces`](crate::tools::ToolContext::fence_namespaces).
+//! This module used to carry an `allow_network_access` flag advertised as a
+//! network guard; it only ever consulted the wrapped tool's declared
+//! capabilities, and the two tools that are wrapped here (`shell`,
+//! `execute_code`) never declare a `network` category, so the flag could not
+//! fire. It is gone rather than kept as a reassuring no-op.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -23,13 +35,6 @@ pub struct SandboxConfig {
     /// When `false`, any tool argument that looks like a file path is rejected.
     pub allow_file_access: bool,
 
-    /// Whether tools may make outbound network calls.
-    ///
-    /// This is *advisory*: the registry cannot actually block syscalls, but it
-    /// prevents the LLM from invoking network-capable tools through this
-    /// wrapper without triggering an error.
-    pub allow_network_access: bool,
-
     /// Paths that are explicitly permitted (empty = no allowlist restriction).
     ///
     /// When non-empty the requested path must be a prefix match of at least
@@ -47,7 +52,6 @@ impl Default for SandboxConfig {
     fn default() -> Self {
         Self {
             allow_file_access: true,
-            allow_network_access: false,
             allowed_paths: vec![],
             blocked_paths: vec![],
             timeout: Duration::from_secs(60),
@@ -213,21 +217,6 @@ impl Tool for SandboxedTool {
     ) -> crate::Result<ToolExecutionResult> {
         // ── path checks ──────────────────────────────────────────────────
         self.check_path_args(&args, context)?;
-
-        // ── network access guard ─────────────────────────────────────────
-        // Check the tool's advertised capabilities: if it has the "network"
-        // category, it requires network access. This is more robust than
-        // heuristic name matching.
-        if !self.config.allow_network_access {
-            let caps = self.inner.capabilities();
-            let needs_network = caps.categories.iter().any(|c| c == "network");
-            if needs_network {
-                return Err(SyscityError::SandboxViolation(format!(
-                    "network access is disabled; tool '{}' requires network",
-                    self.inner.name()
-                )));
-            }
-        }
 
         // ── timeout ──────────────────────────────────────────────────────
         let inner = Arc::clone(&self.inner);
@@ -482,44 +471,6 @@ mod tests {
         assert!(matches!(result, Err(SyscityError::SandboxViolation(_))));
     }
 
-    #[tokio::test]
-    async fn test_network_tool_blocked() {
-        let config = SandboxConfig {
-            allow_network_access: false,
-            ..Default::default()
-        };
-
-        struct WebTool;
-        #[async_trait]
-        impl Tool for WebTool {
-            fn name(&self) -> &str {
-                "web_fetch"
-            }
-            fn description(&self) -> &str {
-                ""
-            }
-            fn parameters_schema(&self) -> Value {
-                json!({})
-            }
-            fn capabilities(&self) -> ToolCapabilities {
-                ToolCapabilities {
-                    categories: vec!["network".to_string()],
-                    ..Default::default()
-                }
-            }
-            async fn execute(
-                &self,
-                _: Value,
-                _: &ToolContext,
-            ) -> crate::Result<ToolExecutionResult> {
-                Ok(ToolExecutionResult::success("ok".to_string()))
-            }
-        }
-
-        let tool = SandboxedTool::new(WebTool, config);
-        let result = tool.execute(json!({}), &dummy_context()).await;
-        assert!(matches!(result, Err(SyscityError::SandboxViolation(_))));
-    }
     #[test]
     fn sandboxed_tool_preserves_inner_capabilities() {
         // The wrapper adds its own category; it must not substitute its own

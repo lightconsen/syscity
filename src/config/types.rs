@@ -781,10 +781,11 @@ pub struct RemoteControlConfig {
     /// SSH username
     #[serde(skip_serializing_if = "Option::is_none")]
     pub user: Option<String>,
-    /// Port (22 for SSH, 5900 for VNC, 3389 for RDP)
+    /// Port (22 for SSH). VNC (5900) and RDP (3389) are not implemented.
     #[serde(default = "default_remote_port")]
     pub port: u16,
-    /// Protocol: ssh, vnc, rdp
+    /// Protocol. Only `ssh` is implemented; `vnc`/`rdp` are rejected by
+    /// [`Config::validate`].
     #[serde(default = "default_remote_protocol")]
     pub protocol: String,
     /// Path to SSH private key

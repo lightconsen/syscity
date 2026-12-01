@@ -54,7 +54,7 @@ impl Agent {
             artifact_store: None,
             disk_budget: None,
             session_file_manager: None,
-            extra_params: Arc::new(RwLock::new(None)),
+            extra_params: Arc::new(RwLock::new(HashMap::new())),
             model_router: None,
             model_override: Arc::new(RwLock::new(None)),
             session_models: Arc::new(RwLock::new(HashMap::new())),
@@ -82,11 +82,30 @@ impl Agent {
         self
     }
 
-    /// Set provider-specific extra parameters (e.g. thinking config) to inject
-    /// into every completion request.
-    pub async fn set_extra_params(&self, params: Option<serde_json::Value>) {
+    /// Set provider-specific extra parameters (e.g. thinking config) for one
+    /// conversation, injected into that conversation's completion requests.
+    ///
+    /// Scoped by conversation id so concurrent sessions on this shared agent do
+    /// not interfere — the same reason [`Self::set_session_model`] is keyed.
+    /// Passing `None` clears the entry.
+    pub async fn set_extra_params(&self, conversation_id: &str, params: Option<serde_json::Value>) {
         let mut guard = self.extra_params.write().await;
-        *guard = params;
+        match params {
+            Some(p) => {
+                guard.insert(conversation_id.to_string(), p);
+            }
+            None => {
+                guard.remove(conversation_id);
+            }
+        }
+    }
+
+    /// Read the extra parameters bound to `conversation_id`, if any.
+    pub(super) async fn extra_params_for(
+        &self,
+        conversation_id: &str,
+    ) -> Option<serde_json::Value> {
+        self.extra_params.read().await.get(conversation_id).cloned()
     }
 
     /// Set a temporary model override for the next provider call.
@@ -948,6 +967,29 @@ mod tests {
         let map = agent.session_models.read().await;
         assert_eq!(map.get("conv-a"), None);
         assert_eq!(map.get("conv-b").map(String::as_str), Some("fast"));
+    }
+
+    /// `extra_params` carries the per-turn thinking budget. It used to be one
+    /// agent-wide slot, so a second session's turn overwrote the first's budget
+    /// mid-flight. It is keyed by conversation id for the same reason as
+    /// `session_models`.
+    #[tokio::test]
+    async fn test_extra_params_are_per_conversation() {
+        let agent = named_agent();
+
+        let a = serde_json::json!({"thinking": {"budget_tokens": 1024}});
+        let b = serde_json::json!({"thinking": {"budget_tokens": 8192}});
+        agent.set_extra_params("conv-a", Some(a.clone())).await;
+        agent.set_extra_params("conv-b", Some(b.clone())).await;
+
+        assert_eq!(agent.extra_params_for("conv-a").await, Some(a));
+        assert_eq!(agent.extra_params_for("conv-b").await, Some(b.clone()));
+        assert_eq!(agent.extra_params_for("conv-c").await, None);
+
+        // Clearing one conversation does not disturb the other.
+        agent.set_extra_params("conv-a", None).await;
+        assert_eq!(agent.extra_params_for("conv-a").await, None);
+        assert_eq!(agent.extra_params_for("conv-b").await, Some(b));
     }
 
     #[test]

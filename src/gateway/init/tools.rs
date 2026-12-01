@@ -76,6 +76,27 @@ pub async fn init_computer_adapter(
     }
 
     if let Some(ref host) = config.computer.remote_control.host {
+        // `RemoteProtocol` only has an SSH variant. A `vnc`/`rdp` value here
+        // used to be rewritten to SSH without a word, so the daemon looked
+        // configured and then failed to connect (or, worse, connected over
+        // SSH to a host that answers only VNC/RDP). Refuse the setting
+        // outright — a remote target the user named but we cannot speak to is
+        // not something to paper over.
+        let protocol = config
+            .computer
+            .remote_control
+            .protocol
+            .trim()
+            .to_ascii_lowercase();
+        if protocol != "ssh" {
+            warn!(
+                "Remote control protocol '{}' is not implemented (only SSH). Desktop automation \
+                 for host {host} is disabled — set computer.remote_control.protocol = \"ssh\" or \
+                 remove the remote host.",
+                config.computer.remote_control.protocol
+            );
+            return None;
+        }
         let rc_config = crate::computer::RemoteControlConfig {
             host: host.clone(),
             user: config

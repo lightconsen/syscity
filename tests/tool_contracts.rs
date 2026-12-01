@@ -513,7 +513,6 @@ fn sandbox_config_default_contract() {
     let config = SandboxConfig::default();
 
     assert!(config.allow_file_access);
-    assert!(!config.allow_network_access);
     assert!(config.allowed_paths.is_empty());
     assert!(config.blocked_paths.is_empty());
     assert_eq!(config.timeout, Duration::from_secs(60));

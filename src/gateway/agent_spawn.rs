@@ -882,7 +882,10 @@ async fn process_message_direct(
     });
 
     agent.set_model_override(model_override).await;
-    agent.set_extra_params(extra).await;
+    // Keyed by session, not a single agent-wide slot: one agent serves many
+    // conversations, and the shared slot let the second turn to start
+    // overwrite the first's thinking budget.
+    agent.set_extra_params(session_id, extra).await;
 
     let incoming_msg = crate::channels::IncomingMessage::new(
         user_id.to_string(),
@@ -1100,16 +1103,12 @@ pub(crate) async fn create_default_tool_registry(
     // On-demand skill body loader (the prompt carries only the catalog).
     registry.register(Box::new(SkillTool::new(skills_manager)));
 
-    // Register shell/execution tools wrapped in sandbox for path & timeout
-    // enforcement. ShellTool needs network access (git, curl, etc.);
-    // CodeExecutionTool does not.
-    registry.register(Box::new(SandboxedTool::new(
-        ShellTool::new(),
-        SandboxConfig {
-            allow_network_access: true,
-            ..SandboxConfig::default()
-        },
-    )));
+    // Register shell/execution tools wrapped in sandbox for path-argument &
+    // timeout enforcement. Both go through the same wrapper: the wrapper is a
+    // policy layer (path arguments + wall clock), not a network fence — the
+    // kernel-level rest of it lives in `process_runner`, driven by the turn's
+    // `fence_network` / `fence_namespaces`.
+    registry.register(Box::new(SandboxedTool::new(ShellTool::new(), SandboxConfig::default())));
     registry.register(Box::new(SandboxedTool::new(
         CodeExecutionTool::default(),
         SandboxConfig::default(),

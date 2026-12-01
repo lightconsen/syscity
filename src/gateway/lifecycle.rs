@@ -665,9 +665,14 @@ pub(crate) async fn start_gateway(
                 let tier_system_config = crate::memory::TierSystemConfig::default();
                 let mut engine = crate::memory::DreamEngine::new(dream_config, tier_system_config)
                     .with_metrics(Arc::clone(&state.memory.dream_metrics));
-                if let Some(ref workspace_dir) = config.workspace_dir {
-                    engine = engine.with_workspace_dir(workspace_dir.clone());
-                }
+                // Root the dream's knowledge graph at the layout root, the same
+                // root the manager's event log uses (`build_memory_manager_config`).
+                // `config.workspace_dir` is the agent's *file* workspace, not the
+                // memory layout root — root the graph there and it lands next to
+                // the user's working files, out of step with the event log. It is
+                // also `None` by default, so the graph was previously never
+                // persisted at all.
+                engine = engine.with_workspace_dir(state.paths.root().to_path_buf());
                 if let Some(event_log) = mm.event_log() {
                     engine = engine.with_event_log(event_log.clone());
                 }

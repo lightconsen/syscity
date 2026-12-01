@@ -45,11 +45,11 @@ access checks and the `Gateway` struct shell; behavior lives in:
 ### Startup Flow
 
 1. Load configuration
-2. Initialize `MemoryManager` (tiered or unified based on config)
+2. Initialize `MemoryManager` over one `UnifiedStore` (`build_memory_manager_config` keeps `enable_tiers` off — see `modules/memory.md`)
 3. Initialize `ToolRegistry` with built-in + MCP tools
 4. Initialize `ChannelRegistry` with configured channels
 5. Start channels (`init_channels()`)
-6. Start `DreamScheduler` (if tiered memory is enabled)
+6. Start `DreamScheduler` (if `dreaming.enabled`; its tier step is index-only over the unified store)
 7. Start HTTP server (Axum)
 
 ### GatewayConfig Fields
@@ -133,7 +133,7 @@ pub struct GatewayConfig {
 - Agent pool with spawn and lifecycle control
 - Tool registry integration with built-in and MCP tools
 - Plugin manager integration
-- Memory manager initialization (tiered or unified)
+- Memory manager initialization (over one unified store; tiering is not wired — see `modules/memory.md`)
 - Dream scheduler startup
 - JWT and API key authentication
 - Token bucket rate limiting

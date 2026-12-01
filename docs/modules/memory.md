@@ -1,6 +1,6 @@
 # Memory Module
 
-Persistent storage for conversations, messages, and memories with semantic search, tiered routing, and background dreaming.
+Persistent storage for conversations, messages, and memories with semantic search and background dreaming. The gateway runs over a single unified SQLite store; the tiered store is implemented and tested but not on the gateway's path (see "Tiered Store" below).
 
 ## Design
 
@@ -46,6 +46,20 @@ pub trait ChatHistoryStore: Send + Sync {
 - **Demotion**: Archival → LongTerm → ShortTerm → Working
 - **Eviction**: When TTL expires or tier is disabled
 
+> **Status in the gateway.** The gateway does *not* run on a `TieredStore`.
+> `init_memory_services` (`src/gateway/init/services.rs`) builds one
+> `UnifiedStore` (a single `DatabaseStore` on `<root>/data/syscity.db`, the
+> same file `MemoryTool`/`MemoryGetTool`/`MemorySearchTool` write) and passes
+> it as both the store and the chat history; `build_memory_manager_config`
+> sets `enable_tiers = false`. The manager therefore holds an empty
+> `TierIndex`, and the dream's promote/demote step takes the "index only"
+> fallback — there is no second backend to move data into. Turning tiers on
+> for real is all-or-nothing: the manager and all three memory tools must move
+> to a `TieredStore` together, or reads and writes split across
+> `syscity.db` and `memory/short_term.db`. A tiered store is built by
+> `MemoryManagerBuilder::build` when `enable_tiers` *and* `workspace_dir` are
+> set, which the gateway does not currently do.
+
 ### Memory Manager
 
 `MemoryManager` is the high-level facade:
@@ -87,7 +101,7 @@ Started in `Gateway::start()` with `event_log` and `workspace_dir` wired in.
 - **Flush** (`flush.rs`) — Memory flush decision logic for compaction
 - **Pipeline** (`pipeline.rs`) — Embedding pipeline with background job processing
 - **Local Embeddings** (`local_embeddings.rs`) — Local GGUF embedding model support (behind `local-embeddings` feature)
-- **PgVector** (`pgvector_store.rs`) — PostgreSQL pgvector backend (behind `pgvector` feature)
+- **PgVector** (`pgvector_store.rs`) — PostgreSQL pgvector backend (behind `pgvector`; the type exists and is tested, but no runtime path constructs one — `init_memory_services` always picks SQLite-vec or in-memory, so pgvector is not selected by config)
 - **SQLite-Vec** (`sqlite_vec_store.rs`) — SQLite vector extension backend (enabled by default via the `sqlite-vec` feature)
 
 ## Implemented Features
@@ -109,7 +123,7 @@ Started in `Gateway::start()` with `event_log` and `workspace_dir` wired in.
 - Dream observability dashboard with metrics and Prometheus export
 - Memory export/import for migration (JSON/JSONL)
 - Local embedding model support (GGUF)
-- Multiple vector backends (SQLite-vec default, PostgreSQL pgvector, in-memory)
+- Multiple vector backends (SQLite-vec default, in-memory; PostgreSQL pgvector is implemented but not wired into startup)
 - Workspace state persistence
 - Embedding pipeline with background job processing
 

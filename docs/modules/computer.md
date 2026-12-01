@@ -28,7 +28,7 @@ ToolRegistry ──→ CapabilitySet ──→ xdotool / SendKeys / AXUIElement
 - **`screen_recorder.rs`** — `ScreenRecorder` for video capture
 - **`screenshot_encoder.rs`** — Screenshot encoding utilities
 - **`sensitive_ui.rs`** — Sensitive UI element detection and masking
-- **`remote_control.rs`** — `RemoteControlAdapter` for SSH/VNC/RDP remote machines
+- **`remote_control.rs`** — `RemoteControlAdapter` for SSH remote machines (VNC/RDP are not implemented; `RemoteProtocol` has only an `Ssh` variant)
 - **`reflection.rs`** — Self-reflection and state introspection
 - **`vision/`** — Visual perception layer (behind the `vision` feature): RapidOCR (`ocr_rapid.rs`) for text and OmniParser (`ui_onnx.rs`) for UI element detection from screenshots, plus `screen_state.rs` capture, `model_download.rs`, and `preprocess.rs`
 
@@ -536,7 +536,7 @@ ComputerUseLoop::run()
 - Verification engine with configurable criteria
 - Rollback manager with snapshot-based restoration
 - Headless mode with virtual display support
-- Remote control via SSH/VNC/RDP
+- Remote control via SSH (VNC/RDP are not implemented)
 - System log aggregation with alert rules
 - Audio capture and event detection
 - Screen recording with video frame capture
