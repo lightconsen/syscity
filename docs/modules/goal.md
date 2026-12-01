@@ -100,10 +100,15 @@ assistant→tool-results group, so the restored prefix is always wire-valid.
 Cost model (from the mid-round resume spike): the resumed round re-sends the
 full prefix verbatim — the same shape as every ordinary tool iteration, since
 the loop already re-sends full history per call. OpenAI/DeepSeek passive
-prefix caching absorbs it (byte-identical prefix ⇒ cache hits); Anthropic has
-no request-side `cache_control` in this codebase, so restore re-prefills at
-full input price there. Enabling Anthropic cache breakpoints is deliberately
-out of scope.
+prefix caching absorbs it (byte-identical prefix ⇒ cache hits). Anthropic now
+gets explicit `cache_control` breakpoints on every request
+(`src/providers/anthropic_cache.rs`: the system prompt, the tool block, and the
+last two messages, capped at Anthropic's four), so a restore reads the same
+byte-identical prefix back from cache instead of re-prefilling at full input
+price. One-shot requests — no tools and a single user message — are left
+unmarked on purpose: a write nothing reads back is a pure loss. The markers go
+only to Anthropic's own host, not to the Anthropic-protocol endpoints of other
+vendors (Moonshot, Qwen), where the extension is not guaranteed to be accepted.
 
 Design note: `Agent::restore_threads` was considered as the wiring point and
 rejected — it is turn-oriented (user/assistant text pairs only, tool calls

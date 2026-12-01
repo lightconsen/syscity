@@ -673,6 +673,7 @@ pub const DEFAULT_MODEL: &str = "claude-sonnet-5";
 pub const DEFAULT_MODEL_PROVIDER: &str = "anthropic";
 
 pub mod anthropic;
+pub(crate) mod anthropic_cache;
 pub mod fallback;
 pub mod gemini;
 pub mod media;

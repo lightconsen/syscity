@@ -727,9 +727,24 @@ impl Provider for AnthropicProvider {
         let mut body_value = serde_json::to_value(&anthropic_request)?;
         crate::providers::merge_extra(&mut body_value, request.extra);
 
-        debug!("Sending request to Anthropic API");
-
         let request_url = self.url("/v1/messages");
+
+        // Explicit `cache_control` breakpoints — see `anthropic_cache`. Applied
+        // after `merge_extra` so a provider override cannot drop them, and only
+        // on Anthropic's own host: the same wire protocol on a Moonshot or
+        // DashScope endpoint is not guaranteed to accept the extension. The TTL
+        // is the five-minute default: Syscity has no idle-gap measurement to
+        // justify the 2x write cost of the one-hour tier.
+        let _breakpoints = if super::anthropic_cache::endpoint_honours_cache_control(&request_url) {
+            super::anthropic_cache::apply_cache_control(
+                &mut body_value,
+                super::anthropic_cache::CacheTtl::FiveMinutes,
+            )
+        } else {
+            0
+        };
+
+        debug!("Sending request to Anthropic API");
 
         let body = self
             .gateway_client
@@ -771,8 +786,20 @@ impl Provider for AnthropicProvider {
         // Merge provider-specific extra parameters
         let mut body_value = serde_json::to_value(&anthropic_request)?;
         crate::providers::merge_extra(&mut body_value, request.extra);
-
         let request_url = format!("{}/v1/messages", self.base_url);
+
+        // Same breakpoints as the non-streaming path, under the same host gate:
+        // a streamed turn is where the prefix is most reused (each tool round
+        // re-sends it), so leaving it unmarked would cache nothing in the common
+        // case.
+        let _breakpoints = if super::anthropic_cache::endpoint_honours_cache_control(&request_url) {
+            super::anthropic_cache::apply_cache_control(
+                &mut body_value,
+                super::anthropic_cache::CacheTtl::FiveMinutes,
+            )
+        } else {
+            0
+        };
 
         let response = self
             .gateway_client
@@ -955,6 +982,57 @@ mod tests {
 
         assert_eq!(response.message.content, "the answer");
         assert_eq!(response.message.reasoning_content.as_deref(), Some("let me think"));
+    }
+
+    /// The wire body a real conversation produces carries breakpoints on the
+    /// system prompt, the tool block and the newest messages — and never more
+    /// than Anthropic allows.
+    #[test]
+    fn a_real_conversation_body_gets_four_breakpoints() {
+        let messages = vec![
+            Message::system("You are Syscity"),
+            Message::user("first"),
+            Message::assistant("second"),
+            Message::user("third"),
+        ];
+        let (system, anthropic_messages) = AnthropicProvider::to_anthropic_messages(&messages);
+        let request = AnthropicRequest {
+            model: "claude-test".to_string(),
+            max_tokens: 1024,
+            system,
+            messages: anthropic_messages,
+            tools: Some(vec![
+                AnthropicTool {
+                    name: "file_read".to_string(),
+                    description: "read a file".to_string(),
+                    input_schema: serde_json::json!({"type": "object"}),
+                },
+                AnthropicTool {
+                    name: "grep".to_string(),
+                    description: "search".to_string(),
+                    input_schema: serde_json::json!({"type": "object"}),
+                },
+            ]),
+            temperature: None,
+            stream: Some(false),
+        };
+
+        let mut body = serde_json::to_value(&request).expect("serialize");
+        let written = super::super::anthropic_cache::apply_cache_control(
+            &mut body,
+            super::super::anthropic_cache::CacheTtl::FiveMinutes,
+        );
+
+        assert_eq!(written, 4, "system + tool block + last two messages");
+        assert_eq!(body["system"][0]["cache_control"]["type"], "ephemeral");
+        assert_eq!(body["tools"][1]["cache_control"]["type"], "ephemeral");
+        assert!(body["tools"][0].get("cache_control").is_none());
+        // The last two of three conversational messages carry the rolling window.
+        let conv = body["messages"].as_array().unwrap();
+        assert_eq!(conv.len(), 3);
+        assert!(conv[0]["content"][0].get("cache_control").is_none());
+        assert_eq!(conv[1]["content"][0]["cache_control"]["type"], "ephemeral");
+        assert_eq!(conv[2]["content"][0]["cache_control"]["type"], "ephemeral");
     }
 
     #[test]
