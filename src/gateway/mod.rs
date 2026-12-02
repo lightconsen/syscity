@@ -26,6 +26,7 @@ pub mod channel_answers;
 pub mod command_provider;
 pub mod commands;
 pub mod config;
+pub mod contract_export;
 pub mod handlers;
 pub mod hooks;
 pub mod init;
