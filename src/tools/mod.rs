@@ -33,13 +33,11 @@ pub use permissions::{
 // Re-export tool metadata for convenience
 pub use metadata::ToolDescriptionMeta;
 
-mod registrar;
 mod registry;
+mod schema_check;
 mod types;
 mod util;
-mod validators;
 
-pub use registrar::ToolRegistrar;
 // Only the gateway's platform sweep reads this, and only from a test, so the
 // re-export exists there and nowhere else.
 #[cfg(test)]
@@ -51,9 +49,6 @@ pub use types::{
     ToolExecutionResult, ToolId, ToolIdentity, ToolModel, ToolSandbox, TurnTrace,
 };
 pub use util::create_schema;
-pub use validators::{
-    NameValidator, SchemaValidator, SecurityValidator, ToolValidationError, ToolValidator,
-};
 
 pub mod acp_tool;
 pub mod agents_list;
@@ -216,130 +211,6 @@ mod tests {
         assert_eq!(schema["type"], "object");
         assert_eq!(schema["description"], "A test tool");
         assert_eq!(schema["required"], serde_json::json!(["name"]));
-    }
-
-    // ToolRegistrar tests
-
-    #[test]
-    fn test_tool_registrar_creation() {
-        let registrar = ToolRegistrar::new();
-        assert!(registrar.list().is_empty());
-    }
-
-    #[test]
-    fn test_name_validator_valid() {
-        struct ValidTool;
-
-        #[async_trait]
-        impl Tool for ValidTool {
-            fn name(&self) -> &str {
-                "valid_tool"
-            }
-            fn description(&self) -> &str {
-                "A valid test tool"
-            }
-            fn parameters_schema(&self) -> Value {
-                create_schema("Test", serde_json::json!({}), Vec::<String>::new())
-            }
-            async fn execute(
-                &self,
-                _args: Value,
-                _ctx: &ToolContext,
-            ) -> crate::Result<ToolExecutionResult> {
-                Ok(ToolExecutionResult::success("ok"))
-            }
-        }
-
-        let validator = NameValidator;
-        assert!(validator.validate(&ValidTool).is_ok());
-    }
-
-    #[test]
-    fn test_name_validator_invalid() {
-        struct InvalidTool;
-
-        #[async_trait]
-        impl Tool for InvalidTool {
-            fn name(&self) -> &str {
-                "123_invalid"
-            }
-            fn description(&self) -> &str {
-                "A test tool"
-            }
-            fn parameters_schema(&self) -> Value {
-                create_schema("Test", serde_json::json!({}), Vec::<String>::new())
-            }
-            async fn execute(
-                &self,
-                _args: Value,
-                _ctx: &ToolContext,
-            ) -> crate::Result<ToolExecutionResult> {
-                Ok(ToolExecutionResult::success("ok"))
-            }
-        }
-
-        let validator = NameValidator;
-        let result = validator.validate(&InvalidTool);
-        assert!(result.is_err());
-        assert!(matches!(result.unwrap_err(), ToolValidationError::InvalidName(_)));
-    }
-
-    #[test]
-    fn test_security_validator_path_traversal() {
-        let validator = SecurityValidator;
-
-        // Valid paths
-        assert!(validator
-            .check_path_traversal("/home/user/file.txt")
-            .is_ok());
-        assert!(validator.check_path_traversal("./file.txt").is_ok());
-
-        // Invalid paths with traversal
-        assert!(validator.check_path_traversal("../etc/passwd").is_err());
-        assert!(validator
-            .check_path_traversal("foo/../../../etc/passwd")
-            .is_err());
-    }
-
-    #[test]
-    fn test_security_validator_command_injection() {
-        let validator = SecurityValidator;
-
-        // Valid commands
-        assert!(validator.check_command_injection("ls -la").is_ok());
-        assert!(validator.check_command_injection("cat file.txt").is_ok());
-
-        // Invalid commands with injection
-        assert!(validator.check_command_injection("ls; rm -rf /").is_err());
-        assert!(validator
-            .check_command_injection("cat file | grep test")
-            .is_err());
-        assert!(validator.check_command_injection("echo $(whoami)").is_err());
-    }
-
-    #[test]
-    fn test_security_validator_input_validation() {
-        let validator = SecurityValidator;
-
-        // Valid input
-        let valid_args = serde_json::json!({
-            "path": "/home/user/file.txt",
-            "content": "hello world"
-        });
-        assert!(validator.validate_input("test", &valid_args).is_ok());
-
-        // Invalid input with path traversal
-        let invalid_args = serde_json::json!({
-            "path": "../../../etc/passwd",
-            "content": "malicious"
-        });
-        assert!(validator.validate_input("test", &invalid_args).is_err());
-
-        // Invalid input with command injection
-        let cmd_inject_args = serde_json::json!({
-            "command": "ls; rm -rf /"
-        });
-        assert!(validator.validate_input("test", &cmd_inject_args).is_err());
     }
 
     // ── Path sandbox penetration tests ───────────────────────────────────────
@@ -716,7 +587,7 @@ mod tests {
 
         let call = crate::providers::FunctionCall {
             name: "read".to_string(),
-            arguments: "{}".to_string(),
+            arguments: serde_json::json!({ "path": "notes.txt" }).to_string(),
         };
         let ctx = ToolContext::new("user", "conv1");
         let result = registry.execute_call(&call, &ctx).await.unwrap();
