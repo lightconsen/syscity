@@ -329,6 +329,30 @@ fn build_memory_manager_config(
         );
     }
 
+    // `[memory.multimodal]` (when written) selects which files the context
+    // builder scans. `MemoryManager::new` would otherwise hardcode the default,
+    // so the section would parse and do nothing — the exact failure mode this
+    // change is fixing.
+    mm_config.multimodal = config.effective_multimodal();
+
+    // `[memory.tier] enabled = true` cannot be honoured on this path: a tiered
+    // store would move the manager off `syscity.db` while the three memory
+    // tools keep writing it (split brain). Say so rather than letting the
+    // section look applied. Gated on *explicit intent* — the `tier` section
+    // carries `enabled = true` by default, so `[memory.dreaming]` alone must not
+    // trigger this.
+    let tier_claimed = config
+        .memory
+        .as_ref()
+        .is_some_and(|m| m.tier.enabled && m.tier != crate::config::MemoryTierConfig::default());
+    if tier_claimed {
+        warn!(
+            "[memory.tier] enabled = true is not honoured: the gateway runs over one unified \
+             store (data/syscity.db) shared with the memory tools, and a TieredStore would split \
+             reads and writes across two databases. Tiering stays off — see docs/modules/memory.md."
+        );
+    }
+
     mm_config
 }
 

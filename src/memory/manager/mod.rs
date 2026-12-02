@@ -21,7 +21,7 @@ use super::{
     effectiveness::{EffectivenessConfig, EffectivenessTracker},
     events::{MemoryEventBuilder, MemoryEventLog},
     hybrid::hybrid_search_expanded,
-    multimodal::{MemoryMultimodalConfig, MultimodalStore},
+    multimodal::MultimodalStore,
     personality::PersonalityMemory,
     qmd::{QmdExecutor, QmdScope},
     session_search::SessionSearch,
@@ -136,7 +136,7 @@ impl MemoryManager {
         let multimodal_store = config
             .workspace_dir
             .as_ref()
-            .map(|d| Arc::new(MultimodalStore::new(d, MemoryMultimodalConfig::default())));
+            .map(|d| Arc::new(MultimodalStore::new(d, config.multimodal.clone())));
         let qmd_executor = config
             .workspace_dir
             .as_ref()

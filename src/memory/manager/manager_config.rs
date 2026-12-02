@@ -14,6 +14,11 @@ pub struct MemoryManagerConfig {
     pub hybrid_config: HybridSearchConfig,
     /// Workspace directory for multimodal storage and event logs.
     pub workspace_dir: Option<std::path::PathBuf>,
+    /// Multimodal storage settings (which modalities to scan, size cap). Only
+    /// used when `workspace_dir` is set; the default matches the historical
+    /// hardcoded value so an operator who never wrote `[memory.multimodal]`
+    /// sees no change.
+    pub multimodal: crate::memory::multimodal::MemoryMultimodalConfig,
     /// Whether to enable effectiveness tracking.
     pub track_effectiveness: bool,
     /// Whether to enable tier management.
@@ -30,6 +35,7 @@ impl Default for MemoryManagerConfig {
             use_pipeline: true,
             hybrid_config: HybridSearchConfig::default(),
             workspace_dir: None,
+            multimodal: crate::memory::multimodal::MemoryMultimodalConfig::default(),
             track_effectiveness: true,
             enable_tiers: true,
             context_window: None,

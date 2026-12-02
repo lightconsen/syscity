@@ -59,6 +59,15 @@ pub trait ChatHistoryStore: Send + Sync {
 > `syscity.db` and `memory/short_term.db`. A tiered store is built by
 > `MemoryManagerBuilder::build` when `enable_tiers` *and* `workspace_dir` are
 > set, which the gateway does not currently do.
+>
+> The gateway's `config.toml` *does* accept a `[memory]` section
+> (`[memory.multimodal]`, `[memory.effectiveness]`, `[memory.dreaming]`,
+> `[memory.tier]`). `[memory.multimodal]` selects which files the context
+> builder scans and `[memory.dreaming]` overrides the flat `[dreaming]` key
+> when set — but `[memory.tier] enabled = true` cannot switch on a tiered
+> store on this path; the gateway warns at startup that it is not honoured.
+> `GatewayConfig::validate` runs before the listener comes up, so an
+> unsupported setting there fails startup rather than degrading silently.
 
 ### Memory Manager
 

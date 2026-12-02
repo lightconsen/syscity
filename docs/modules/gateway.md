@@ -45,12 +45,13 @@ access checks and the `Gateway` struct shell; behavior lives in:
 ### Startup Flow
 
 1. Load configuration
-2. Initialize `MemoryManager` over one `UnifiedStore` (`build_memory_manager_config` keeps `enable_tiers` off — see `modules/memory.md`)
-3. Initialize `ToolRegistry` with built-in + MCP tools
-4. Initialize `ChannelRegistry` with configured channels
-5. Start channels (`init_channels()`)
-6. Start `DreamScheduler` (if `dreaming.enabled`; its tier step is index-only over the unified store)
-7. Start HTTP server (Axum)
+2. Validate it (`GatewayConfig::validate`: refuses an unimplemented remote-control protocol, a zero port; `validate_auth_config` refuses an open control plane) — before the listener exists
+3. Initialize `MemoryManager` over one `UnifiedStore` (`build_memory_manager_config` keeps `enable_tiers` off — see `modules/memory.md`)
+4. Initialize `ToolRegistry` with built-in + MCP tools
+5. Initialize `ChannelRegistry` with configured channels
+6. Start channels (`init_channels()`)
+7. Start `DreamScheduler` (if `effective_dreaming().enabled` — `[memory.dreaming]` or the flat `[dreaming]`; its tier step is index-only over the unified store)
+8. Start HTTP server (Axum)
 
 ### GatewayConfig Fields
 

@@ -307,8 +307,13 @@ pub(crate) async fn start_gateway(
 
     // Refuse to serve a configuration that leaves the control plane open, and
     // say so loudly when it is merely risky. This has to happen before the
-    // listener exists: the point is to not come up at all.
+    // listener exists: the point is to not come up at all. `GatewayConfig::
+    // validate` is the other half: the daemon parses `config.toml` into
+    // `GatewayConfig` directly, so `Config::validate` never ran on this path and
+    // an unsupported setting (e.g. a VNC remote-control target) used to survive
+    // to initialization and fail there.
     crate::gateway::validate_auth_config(&config)?;
+    config.validate()?;
 
     // A webhook channel that does not carry its verification secret will
     // refuse every request at runtime — the handlers fail closed. Say so at
@@ -634,10 +639,10 @@ pub(crate) async fn start_gateway(
     super::init::channels::init_channels(state.clone(), &config).await?;
 
     // Start dream scheduler if enabled
-    if config.dreaming.enabled {
+    if config.effective_dreaming().enabled {
         if let Some(mm) = state.memory.manager.read().await.as_ref().cloned() {
             if let Some(tier_index) = mm.tier_index() {
-                let dreaming = &config.dreaming;
+                let dreaming = config.effective_dreaming();
                 let speed = match dreaming.speed.to_lowercase().as_str() {
                     "fast" => crate::memory::DreamSpeed::Fast,
                     "slow" => crate::memory::DreamSpeed::Slow,

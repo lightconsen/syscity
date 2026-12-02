@@ -521,6 +521,41 @@ fn apply_env_provider_overrides(config: &mut crate::gateway::GatewayConfig) {
 }
 
 impl DaemonManager {
+    /// Layer the CLI's remote-control flags onto a parsed `GatewayConfig`.
+    ///
+    /// Kept separate from startup so the "unspecified" sentinels are testable:
+    /// the status / restart / health commands build a `DaemonConfig` with
+    /// `remote_control_port: 0` and the default protocol `"ssh"`, and neither
+    /// may clobber a value the operator put in `config.toml`.
+    fn apply_remote_control_overrides(&self, gateway_config: &mut crate::gateway::GatewayConfig) {
+        if let Some(ref host) = self.config.remote_control_host {
+            gateway_config.computer.remote_control.host = Some(host.clone());
+            println!("🖥️  Remote control host: {}", host);
+        }
+        if let Some(ref user) = self.config.remote_control_user {
+            gateway_config.computer.remote_control.user = Some(user.clone());
+        }
+        // `0` means "not specified". Applying it would clobber a configured port
+        // and then fail the startup port check if a remote host is set.
+        // (`22` is skipped too: it is the flag's `default_value`, so an
+        // explicitly passed 22 is indistinguishable from no flag — this
+        // preserves the pre-existing port semantics, which also skipped 22.)
+        if self.config.remote_control_port != 0 && self.config.remote_control_port != 22 {
+            gateway_config.computer.remote_control.port = self.config.remote_control_port;
+        }
+        // Only override a protocol the operator actually chose. These CLI
+        // structs default it to "ssh", so an unconditional write would silently
+        // turn a configured `vnc` into `ssh` — the exact rewrite startup
+        // validation exists to stop.
+        if self.config.remote_control_protocol != "ssh" {
+            gateway_config.computer.remote_control.protocol =
+                self.config.remote_control_protocol.clone();
+        }
+        if let Some(ref key) = self.config.remote_control_key {
+            gateway_config.computer.remote_control.key_path = Some(key.clone());
+        }
+    }
+
     pub async fn run_foreground(&self) -> crate::Result<()> {
         println!("🚀 Syscity daemon running with Gateway...");
         println!("   Version: {} (build: {})", crate::VERSION, crate::GIT_HASH);
@@ -681,21 +716,7 @@ impl DaemonManager {
         }
 
         // Apply CLI overrides for computer / remote control config
-        if let Some(ref host) = self.config.remote_control_host {
-            gateway_config.computer.remote_control.host = Some(host.clone());
-            println!("🖥️  Remote control host: {}", host);
-        }
-        if let Some(ref user) = self.config.remote_control_user {
-            gateway_config.computer.remote_control.user = Some(user.clone());
-        }
-        if self.config.remote_control_port != 22 {
-            gateway_config.computer.remote_control.port = self.config.remote_control_port;
-        }
-        gateway_config.computer.remote_control.protocol =
-            self.config.remote_control_protocol.clone();
-        if let Some(ref key) = self.config.remote_control_key {
-            gateway_config.computer.remote_control.key_path = Some(key.clone());
-        }
+        self.apply_remote_control_overrides(&mut gateway_config);
         if self.config.headless {
             gateway_config.computer.headless.enabled = true;
             gateway_config.computer.headless.display = self.config.headless_display.clone();
@@ -1062,6 +1083,45 @@ mod tests {
         assert_eq!(config.host, "127.0.0.1");
         assert_eq!(config.port, 8080);
         assert_eq!(config.pid_file, PathBuf::from("/tmp/syscity.pid"));
+    }
+
+    /// The restart/status CLI paths build a `DaemonConfig` with `port: 0` and
+    /// protocol `"ssh"`. Neither may overwrite what the operator put in
+    /// `config.toml` — a zero port would then fail startup validation, and the
+    /// default protocol would silently rewrite a configured value.
+    #[test]
+    fn cli_defaults_do_not_clobber_configured_remote_control() {
+        let mut file_config = crate::gateway::GatewayConfig::default();
+        file_config.computer.remote_control.host = Some("prod.example".into());
+        file_config.computer.remote_control.port = 2222;
+        // A deliberately non-default protocol, to prove it is left alone.
+        file_config.computer.remote_control.protocol = "vnc".to_string();
+
+        let manager = DaemonManager::new(DaemonConfig {
+            host: "127.0.0.1".to_string(),
+            port: 18080,
+            pid_file: PathBuf::from("/tmp/syscity-test.pid"),
+            remote_control_host: None,
+            remote_control_user: None,
+            remote_control_port: 0,
+            remote_control_protocol: "ssh".to_string(),
+            remote_control_key: None,
+            headless: false,
+            headless_display: ":99".to_string(),
+            nocloud: false,
+        })
+        .expect("DaemonManager::new");
+
+        manager.apply_remote_control_overrides(&mut file_config);
+        assert_eq!(file_config.computer.remote_control.port, 2222, "0 is not a port");
+        assert_eq!(
+            file_config.computer.remote_control.protocol, "vnc",
+            "the default protocol must not rewrite the file"
+        );
+        // The clobbered value would have been rejected at startup; the preserved
+        // one is still rejected for its own reason — proving validate runs on
+        // what the daemon would actually serve.
+        assert!(file_config.validate().is_err());
     }
 
     #[test]

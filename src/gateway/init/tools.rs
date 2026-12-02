@@ -76,12 +76,11 @@ pub async fn init_computer_adapter(
     }
 
     if let Some(ref host) = config.computer.remote_control.host {
-        // `RemoteProtocol` only has an SSH variant. A `vnc`/`rdp` value here
-        // used to be rewritten to SSH without a word, so the daemon looked
-        // configured and then failed to connect (or, worse, connected over
-        // SSH to a host that answers only VNC/RDP). Refuse the setting
-        // outright — a remote target the user named but we cannot speak to is
-        // not something to paper over.
+        // Only SSH has an implementation (`RemoteProtocol` has no VNC/RDP
+        // variant). `GatewayConfig::validate` already refuses a non-SSH protocol
+        // at startup, so a config that reaches here with one is a programming
+        // error, not an operator mistake — say so rather than silently build an
+        // SSH target for a host that speaks something else.
         let protocol = config
             .computer
             .remote_control
@@ -90,9 +89,8 @@ pub async fn init_computer_adapter(
             .to_ascii_lowercase();
         if protocol != "ssh" {
             warn!(
-                "Remote control protocol '{}' is not implemented (only SSH). Desktop automation \
-                 for host {host} is disabled — set computer.remote_control.protocol = \"ssh\" or \
-                 remove the remote host.",
+                "Remote control protocol '{}' reached the adapter despite startup validation \
+                 (only SSH is implemented). Desktop automation for host {host} is disabled.",
                 config.computer.remote_control.protocol
             );
             return None;

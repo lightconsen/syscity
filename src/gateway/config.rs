@@ -106,9 +106,27 @@ pub struct GatewayConfig {
     /// Computer / desktop automation configuration
     #[serde(default)]
     pub computer: crate::config::ComputerConfig,
-    /// Dream scheduler configuration for background memory consolidation
+    /// Dream scheduler configuration for background memory consolidation.
+    ///
+    /// This is the same shape as `[memory.dreaming]`; both are read (see
+    /// [`GatewayConfig::effective_dreaming`]). `[dreaming]` at the top level is
+    /// the original key and stays supported.
     #[serde(default)]
     pub dreaming: crate::config::MemoryDreamingConfig,
+    /// Memory subsystem configuration (`[memory]`, `[memory.tier]`,
+    /// `[memory.multimodal]`, `[memory.effectiveness]`, `[memory.dreaming]`).
+    ///
+    /// The gateway used to drop this section on the floor: `Config` (the CLI
+    /// type) has it, `GatewayConfig` did not, and without
+    /// `deny_unknown_fields` the TOML parsed fine and the operator's
+    /// `[memory.tier] enabled = true` looked applied while nothing read it.
+    /// `Option` rather than a defaulted value on purpose: its presence is the
+    /// only way to tell "the operator wrote a `[memory]` section" from "the
+    /// defaults applied", which is what startup uses to warn that the tier
+    /// section does not switch on a tiered store (see
+    /// `docs/modules/memory.md`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory: Option<crate::config::MemoryConfig>,
     /// Standing orders configuration (persistent background agent programs)
     #[serde(default)]
     pub standing_orders: crate::standing_orders::config::StandingOrderConfig,
@@ -2040,6 +2058,7 @@ impl Default for GatewayConfig {
             browser: crate::config::BrowserConfig::default(),
             computer: crate::config::ComputerConfig::default(),
             dreaming: crate::config::MemoryDreamingConfig::default(),
+            memory: None,
             standing_orders: crate::standing_orders::config::StandingOrderConfig::default(),
             capabilities: crate::config::CapabilitiesConfig::default(),
             search: SearchConfig::default(),
@@ -2220,6 +2239,106 @@ pub(crate) fn config_revision(config: &GatewayConfig) -> String {
 }
 
 impl GatewayConfig {
+    /// The dream configuration in effect.
+    ///
+    /// `[memory.dreaming]` and the top-level `[dreaming]` are the same shape
+    /// and both historically name the dream scheduler. Read the grouped key
+    /// when the operator set it, otherwise the flat one — never a silent
+    /// merge, so a file that names the scheduler in one place is not overridden
+    /// by a default in the other.
+    pub fn effective_dreaming(&self) -> &crate::config::MemoryDreamingConfig {
+        match &self.memory {
+            Some(memory) if memory.dreaming != crate::config::MemoryDreamingConfig::default() => {
+                &memory.dreaming
+            }
+            _ => &self.dreaming,
+        }
+    }
+
+    /// The multimodal storage configuration in effect (defaults when the
+    /// operator wrote no `[memory.multimodal]` section).
+    ///
+    /// Converts the `[memory.multimodal]` shape (`modalities` as strings) into
+    /// the runtime [`crate::memory::multimodal::MemoryMultimodalConfig`], the
+    /// same way the section's own `Serialize` would round-trip it. An unknown
+    /// modality name falls back to the runtime default (both modalities)
+    /// rather than dropping the single unrecognised one, so a typo cannot
+    /// silently disable a modality the operator meant to keep.
+    pub fn effective_multimodal(&self) -> crate::memory::multimodal::MemoryMultimodalConfig {
+        use crate::memory::multimodal::MemoryMultimodalModality;
+        let Some(cfg) = self.memory.as_ref().map(|m| &m.multimodal) else {
+            return Default::default();
+        };
+        let mut modalities = Vec::with_capacity(cfg.modalities.len());
+        for name in &cfg.modalities {
+            match name.trim().to_ascii_lowercase().as_str() {
+                "image" | "images" => modalities.push(MemoryMultimodalModality::Image),
+                "audio" => modalities.push(MemoryMultimodalModality::Audio),
+                // Default to both rather than guess: a typo must not silently
+                // disable a modality the operator meant to keep.
+                _ => {
+                    return Default::default();
+                }
+            }
+        }
+        crate::memory::multimodal::MemoryMultimodalConfig {
+            enabled: cfg.enabled,
+            modalities,
+            max_file_bytes: cfg.max_file_bytes,
+        }
+    }
+
+    /// Validate the parts of the gateway configuration that would otherwise
+    /// fail confusingly at runtime.
+    ///
+    /// The daemon parses `config.toml` straight into `GatewayConfig` and never
+    /// builds a [`crate::config::Config`], so `Config::validate` (where the
+    /// remote-control protocol check lives) never ran on the gateway path.
+    /// This is the gateway's equivalent: reject a config the gateway cannot
+    /// honour instead of warning and carrying on.
+    pub fn validate(&self) -> crate::Result<()> {
+        let invalid = |key: &str, message: String| -> crate::Result<()> {
+            Err(crate::error::SyscityError::Config(crate::error::ConfigError::InvalidValue {
+                key: key.to_string(),
+                message,
+            }))
+        };
+
+        if self.port == 0 {
+            return invalid("port", "Port cannot be 0".to_string());
+        }
+
+        // Only SSH has an implementation (`RemoteProtocol` has no VNC/RDP
+        // variant). The adapter used to rewrite `vnc`/`rdp` to SSH without a
+        // word, so the daemon looked configured and never connected.
+        if let Some(protocol) = self.computer.remote_control.host.as_ref().map(|_| {
+            self.computer
+                .remote_control
+                .protocol
+                .trim()
+                .to_ascii_lowercase()
+        }) {
+            if protocol != "ssh" {
+                return invalid(
+                    "computer.remote_control.protocol",
+                    format!(
+                        "Unsupported protocol `{}`. Only \"ssh\" is implemented; VNC and RDP \
+                         remote control do not exist in this build.",
+                        self.computer.remote_control.protocol
+                    ),
+                );
+            }
+        }
+        if self.computer.remote_control.host.is_some() && self.computer.remote_control.port == 0 {
+            return invalid(
+                "computer.remote_control.port",
+                "Remote control port cannot be 0".to_string(),
+            );
+        }
+
+        Ok(())
+    }
+
     /// Find the provider name that owns a concrete model ID, if any.
     pub fn provider_for_model(&self, model_id: &str) -> Option<&str> {
         self.providers
@@ -2706,6 +2825,81 @@ impl GatewayConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A `[memory]` section used to parse and vanish: `Config` has the field,
+    /// `GatewayConfig` did not, and without `deny_unknown_fields` the TOML was
+    /// accepted while nothing read it. The section is now carried, and the
+    /// runtime views (`effective_dreaming`, `effective_multimodal`) read it.
+    #[test]
+    fn memory_section_is_parsed_and_read() {
+        let toml_str = r#"
+[memory.dreaming]
+enabled = false
+frequency = "0 4 * * *"
+
+[memory.multimodal]
+enabled = false
+modalities = ["image"]
+max_file_bytes = 4096
+"#;
+        let config: GatewayConfig = toml::from_str(toml_str).expect("parse [memory]");
+        let memory = config.memory.as_ref().expect("[memory] must be carried");
+        assert!(!memory.dreaming.enabled);
+
+        // The grouped key wins over the flat one when it was set.
+        assert!(!config.effective_dreaming().enabled);
+        assert_eq!(config.effective_dreaming().frequency, "0 4 * * *");
+
+        let mm = config.effective_multimodal();
+        assert!(!mm.enabled);
+        assert_eq!(mm.max_file_bytes, 4096);
+    }
+
+    /// With no `[memory]` section the flat `[dreaming]` key is still the one
+    /// the scheduler reads — the grouped key must not shadow it with defaults.
+    #[test]
+    fn flat_dreaming_key_still_applies_without_a_memory_section() {
+        let config: GatewayConfig =
+            toml::from_str("[dreaming]\nenabled = false\n").expect("parse [dreaming]");
+        assert!(config.memory.is_none());
+        assert!(!config.effective_dreaming().enabled);
+    }
+
+    fn remote_config(protocol: &str) -> GatewayConfig {
+        let mut config = GatewayConfig::default();
+        config.computer.remote_control.host = Some("example.test".to_string());
+        config.computer.remote_control.protocol = protocol.to_string();
+        config
+    }
+
+    /// The daemon parses straight into `GatewayConfig` and never runs
+    /// `Config::validate`, so an unsupported remote protocol survived startup
+    /// and failed at adapter construction. Now it is refused before the
+    /// listener exists.
+    #[test]
+    fn validate_refuses_unimplemented_remote_protocols() {
+        for protocol in ["vnc", "rdp", "VNC"] {
+            let err = remote_config(protocol)
+                .validate()
+                .expect_err("non-SSH protocol must be refused");
+            assert!(
+                err.to_string().contains("Only \"ssh\""),
+                "error should name the only supported protocol: {err}"
+            );
+        }
+        // SSH, and the default when no remote host is configured, validate.
+        remote_config("ssh").validate().expect("ssh is implemented");
+        GatewayConfig::default()
+            .validate()
+            .expect("default config is valid");
+    }
+
+    #[test]
+    fn validate_refuses_a_zero_port() {
+        let mut config = GatewayConfig::default();
+        config.port = 0;
+        assert!(config.validate().is_err(), "port 0 must be refused");
+    }
 
     /// Regression: the auto-generated default config written by the desktop
     /// shell (and mobile hosts) must round-trip through the TOML parser. A
