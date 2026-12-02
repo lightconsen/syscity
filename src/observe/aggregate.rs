@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use super::record::{TurnEndState, TurnRecord};
+use super::record::{LlmRoundRecord, TurnEndState, TurnRecord};
 
 /// Load turn records from `<base>/<date>/<turn_id>/summary.json`, optionally
 /// only those with a date directory name >= `since` (YYYY-MM-DD, lexicographic
@@ -241,6 +241,72 @@ pub fn compute_stats(records: &[TurnRecord]) -> Stats {
     stats
 }
 
+/// Per-key prompt-cache read accounting, aggregated over the rounds of the
+/// loaded records.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct CacheRatio {
+    /// The grouping key — a provider name or a model name.
+    pub key: String,
+    /// Sum of `prompt_tokens` over rounds that reported usage.
+    pub prompt_tokens: u64,
+    /// Sum of `cache_read_tokens` over those same rounds.
+    pub cache_read_tokens: u64,
+}
+
+impl CacheRatio {
+    /// `cache_read_tokens / prompt_tokens`, when any prompt traffic exists.
+    ///
+    /// The ratio is the number to watch: it is what a provider bill is
+    /// sensitive to, and the input to any future decision about cache
+    /// warming or prefix sharing. Before it is measured, such work would be
+    /// guesswork (see `docs/scale.md` §7.4).
+    pub fn ratio(&self) -> Option<f64> {
+        if self.prompt_tokens == 0 {
+            None
+        } else {
+            Some(self.cache_read_tokens as f64 / self.prompt_tokens as f64)
+        }
+    }
+}
+
+fn fold_cache_ratios(
+    records: &[TurnRecord],
+    key_of: impl Fn(&LlmRoundRecord) -> String,
+) -> Vec<CacheRatio> {
+    use std::collections::BTreeMap;
+    let mut acc: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+    for rec in records {
+        for round in &rec.llm_rounds {
+            let Some(usage) = round.usage.as_ref() else {
+                continue;
+            };
+            if usage.prompt_tokens == 0 {
+                continue;
+            }
+            let entry = acc.entry(key_of(round)).or_insert((0, 0));
+            entry.0 += usage.prompt_tokens as u64;
+            entry.1 += usage.cache_read_tokens as u64;
+        }
+    }
+    acc.into_iter()
+        .map(|(key, (prompt, read))| CacheRatio {
+            key,
+            prompt_tokens: prompt,
+            cache_read_tokens: read,
+        })
+        .collect()
+}
+
+/// Cache-read ratio grouped by the provider that served each round.
+pub fn cache_ratios_by_provider(records: &[TurnRecord]) -> Vec<CacheRatio> {
+    fold_cache_ratios(records, |round| round.provider.clone())
+}
+
+/// Cache-read ratio grouped by the model that served each round.
+pub fn cache_ratios_by_model(records: &[TurnRecord]) -> Vec<CacheRatio> {
+    fold_cache_ratios(records, |round| round.model.clone())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -368,5 +434,85 @@ mod tests {
         let (recent, _) = load_records(base, Some("2026-08-10"));
         assert_eq!(recent.len(), 1);
         assert_eq!(recent[0].turn_id, "b");
+    }
+
+    #[test]
+    fn cache_ratios_group_by_provider_and_model() {
+        let mut a = rec("t1", 10, TurnEndState::Complete);
+        a.llm_rounds.push(LlmRoundRecord {
+            round: 1,
+            provider: "deepseek".into(),
+            model: "m2".into(),
+            started_at: String::new(),
+            duration_ms: 5,
+            ttft_ms: None,
+            usage: Some(ObservedUsage {
+                prompt_tokens: 200,
+                completion_tokens: 10,
+                total_tokens: 210,
+                cache_read_tokens: 100,
+                cache_creation_tokens: 0,
+            }),
+            estimated_prompt_tokens: None,
+            finish_reason: None,
+            error: None,
+            input: None,
+            output: None,
+        });
+        let records = vec![a];
+
+        let by_provider = cache_ratios_by_provider(&records);
+        assert_eq!(by_provider.len(), 2, "one group per provider seen");
+        let p = by_provider.iter().find(|r| r.key == "p").expect("p group");
+        assert_eq!(p.prompt_tokens, 100);
+        assert_eq!(p.cache_read_tokens, 40);
+        assert!((p.ratio().unwrap() - 0.4).abs() < 1e-9);
+        let deepseek = by_provider
+            .iter()
+            .find(|r| r.key == "deepseek")
+            .expect("deepseek group");
+        assert_eq!(deepseek.prompt_tokens, 200);
+        assert_eq!(deepseek.cache_read_tokens, 100);
+
+        let by_model = cache_ratios_by_model(&records);
+        assert_eq!(by_model.len(), 2);
+        assert_eq!(by_model[0].key, "m");
+        assert_eq!(by_model[0].prompt_tokens, 100);
+        assert_eq!(by_model[1].key, "m2");
+        assert_eq!(by_model[1].prompt_tokens, 200);
+    }
+
+    #[test]
+    fn cache_ratio_ignores_rounds_without_usage_or_prompt_traffic() {
+        let mut a = rec("t1", 10, TurnEndState::Complete);
+        a.llm_rounds.push(LlmRoundRecord {
+            round: 1,
+            provider: "q".into(),
+            model: "m3".into(),
+            started_at: String::new(),
+            duration_ms: 5,
+            ttft_ms: None,
+            usage: None,
+            estimated_prompt_tokens: None,
+            finish_reason: None,
+            error: None,
+            input: None,
+            output: None,
+        });
+        let mut zero = rec("t2", 10, TurnEndState::Complete);
+        zero.llm_rounds[0].usage.as_mut().unwrap().prompt_tokens = 0;
+
+        assert!(cache_ratios_by_provider(&[a]).iter().all(|r| r.key != "q"));
+        assert!(cache_ratios_by_provider(&[zero]).is_empty());
+    }
+
+    #[test]
+    fn cache_ratio_is_none_without_prompt_traffic() {
+        let r = CacheRatio {
+            key: "p".into(),
+            prompt_tokens: 0,
+            cache_read_tokens: 5,
+        };
+        assert!(r.ratio().is_none());
     }
 }
