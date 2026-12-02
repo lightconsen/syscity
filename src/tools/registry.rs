@@ -23,6 +23,18 @@ struct CacheEntry {
     timestamp: std::time::Instant,
 }
 
+/// Circuit-breaker state for one tool.
+///
+/// `tripped_at` is the half-open clock: `None` while closed, `Some(instant)`
+/// once the count reaches the threshold. When the cooldown has elapsed since
+/// `tripped_at` the tool is offered again (half-open) — a success clears the
+/// entry, a failure re-arms with a fresh `tripped_at`.
+#[derive(Debug, Clone, Default)]
+struct FailureState {
+    failures: u32,
+    tripped_at: Option<std::time::Instant>,
+}
+
 /// Shared, mutable list of web search providers. Held by both WebSearchTool
 /// and ToolRegistry so hot-reload can update providers without rebuilding
 /// the registry.
@@ -46,8 +58,16 @@ pub struct ToolRegistry {
     cache: std::sync::Mutex<HashMap<String, CacheEntry>>,
     cache_ttl: Option<Duration>,
     cache_enabled: bool,
-    /// Per-tool failure counts for circuit breaker logic.
-    failure_counts: std::sync::RwLock<HashMap<String, u32>>,
+    /// Per-tool circuit-breaker state: consecutive failures plus when the
+    /// breaker tripped (the half-open clock).
+    failure_counts: std::sync::RwLock<HashMap<String, FailureState>>,
+    /// How long a tripped tool stays hidden before it is offered again
+    /// (half-open). A hidden tool that never re-appears cannot heal: the only
+    /// thing that resets the breaker is a success, and a tool `get()` refuses
+    /// to return can never succeed. At the end of the cooldown the tool is
+    /// advertised once more; a success closes the breaker, a failure restarts
+    /// the clock.
+    breaker_cooldown: Duration,
     /// Tool names that require `SkillTrust::Trusted` access.
     /// When a context has `skill_trust == Community` these tools are hidden.
     privileged_tools: std::sync::RwLock<HashSet<String>>,
@@ -143,6 +163,7 @@ impl Default for ToolRegistry {
             cache_ttl: None,
             cache_enabled: true,
             failure_counts: std::sync::RwLock::new(HashMap::new()),
+            breaker_cooldown: Self::DEFAULT_BREAKER_COOLDOWN,
             privileged_tools: std::sync::RwLock::new(HashSet::new()),
             hooks: ToolHooks::new(),
             hooks_override: std::sync::Mutex::new(None),
@@ -214,6 +235,15 @@ impl ToolRegistry {
     /// Number of consecutive failures before a tool is circuit-broken.
     pub const CIRCUIT_BREAKER_THRESHOLD: u32 = 3;
 
+    /// Default cooldown before a tripped tool is offered again (half-open).
+    ///
+    /// Long enough that a persistent failure does not burn a call every
+    /// second, short enough that a transient outage does not strand the tool
+    /// for the rest of the process's life. The tool is retried once at the end
+    /// of each window and re-armed on failure, so a genuinely dead tool costs
+    /// one call per window rather than staying hidden forever.
+    pub const DEFAULT_BREAKER_COOLDOWN: Duration = Duration::from_secs(60);
+
     /// Default byte budget above which a successful tool output is spilled
     /// to a workspace file and replaced with a head/tail preview.
     pub const DEFAULT_SPILL_THRESHOLD: usize = 32 * 1024;
@@ -228,6 +258,7 @@ impl ToolRegistry {
             cache_ttl: None,
             cache_enabled: false,
             failure_counts: std::sync::RwLock::new(HashMap::new()),
+            breaker_cooldown: Self::DEFAULT_BREAKER_COOLDOWN,
             privileged_tools: std::sync::RwLock::new(HashSet::new()),
             hooks: ToolHooks::new(),
             hooks_override: std::sync::Mutex::new(None),
@@ -247,6 +278,13 @@ impl ToolRegistry {
         }
     }
 
+    /// Override the circuit-breaker cooldown (mainly for tests, which would
+    /// otherwise have to sleep a full minute to reach the half-open window).
+    pub fn with_breaker_cooldown(mut self, cooldown: Duration) -> Self {
+        self.breaker_cooldown = cooldown;
+        self
+    }
+
     /// Create a new registry with caching enabled
     pub fn with_cache(ttl: Duration) -> Self {
         Self {
@@ -257,6 +295,7 @@ impl ToolRegistry {
             cache_ttl: Some(ttl),
             cache_enabled: true,
             failure_counts: std::sync::RwLock::new(HashMap::new()),
+            breaker_cooldown: Self::DEFAULT_BREAKER_COOLDOWN,
             privileged_tools: std::sync::RwLock::new(HashSet::new()),
             hooks: ToolHooks::new(),
             hooks_override: std::sync::Mutex::new(None),
@@ -312,15 +351,19 @@ impl ToolRegistry {
 
     /// Record a failure for `name`. After `CIRCUIT_BREAKER_THRESHOLD`
     /// consecutive failures the tool is considered degraded and excluded from
-    /// `get_available()`.
+    /// `get_available()`. `record_failure` also re-arms the half-open clock, so
+    /// a tool that has just become available again and fails once more is
+    /// hidden for another full cooldown.
     pub fn record_failure(&self, name: &str) {
         if let Ok(mut counts) = self.failure_counts.write() {
-            let entry = counts.entry(name.to_string()).or_insert(0);
-            *entry += 1;
-            if *entry >= Self::CIRCUIT_BREAKER_THRESHOLD {
+            let entry = counts.entry(name.to_string()).or_default();
+            entry.failures += 1;
+            if entry.failures >= Self::CIRCUIT_BREAKER_THRESHOLD {
+                entry.tripped_at = Some(std::time::Instant::now());
                 tracing::warn!(
                     tool = name,
-                    failures = *entry,
+                    failures = entry.failures,
+                    cooldown_secs = self.breaker_cooldown.as_secs(),
                     "Tool circuit-breaker tripped — marking as degraded"
                 );
             }
@@ -335,22 +378,40 @@ impl ToolRegistry {
     }
 
     /// Returns `true` if the tool has been circuit-broken due to repeated
-    /// failures.
+    /// failures and is still inside its cooldown window.
+    ///
+    /// Once the cooldown elapses the tool is no longer degraded: it is
+    /// advertised again (half-open) so a success can close the breaker. This
+    /// is what makes the breaker self-healing — a *hidden* tool could never
+    /// succeed, and the only thing that clears the breaker is a success.
     pub fn is_degraded(&self, name: &str) -> bool {
+        let cooldown = self.breaker_cooldown;
         self.failure_counts
             .read()
-            .map(|counts| counts.get(name).copied().unwrap_or(0) >= Self::CIRCUIT_BREAKER_THRESHOLD)
+            .map(|counts| {
+                counts
+                    .get(name)
+                    .map(|state| {
+                        state.failures >= Self::CIRCUIT_BREAKER_THRESHOLD
+                            && state.tripped_at.is_some_and(|at| at.elapsed() < cooldown)
+                    })
+                    .unwrap_or(false)
+            })
             .unwrap_or(false)
     }
 
-    /// List all currently-degraded tool names.
+    /// List all currently-degraded tool names (still inside their cooldown).
     pub fn degraded_tools(&self) -> Vec<String> {
+        let cooldown = self.breaker_cooldown;
         self.failure_counts
             .read()
             .map(|counts| {
                 counts
                     .iter()
-                    .filter(|(_, &v)| v >= Self::CIRCUIT_BREAKER_THRESHOLD)
+                    .filter(|(_, state)| {
+                        state.failures >= Self::CIRCUIT_BREAKER_THRESHOLD
+                            && state.tripped_at.is_some_and(|at| at.elapsed() < cooldown)
+                    })
                     .map(|(k, _)| k.clone())
                     .collect()
             })
@@ -3660,5 +3721,73 @@ mod tests {
             .expect("rollback");
         assert_eq!(std::fs::read_to_string(&file).expect("read"), "unrecorded");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The breaker must self-heal. A degraded tool is hidden from `get()` and
+    /// `get_available()`, so it can never execute and never record the success
+    /// that would clear it. A cooldown makes it half-open again — a failing
+    /// tool re-arms, a succeeding one closes the breaker.
+    #[tokio::test]
+    async fn a_degraded_tool_heals_after_the_cooldown() {
+        let ran = Arc::new(AtomicBool::new(false));
+        let mut registry = ToolRegistry::new().with_breaker_cooldown(Duration::from_millis(50));
+        registry.register(spy("flaky", ran.clone()));
+        let ctx = ToolContext::new("u", "conv1");
+
+        for _ in 0..ToolRegistry::CIRCUIT_BREAKER_THRESHOLD {
+            registry.record_failure("flaky");
+        }
+        assert!(registry.is_degraded("flaky"));
+        // Hidden while cooling down: the model is no longer offered it.
+        assert!(!registry.get_definitions().iter().any(|d| d.name == "flaky"));
+        assert!(registry.get("flaky").is_none());
+
+        // Half-open after the cooldown: the tool is advertised again, so a
+        // call can actually reach it (this is the call that used to be
+        // impossible).
+        tokio::time::sleep(Duration::from_millis(70)).await;
+        assert!(!registry.is_degraded("flaky"));
+        assert!(registry.get("flaky").is_some());
+        registry
+            .execute_call(
+                &FunctionCall {
+                    name: "flaky".to_string(),
+                    arguments: "{}".to_string(),
+                },
+                &ctx,
+            )
+            .await
+            .expect("a half-open tool must run again");
+        assert!(ran.load(Ordering::SeqCst), "the half-open probe reached the tool");
+
+        // A success closes the breaker for good.
+        registry.reset_failure("flaky");
+        tokio::time::sleep(Duration::from_millis(70)).await;
+        assert!(!registry.is_degraded("flaky"));
+        assert!(registry.degraded_tools().is_empty());
+    }
+
+    /// A failure during the half-open window re-arms the cooldown rather than
+    /// leaving the tool permanently open — one failed probe buys one more
+    /// cooldown, not an eternity hidden.
+    #[tokio::test]
+    async fn a_failed_half_open_probe_re_arms_the_cooldown() {
+        let mut registry = ToolRegistry::new().with_breaker_cooldown(Duration::from_millis(50));
+        registry.register(spy("flaky", Arc::new(AtomicBool::new(false))));
+
+        for _ in 0..ToolRegistry::CIRCUIT_BREAKER_THRESHOLD {
+            registry.record_failure("flaky");
+        }
+        assert!(registry.is_degraded("flaky"));
+
+        tokio::time::sleep(Duration::from_millis(70)).await;
+        assert!(!registry.is_degraded("flaky"), "cooldown elapsed");
+
+        // The probe fails; the tool is hidden again for a fresh window.
+        registry.record_failure("flaky");
+        assert!(registry.is_degraded("flaky"), "a failed probe re-arms the breaker");
+
+        tokio::time::sleep(Duration::from_millis(70)).await;
+        assert!(!registry.is_degraded("flaky"), "and it heals again afterwards");
     }
 }

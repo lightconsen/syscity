@@ -376,13 +376,20 @@ impl Config {
             }
         }
 
-        // Validate computer config
-        let valid_protocols = ["ssh", "vnc", "rdp"];
+        // Validate computer config. Only SSH has an implementation
+        // (`RemoteProtocol` has no VNC/RDP variant and the gateway adapter is
+        // built as `RemoteProtocol::Ssh` unconditionally). A config that says
+        // `vnc` used to pass this check and then be silently rewritten to SSH,
+        // so the daemon did not fail — it just could not connect, warned once,
+        // and disabled desktop automation. Reject it here instead, where the
+        // message names the keyboard the user actually typed.
+        let valid_protocols = ["ssh"];
         if !valid_protocols.contains(&self.computer.remote_control.protocol.as_str()) {
             return Err(ConfigError::InvalidValue {
                 key: "computer.remote_control.protocol".to_string(),
                 message: format!(
-                    "Invalid protocol: {}. Must be one of: ssh, vnc, rdp",
+                    "Unsupported protocol: {}. Only \"ssh\" is implemented; VNC and RDP \
+                     remote control do not exist in this build.",
                     self.computer.remote_control.protocol
                 ),
             }
@@ -520,6 +527,22 @@ mod tests {
         let mut config = Config::default();
         config.computer.remote_control.protocol = "invalid".to_string();
         assert!(config.validate().is_err());
+    }
+
+    /// VNC/RDP were accepted by validation and then silently rewritten to SSH
+    /// at adapter construction, so a config naming either one looked applied
+    /// and never connected. Rejecting them here keeps the error at the
+    /// keyboard that made the mistake.
+    #[test]
+    fn test_vnc_and_rdp_protocols_are_rejected() {
+        for proto in ["vnc", "rdp"] {
+            let mut config = Config::default();
+            config.computer.remote_control.protocol = proto.to_string();
+            assert!(
+                config.validate().is_err(),
+                "'{proto}' has no implementation and must not validate"
+            );
+        }
     }
 
     #[test]

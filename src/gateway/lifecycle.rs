@@ -307,8 +307,13 @@ pub(crate) async fn start_gateway(
 
     // Refuse to serve a configuration that leaves the control plane open, and
     // say so loudly when it is merely risky. This has to happen before the
-    // listener exists: the point is to not come up at all.
+    // listener exists: the point is to not come up at all. `GatewayConfig::
+    // validate` is the other half: the daemon parses `config.toml` into
+    // `GatewayConfig` directly, so `Config::validate` never ran on this path and
+    // an unsupported setting (e.g. a VNC remote-control target) used to survive
+    // to initialization and fail there.
     crate::gateway::validate_auth_config(&config)?;
+    config.validate()?;
 
     // A webhook channel that does not carry its verification secret will
     // refuse every request at runtime — the handlers fail closed. Say so at
@@ -634,10 +639,10 @@ pub(crate) async fn start_gateway(
     super::init::channels::init_channels(state.clone(), &config).await?;
 
     // Start dream scheduler if enabled
-    if config.dreaming.enabled {
+    if config.effective_dreaming().enabled {
         if let Some(mm) = state.memory.manager.read().await.as_ref().cloned() {
             if let Some(tier_index) = mm.tier_index() {
-                let dreaming = &config.dreaming;
+                let dreaming = config.effective_dreaming();
                 let speed = match dreaming.speed.to_lowercase().as_str() {
                     "fast" => crate::memory::DreamSpeed::Fast,
                     "slow" => crate::memory::DreamSpeed::Slow,
@@ -665,9 +670,14 @@ pub(crate) async fn start_gateway(
                 let tier_system_config = crate::memory::TierSystemConfig::default();
                 let mut engine = crate::memory::DreamEngine::new(dream_config, tier_system_config)
                     .with_metrics(Arc::clone(&state.memory.dream_metrics));
-                if let Some(ref workspace_dir) = config.workspace_dir {
-                    engine = engine.with_workspace_dir(workspace_dir.clone());
-                }
+                // Root the dream's knowledge graph at the layout root, the same
+                // root the manager's event log uses (`build_memory_manager_config`).
+                // `config.workspace_dir` is the agent's *file* workspace, not the
+                // memory layout root — root the graph there and it lands next to
+                // the user's working files, out of step with the event log. It is
+                // also `None` by default, so the graph was previously never
+                // persisted at all.
+                engine = engine.with_workspace_dir(state.paths.root().to_path_buf());
                 if let Some(event_log) = mm.event_log() {
                     engine = engine.with_event_log(event_log.clone());
                 }

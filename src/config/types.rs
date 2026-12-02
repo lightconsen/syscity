@@ -279,7 +279,7 @@ impl Default for StorageConfig {
 }
 
 /// Memory subsystem configuration
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MemoryConfig {
     /// Multimodal file storage settings
     #[serde(default)]
@@ -293,6 +293,23 @@ pub struct MemoryConfig {
     /// Effectiveness tracking settings
     #[serde(default)]
     pub effectiveness: MemoryEffectivenessConfig,
+}
+
+impl Default for MemoryConfig {
+    /// The sub-sections keep their own defaults. The tier section is carried
+    /// for schema compatibility and is *not* what turns on a tiered store: the
+    /// gateway deliberately runs over one unified store (see
+    /// `docs/modules/memory.md`). At startup the gateway warns only when a
+    /// `[memory.tier]` section differs from these defaults, i.e. when the
+    /// operator explicitly asked for something it will not get.
+    fn default() -> Self {
+        Self {
+            multimodal: MemoryMultimodalConfig::default(),
+            dreaming: MemoryDreamingConfig::default(),
+            tier: MemoryTierConfig::default(),
+            effectiveness: MemoryEffectivenessConfig::default(),
+        }
+    }
 }
 
 /// Multimodal storage configuration
@@ -328,7 +345,7 @@ fn default_multimodal_max_bytes() -> u64 {
 }
 
 /// Dreaming engine configuration
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MemoryDreamingConfig {
     /// Enable dreaming
     #[serde(default = "default_true")]
@@ -384,7 +401,7 @@ fn default_dreaming_dedup_threshold() -> f32 {
 }
 
 /// Memory tier configuration
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MemoryTierConfig {
     /// Enable tier management
     #[serde(default = "default_true")]
@@ -781,10 +798,11 @@ pub struct RemoteControlConfig {
     /// SSH username
     #[serde(skip_serializing_if = "Option::is_none")]
     pub user: Option<String>,
-    /// Port (22 for SSH, 5900 for VNC, 3389 for RDP)
+    /// Port (22 for SSH). VNC (5900) and RDP (3389) are not implemented.
     #[serde(default = "default_remote_port")]
     pub port: u16,
-    /// Protocol: ssh, vnc, rdp
+    /// Protocol. Only `ssh` is implemented; `vnc`/`rdp` are rejected by
+    /// [`Config::validate`].
     #[serde(default = "default_remote_protocol")]
     pub protocol: String,
     /// Path to SSH private key

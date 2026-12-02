@@ -1157,7 +1157,10 @@ pub(crate) async fn send_to_agent(state: &Arc<GatewayState>, dispatch: AgentDisp
         }
     };
 
-    // Apply thinking config from runtime settings
+    // Apply thinking config from runtime settings, scoped to this conversation.
+    // Keyed by session so a concurrent session on the same shared agent is not
+    // overwritten — and so a change to `think.level` affects only turns that
+    // start after it, not every in-flight turn on the agent.
     let extra = think_level.and_then(|level| {
         let budget = match level.as_str() {
             "minimal" => 1024u32,
@@ -1168,7 +1171,7 @@ pub(crate) async fn send_to_agent(state: &Arc<GatewayState>, dispatch: AgentDisp
         };
         Some(serde_json::json!({ "thinking": { "type": "enabled", "budget_tokens": budget } }))
     });
-    agent_handle.agent.set_extra_params(extra).await;
+    agent_handle.agent.set_extra_params(session_id, extra).await;
 
     // Resolve the per-session model binding (session pin -> agent binding ->
     // global default) and apply it scoped to this conversation so concurrent

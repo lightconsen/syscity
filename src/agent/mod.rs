@@ -250,8 +250,14 @@ pub struct Agent {
     /// Session file manager for isolated per-session file operations.
     session_file_manager: Option<Arc<crate::agent::SessionFileManager>>,
     /// Provider-specific extra parameters (e.g. thinking config) injected into
-    /// completion requests.
-    extra_params: Arc<RwLock<Option<serde_json::Value>>>,
+    /// completion requests, keyed by conversation id.
+    ///
+    /// Keyed rather than a single slot for the same reason as
+    /// [`Self::session_models`]: one agent serves many conversations at once,
+    /// and a shared slot means the second turn to start overwrites the first's
+    /// thinking budget — or, once any *per-session* parameter lands here, one
+    /// session's setting silently applies to another's in-flight turn.
+    extra_params: Arc<RwLock<HashMap<String, serde_json::Value>>>,
     /// Optional model router for advanced routing, key rotation, and fallback.
     model_router: Option<Arc<crate::model_router::ModelRouter>>,
     /// Temporary model override set per-request (e.g. from OpenAI-compatible

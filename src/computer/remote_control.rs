@@ -79,11 +79,11 @@ impl Default for RemoteProtocol {
 pub struct RemoteControlConfig {
     /// Hostname or IP address.
     pub host: String,
-    /// SSH/RDP username.
+    /// SSH username.
     pub user: String,
-    /// Port (22 for SSH, 5900 for VNC, 3389 for RDP).
+    /// Port (22 for SSH). VNC (5900) and RDP (3389) are not implemented.
     pub port: u16,
-    /// Protocol to use.
+    /// Protocol to use. Only [`RemoteProtocol::Ssh`] exists.
     pub protocol: RemoteProtocol,
     /// Remote display for Linux X11 apps (e.g. ":0").
     pub display: Option<String>,

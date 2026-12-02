@@ -236,18 +236,24 @@ pub async fn init_memory_services(
             let session_search_for_mm = session_search.clone();
             *state.memory.session_search.write().await = Some(session_search.clone());
 
-            let mm_config = build_memory_manager_config(config);
+            let mm_config = build_memory_manager_config(config, &state.paths);
+
+            // Choose the store once, for both branches. `enable_tiers` is where a
+            // `TieredStore` would be built, and it is deliberately *not* wired
+            // here — see the note on `build_memory_manager_config`. What matters
+            // is that the choice is made in one place so the two branches cannot
+            // drift into two different stores.
+            let store = Arc::new(
+                crate::memory::UnifiedStore::new_with_pool(pool.clone())
+                    .await
+                    .map_err(|e| crate::error::SyscityError::Storage {
+                        context: "Failed to create UnifiedStore".into(),
+                        details: e.to_string(),
+                    })?,
+            );
 
             if let Some(vector_svc) = state.memory.vector.read().await.clone() {
                 info!("Initializing MemoryManager with hybrid search...");
-                let store = Arc::new(
-                    crate::memory::UnifiedStore::new_with_pool(pool.clone())
-                        .await
-                        .map_err(|e| crate::error::SyscityError::Storage {
-                            context: "Failed to create UnifiedStore".into(),
-                            details: e.to_string(),
-                        })?,
-                );
                 let mm = MemoryManager::new(store.clone(), store, mm_config)
                     .with_vector_service(vector_svc)
                     .with_session_search(session_search_for_mm);
@@ -255,14 +261,6 @@ pub async fn init_memory_services(
                 info!("MemoryManager with hybrid search initialized");
             } else {
                 info!("Initializing MemoryManager (vector search disabled)...");
-                let store = Arc::new(
-                    crate::memory::UnifiedStore::new_with_pool(pool.clone())
-                        .await
-                        .map_err(|e| crate::error::SyscityError::Storage {
-                            context: "Failed to create UnifiedStore".into(),
-                            details: e.to_string(),
-                        })?,
-                );
                 let mm = MemoryManager::new(store.clone(), store, mm_config)
                     .with_session_search(session_search_for_mm);
                 state.memory.manager.write().await.replace(Arc::new(mm));
@@ -276,10 +274,47 @@ pub async fn init_memory_services(
     Ok(())
 }
 
-/// Build a `MemoryManagerConfig` from gateway config, reading context window
-/// settings and forwarding them when enabled.
-fn build_memory_manager_config(config: &GatewayConfig) -> MemoryManagerConfig {
-    let mut mm_config = MemoryManagerConfig::default();
+/// Build a `MemoryManagerConfig` from gateway config.
+///
+/// # What the gateway memory path actually enables
+///
+/// `workspace_dir` is the *only* switch that turns on the manager's side stores
+/// — the dream event log (`<ws>/memory/.dreams/events-*.jsonl`), `MultimodalStore`
+/// and `QmdExecutor` (`MemoryManager::new`) — and it is also the base every
+/// relative path in those stores is measured from. The layout root is the value
+/// that matches the relative paths (`events.rs` joins `memory/.dreams`, a
+/// multimodal file under `memory/images`) and the dream engine's own
+/// `<root>/memory/.dreams/knowledge_graph.json`, which `lifecycle.rs` roots at
+/// `SyscityPaths::root()` for the same reason. `config.workspace_dir` is the
+/// agent's *file* workspace (where `file_*` tools resolve relative paths), not
+/// the memory layout root — handing that to a dream log would put
+/// `events-*.jsonl` next to the user's working files.
+///
+/// `enable_tiers` is deliberately left at its `DatabaseStore`-only shape: the
+/// gateway store is a single `UnifiedStore` (one SQLite database shared with
+/// the memory tools), and a `TieredStore` keeps its memories in
+/// `short_term.db`/`long_term.db` under a directory instead. Switching the
+/// manager to a `TieredStore` here — without moving the tools with it — is the
+/// split-brain `docs/modules/memory.md` used to describe as "tiered", so it is
+/// turned off rather than half-on. `MemoryManager::new` then holds an empty
+/// `TierIndex`, and the dream's promote/demote step genuinely "updates the index
+/// only"; there is no store for it to move data *to*. Wiring tiers for real is
+/// an all-or-nothing change (manager + `MemoryTool`/`MemoryGetTool`/
+/// `MemorySearchTool` share one backend) and is not done here.
+fn build_memory_manager_config(
+    config: &GatewayConfig,
+    paths: &crate::dirs::SyscityPaths,
+) -> MemoryManagerConfig {
+    let mut mm_config = MemoryManagerConfig {
+        // The manager's side stores (event log, multimodal, QMD) all hang off
+        // this root. Without it, `event_log()` is `None` and the dream
+        // scheduler's promotion events are silently dropped.
+        workspace_dir: Some(paths.root().to_path_buf()),
+        // See the doc comment: the gateway keeps ONE UnifiedStore, not a tiered
+        // one, so tier management is off and the dream's tier step is index-only.
+        enable_tiers: false,
+        ..MemoryManagerConfig::default()
+    };
 
     if config.vector_memory.context_window.enabled {
         let cwc = &config.vector_memory.context_window;
@@ -291,6 +326,30 @@ fn build_memory_manager_config(config: &GatewayConfig) -> MemoryManagerConfig {
         info!(
             "Context window budgeting enabled: max_tokens={}, reserved={}, min_chunks={}",
             cwc.max_tokens, cwc.reserved_for_response, cwc.min_chunks
+        );
+    }
+
+    // `[memory.multimodal]` (when written) selects which files the context
+    // builder scans. `MemoryManager::new` would otherwise hardcode the default,
+    // so the section would parse and do nothing — the exact failure mode this
+    // change is fixing.
+    mm_config.multimodal = config.effective_multimodal();
+
+    // `[memory.tier] enabled = true` cannot be honoured on this path: a tiered
+    // store would move the manager off `syscity.db` while the three memory
+    // tools keep writing it (split brain). Say so rather than letting the
+    // section look applied. Gated on *explicit intent* — the `tier` section
+    // carries `enabled = true` by default, so `[memory.dreaming]` alone must not
+    // trigger this.
+    let tier_claimed = config
+        .memory
+        .as_ref()
+        .is_some_and(|m| m.tier.enabled && m.tier != crate::config::MemoryTierConfig::default());
+    if tier_claimed {
+        warn!(
+            "[memory.tier] enabled = true is not honoured: the gateway runs over one unified \
+             store (data/syscity.db) shared with the memory tools, and a TieredStore would split \
+             reads and writes across two databases. Tiering stays off — see docs/modules/memory.md."
         );
     }
 
@@ -794,4 +853,30 @@ pub async fn init_late_services(
     init_task_scheduler(state).await?;
     init_side_effect_context(state).await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The gateway memory path must put the manager's side stores on the layout
+    /// root, not on the default config. The old wiring passed
+    /// `MemoryManagerConfig::default()` (`workspace_dir: None`), which left
+    /// `event_log()` and the multimodal/QMD stores unconstructed — so the dream
+    /// scheduler's promotion events had nowhere to go and were dropped.
+    #[test]
+    fn memory_manager_config_roots_side_stores_at_the_layout_root() {
+        let paths = crate::dirs::SyscityPaths::from_root("/tmp/syscity-test-root");
+        let mm_config = build_memory_manager_config(&GatewayConfig::default(), &paths);
+
+        assert_eq!(
+            mm_config.workspace_dir,
+            Some(std::path::PathBuf::from("/tmp/syscity-test-root")),
+            "side stores must hang off the layout root"
+        );
+        // The gateway keeps one UnifiedStore; enabling tiers without also
+        // moving the memory tools would split brains. It stays off until both
+        // move together.
+        assert!(!mm_config.enable_tiers);
+    }
 }

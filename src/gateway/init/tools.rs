@@ -76,6 +76,25 @@ pub async fn init_computer_adapter(
     }
 
     if let Some(ref host) = config.computer.remote_control.host {
+        // Only SSH has an implementation (`RemoteProtocol` has no VNC/RDP
+        // variant). `GatewayConfig::validate` already refuses a non-SSH protocol
+        // at startup, so a config that reaches here with one is a programming
+        // error, not an operator mistake — say so rather than silently build an
+        // SSH target for a host that speaks something else.
+        let protocol = config
+            .computer
+            .remote_control
+            .protocol
+            .trim()
+            .to_ascii_lowercase();
+        if protocol != "ssh" {
+            warn!(
+                "Remote control protocol '{}' reached the adapter despite startup validation \
+                 (only SSH is implemented). Desktop automation for host {host} is disabled.",
+                config.computer.remote_control.protocol
+            );
+            return None;
+        }
         let rc_config = crate::computer::RemoteControlConfig {
             host: host.clone(),
             user: config

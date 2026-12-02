@@ -20,7 +20,7 @@ Status: **现状记录（未改动代码）** · 记录于 2026-11-29 · 基线 
 - 路由后的消息按 **conversation id 分槽**：一个会话一个 `mpsc` 队列 + 一个 lane 任务，跨会话并发、会话内严格 FIFO（`src/gateway/dispatch.rs:270`、`:275`、`:357`、`:503`；引入于 `47162c20`）。单会话积压上限 64 条（`LANE_QUEUE_DEPTH`，`:309`），空闲 60 s 后 lane 自行退出（`LANE_IDLE`，`:315`）。
 - 再往下，ACP 为每个会话起一个 actor，`SessionCommand` 走 per-session 队列，同一会话的 turn 串行、不同会话互不阻塞（`src/acp/session.rs:474`、`:507`）。
 - turn 内部还有一道 per-conversation 信号量，防同一会话重入（`src/agent/engine/turn.rs:218`）。
-- 会话语义的状态都已改成按会话 id 分键：执行控制器（pause/step/abort/steer）、tool-iteration 上限、会话级 model pin（`src/agent/mod.rs:240`、`:243`、`:263`；`src/agent/engine/controller.rs:74`、`:101`；`src/agent/agent_setup.rs:105`）。
+- 会话语义的状态都已改成按会话 id 分键：执行控制器（pause/step/abort/steer）、tool-iteration 上限、会话级 model pin（`src/agent/mod.rs:240`、`:243`、`:269`；`src/agent/engine/controller.rs:74`、`:101`；`src/agent/agent_setup.rs:124`）。
 - 连接级上限 `security.max_ws_connections`（默认 256，`src/gateway/ws/core.rs:318`）。
 
 > 注意：`LANE_QUEUE_DEPTH` 满了会**反压**（阻塞投递），不是丢消息。
@@ -93,21 +93,22 @@ agent token 连接除 scope 外，还有一层**默认拒绝的封闭方法集**
 
 要按人隔离，做法是**一人一个 agent**（各自 `allowed_users`、各自 workspace、各自 `allowed_tools`），而不是一个共享 agent 服务多人。channel 场景下 `bind_user` 会自动把 `(channel, user)` 钉到应答它的 agent 上，正是这个用法（`src/inbound/router.rs:523`、`:820`）。
 
-### 2.2 agent 级的"单槽"参数：现在只有全局 thinking 预算，但槽不是按会话分的
+### 2.2 按会话分键的 per-turn 参数：thinking 预算、model pin、执行控制器
 
-dispatch 每次投递都会写 agent 上的 thinking 预算：
+dispatch 每次投递都会把本次的 thinking 预算写进 agent 上**按会话 id 分键**的槽：
 
 ```text
-src/gateway/dispatch.rs:1171   agent_handle.agent.set_extra_params(extra)
+src/gateway/dispatch.rs:1174   agent_handle.agent.set_extra_params(session_id, extra).await;
+src/gateway/agent_spawn.rs:888 agent.set_extra_params(session_id, extra).await;   // direct 路径
 ```
 
-`extra_params` 是 agent 上**一个** `Option<Value>`（`src/agent/mod.rs:254`；写于 `src/agent/agent_setup.rs:87`，每一轮 completion 都重新读一次，`src/agent/engine/completion.rs:252`）。它唯一的来源是全局的 `think.level` 运行时设置（`src/gateway/dispatch.rs:606`–`:618` 读出，`:1161`–`:1171` 换算成 `budget_tokens`；direct 路径同样从 `think.level` 取，`src/gateway/agent_spawn.rs:867`–`:885`），所以**两个并发会话写进去的是同一个值**，平时不会串味。
+`extra_params` 是 `Arc<RwLock<HashMap<String, Value>>>`（`src/agent/mod.rs:260`；写于 `src/agent/agent_setup.rs:91`，每一轮 completion 用 `context.id()` 取一次，`src/agent/engine/completion.rs:252`，streaming 路径在 `:674`）。来源仍是全局的 `think.level` 运行时设置（`src/gateway/dispatch.rs:607` 读出，`:1164` 起换算成 `budget_tokens`；direct 路径 `src/gateway/agent_spawn.rs:867`–`:882`），所以同一时刻两个并发会话拿到的**值**相同——但槽是按会话分的：写 A 不会覆盖 B，clear A（`set_extra_params(.., None)`）也不影响 B。运维在一个会话跑到一半时改 `think.level`，只影响之后开始、且属于该会话的轮次，不会波及同一 agent 上其它在飞会话。
 
-真正的行为缺口是：这个值不是按会话取的，而是每轮现读。运维在某个会话跑到一半时改 `think.level`，改动会立刻作用到**同一 agent 上所有在飞的轮次**（下一次 completion 就读到新值），而不是只作用于下一次投递。这不是安全问题，量级也小；要害在于槽的形状——它是"一个 agent 一个值"，不是"一个会话一个值"。任何将来按会话区分的参数放进这个槽，就会真的在两个会话之间互相覆盖。
+这个键是必要的，不是形式主义：`extra` 经 `CompletionParams.extra` 一路送到 provider（`src/model_router/router/mod.rs:89`，`routing.rs:106`/`:169` 两处 apply）。在此之前 `build_request` 硬写 `extra: None`，所以 gateway 走的 router 路径上 thinking 预算其实一直是**被丢掉的**——不只是跨会话串味。
 
-已经按会话分键的是：执行控制器、tool-iteration 上限、session model pin（`src/agent/mod.rs:240`、`:243`、`:263`）。`extra_params` 没有。
+同形状、都已按会话分键的是：执行控制器、tool-iteration 上限、session model pin（`src/agent/mod.rs:240`、`:243`、`:269`）。任何将来按会话区分的参数都应沿用这个键，而不是新加一个 agent 级单槽。
 
-direct 路径（非 ACP）的 `model_override` 是同类形状（`src/gateway/agent_spawn.rs:884`，用完在 `:896` 清掉）。它不出事的原因是这条路径本身在 per-agent 命令循环里串行（§1.1 的例外），所以同一 agent 上不会有两个 direct 轮次同时持有它。
+direct 路径（非 ACP）的 `model_override` 仍是单槽（`src/gateway/agent_spawn.rs:884`，用完在 `:899` 清掉）。它不出事的原因是这条路径本身在 per-agent 命令循环里串行（§1.1 的例外），所以同一 agent 上不会有两个 direct 轮次同时持有它。
 
 ### 2.3 全局计量是部署级的
 
@@ -238,7 +239,7 @@ bound 方法面
 
 - `src/gateway/dispatch.rs:270`、`:275`、`:309`、`:315`、`:357`、`:503`
 - `src/acp/session.rs:474`、`:507`；`src/acp/control_plane/mod.rs:296`
-- `src/agent/mod.rs:240`、`:243`、`:263`；`src/agent/engine/controller.rs:74`、`:101`
+- `src/agent/mod.rs:240`、`:243`、`:269`；`src/agent/engine/controller.rs:74`、`:101`
 - `src/agent/engine/turn.rs:218` 会话级信号量
 - `src/gateway/ws/core.rs:318` 连接上限
 
@@ -258,7 +259,7 @@ bound 方法面
 
 - `src/gateway/runtime.rs:24`、`:46` `AgentHandle.agent: Arc<Agent>`
 - `src/agent/agent_config.rs:239` workspace 按 agent
-- `src/agent/mod.rs:254` `extra_params` 单槽；`src/agent/agent_setup.rs:87` 写；`src/agent/engine/completion.rs:252` 读；来源 `src/gateway/dispatch.rs:606`–`:618`、`:1161`–`:1171`
+- `src/agent/mod.rs:260` `extra_params` 按会话分键；`src/agent/agent_setup.rs:91` 写、`:104` 读；`src/agent/engine/completion.rs:252`、`:674` 按 `context.id()` 取；经 `CompletionParams.extra` 到 provider（`src/model_router/router/routing.rs:106`、`:169`）；来源 `src/gateway/dispatch.rs:607`、`:1164`–`:1174`
 - `src/gateway/dispatch.rs:1401`–`:1426` `usage.*` 全局计数
 - `src/agent/cost_guard.rs:119`、`:283`；`src/gateway/config.rs:2245` per-agent 成本
 - `src/gateway/rate_limit.rs:366` `per_user` 档；`src/gateway/ws/acp.rs:64` spawn 限流

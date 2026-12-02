@@ -143,6 +143,7 @@ pub(crate) async fn run_reload(state: &Arc<GatewayState>, scope_in: &str) -> ser
                 config.model = new_cfg.model.clone();
                 config.model_provider = new_cfg.model_provider.clone();
                 config.dreaming = new_cfg.dreaming.clone();
+                config.memory = new_cfg.memory.clone();
                 config.standing_orders = new_cfg.standing_orders.clone();
                 config.cron = new_cfg.cron.clone();
                 #[cfg(feature = "browser")]

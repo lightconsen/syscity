@@ -70,13 +70,23 @@ use crate::providers::{
 /// reads them from `AgentConfig`) loses them at the router boundary unless it
 /// pins them here. That is not cosmetic — the scalar optimizer tunes exactly
 /// these two, and a tuning that never reaches a provider measures nothing.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+///
+/// `extra` is here for the same reason: it carries provider-specific knobs the
+/// agent sets per turn (the thinking budget from `think.level`, reasoning
+/// config from `patch_request_for_reasoning`). `build_request` sets
+/// `extra: None`, so without pinning it here the router path — the path the
+/// gateway always takes — would send the request with the thinking budget
+/// silently dropped.
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct CompletionParams {
     /// Sampling temperature. Validated by the caller against the wire
     /// contract's range; the router passes it through untouched.
     pub temperature: Option<f32>,
     /// Upper bound on generated tokens, as the caller configured it.
     pub max_tokens: Option<u32>,
+    /// Provider-specific extra parameters (e.g. `{"thinking": {...}}`),
+    /// applied verbatim to the assembled request.
+    pub extra: Option<serde_json::Value>,
 }
 
 // ------------------------------------------------------------------

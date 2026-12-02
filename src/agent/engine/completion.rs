@@ -249,7 +249,7 @@ impl Agent {
             }
         };
 
-        let extra = self.extra_params.read().await.clone();
+        let extra = self.extra_params_for(context.id()).await;
         let mut request = CompletionRequest {
             model: self.model.clone(),
             messages,
@@ -295,6 +295,10 @@ impl Agent {
         let sampling = crate::model_router::CompletionParams {
             temperature: Some(cfg.temperature),
             max_tokens: Some(cfg.max_tokens),
+            // Carried explicitly: `build_request` sets `extra: None`, so on the
+            // router path (the one the gateway takes) the thinking budget and
+            // any reasoning patch would otherwise be dropped.
+            extra: request.extra.clone(),
         };
         let mut retried = false;
         let response = loop {
@@ -305,7 +309,7 @@ impl Agent {
                         &model_id,
                         request.messages,
                         req_tools,
-                        sampling,
+                        sampling.clone(),
                     )
                     .await
                 {
@@ -667,7 +671,7 @@ impl Agent {
             }
         };
 
-        let extra = self.extra_params.read().await.clone();
+        let extra = self.extra_params_for(context.id()).await;
         let mut request = CompletionRequest {
             model: self.model.clone(),
             messages,
@@ -729,17 +733,24 @@ impl Agent {
         // The sampling knobs are pinned on the router call: this is the path
         // the agent normally takes, and the router builds its own request, so
         // `temperature` / `max_tokens` from the agent config would not survive
-        // the boundary otherwise.
+        // the boundary otherwise. `extra` is pinned for the same reason — it
+        // carries the per-session thinking budget.
         let sampling = crate::model_router::CompletionParams {
             temperature: Some(cfg.temperature),
             max_tokens: Some(cfg.max_tokens),
+            extra: request.extra.clone(),
         };
         let mut retried = false;
         let (raw_stream, family, round_model, round_provider, route_record) = loop {
             let setup = if let Some(ref router) = self.model_router {
                 let req_tools = request.tools.take();
                 let stream = router
-                    .stream_with_route_and_params(&model_id, request.messages, req_tools, sampling)
+                    .stream_with_route_and_params(
+                        &model_id,
+                        request.messages,
+                        req_tools,
+                        sampling.clone(),
+                    )
                     .await;
                 let provider = router
                     .provider_for_model(&model_id)

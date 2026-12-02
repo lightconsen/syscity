@@ -203,7 +203,7 @@ pub enum Commands {
         /// Remote control port
         #[arg(long, default_value = "22")]
         remote_control_port: u16,
-        /// Remote control protocol (ssh, vnc, rdp)
+        /// Remote control protocol (only "ssh" is implemented)
         #[arg(long, default_value = "ssh")]
         remote_control_protocol: String,
         /// Path to SSH private key for remote control
