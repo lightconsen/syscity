@@ -920,11 +920,22 @@ impl ToolRegistry {
     }
 
     /// Register a tool from a boxed implementation.
+    ///
+    /// A name that is already registered is replaced — startup registration
+    /// order is in-tree and deliberate — but the replacement is logged: two
+    /// built-ins under one name is a bug, and the previous silence meant the
+    /// loser disappeared without a trace.
     pub fn register(&mut self, tool: BoxedTool) {
         let name = tool.name().to_string();
         let tool: SharedTool = tool.into();
         match self.tools.write() {
             Ok(mut map) => {
+                if map.contains_key(&name) {
+                    warn!(
+                        "Tool '{name}' registered more than once at startup; the last \
+                         registration replaces the earlier one"
+                    );
+                }
                 map.insert(name, tool);
             }
             Err(e) => warn!("Tools RwLock poisoned in register: {}", e),
@@ -984,11 +995,43 @@ impl ToolRegistry {
     /// Dynamically register a tool without requiring `&mut self`.
     ///
     /// This allows tools to be added through an `Arc<ToolRegistry>` — used by
-    /// the MCP subsystem to register auto-discovered tools at startup.
+    /// the MCP subsystem to register auto-discovered tools at runtime.
+    ///
+    /// A name a **static** tool already owns is **rejected**, keeping the
+    /// built-in. Execution prefers static tools, so the incoming tool would
+    /// have been dead on arrival while still appearing in the advertisement
+    /// list — and an external server must not shadow a built-in by naming
+    /// collision. Rename the tool on its source (MCP server, plugin) instead.
+    ///
+    /// A dynamic-vs-dynamic collision **replaces** the earlier instance, as
+    /// it always has, with a warning: re-registering a fresh instance is how
+    /// a tool is re-wired at runtime (a test swapping in a mock adapter, a
+    /// reconnect pointing the name at a new client), and the old instance was
+    /// unreachable for execution the moment it was displaced anyway.
     pub fn register_dynamic(&self, tool: std::sync::Arc<dyn Tool>) {
         let name = tool.name().to_string();
+        let static_collision = self
+            .tools
+            .read()
+            .map(|map| map.contains_key(&name))
+            .unwrap_or(false);
+        if static_collision {
+            warn!(
+                "Refusing dynamic registration of '{name}': a built-in tool already owns that \
+                 name. Rename the tool on its source (MCP server, plugin) instead."
+            );
+            return;
+        }
         if let Ok(mut map) = self.dynamic_tools.write() {
+            if map.contains_key(&name) {
+                warn!(
+                    "Tool '{name}' dynamically registered more than once; the last registration \
+                     replaces the earlier instance"
+                );
+            }
             map.insert(name, tool);
+        } else {
+            warn!("Tools RwLock poisoned in register_dynamic");
         }
     }
 
@@ -1148,6 +1191,42 @@ impl ToolRegistry {
         ctx: &ToolContext,
     ) -> ToolPolicyDecision {
         self.run_gate(name, args, ctx).await
+    }
+
+    /// Validate a call's arguments against the tool's declared schema, before
+    /// any policy or execution work.
+    ///
+    /// Every execution path funnels through here first: the registry advertises
+    /// each tool's `parameters_schema` to the model but used to accept
+    /// whatever came back, so a hallucinated argument or wrong-typed value
+    /// surfaced as the tool body's own error and cost a tool iteration to
+    /// discover. The structured error names the property, so the model can
+    /// self-correct in the retry.
+    ///
+    /// Schemas the subset validator cannot enforce (external MCP schemas with
+    /// exotic keywords) are skipped — logged once per tool, never a rejection.
+    /// An unknown tool name also passes: the gate below produces the proper
+    /// "unknown tool" error.
+    fn validate_entry_args(&self, name: &str, args: &Value) -> crate::Result<()> {
+        let schema = self
+            .tools
+            .read()
+            .ok()
+            .and_then(|map| map.get(name).map(|t| t.parameters_schema()))
+            .or_else(|| {
+                self.dynamic_tools
+                    .read()
+                    .ok()
+                    .and_then(|map| map.get(name).map(|t| t.parameters_schema()))
+            });
+        let Some(schema) = schema else {
+            return Ok(());
+        };
+        if !super::schema_check::ensure_supported_or_warn(name, &schema) {
+            return Ok(());
+        }
+        super::schema_check::validate_args(&schema, args, name)
+            .map_err(crate::error::SyscityError::Validation)
     }
 
     /// Whether this call is an inner desktop call covered by an approval the
@@ -1523,6 +1602,9 @@ impl ToolRegistry {
         args: Value,
         context: &ToolContext,
     ) -> Option<crate::Result<ToolExecutionResult>> {
+        if let Err(e) = self.validate_entry_args(name, &args) {
+            return Some(Err(e));
+        }
         let policy_decision = self.evaluate_policy(name, &args, context).await;
 
         match policy_decision {
@@ -1930,6 +2012,9 @@ impl ToolRegistry {
         args: Value,
         context: &ToolContext,
     ) -> Option<crate::Result<ToolExecutionResult>> {
+        if let Err(e) = self.validate_entry_args(name, &args) {
+            return Some(Err(e));
+        }
         // Run policy evaluation (approval, denials, hooks all handled here).
         let policy_decision = self.evaluate_policy(name, &args, context).await;
         match policy_decision {
@@ -2042,6 +2127,7 @@ impl ToolRegistry {
     ) -> crate::Result<ToolExecutionResult> {
         let args: Value = self.parse_tool_args(&call.arguments, &call.name)?;
         let tool_name = call.name.clone();
+        self.validate_entry_args(&tool_name, &args)?;
         let timeout = context.timeout();
 
         // Pre-execute gate: policy hooks + the `requires_approval` fallback
@@ -2178,6 +2264,7 @@ impl ToolRegistry {
         let args: Value = self.parse_tool_args(&call.arguments, &call.name)?;
 
         let tool_name = call.name.clone();
+        self.validate_entry_args(&tool_name, &args)?;
 
         let policy_decision = self.evaluate_policy(&tool_name, &args, context).await;
         match policy_decision {
@@ -3789,5 +3876,202 @@ mod tests {
 
         tokio::time::sleep(Duration::from_millis(70)).await;
         assert!(!registry.is_degraded("flaky"), "and it heals again afterwards");
+    }
+
+    // ── argument schema validation ───────────────────────────────────────
+
+    /// A spy whose schema actually constrains its arguments.
+    struct SchemaSpy {
+        name: &'static str,
+        ran: Arc<AtomicBool>,
+    }
+
+    #[async_trait::async_trait]
+    impl Tool for SchemaSpy {
+        fn name(&self) -> &str {
+            self.name
+        }
+        fn description(&self) -> &str {
+            "spy with a real schema"
+        }
+        fn parameters_schema(&self) -> Value {
+            crate::tools::util::create_schema(
+                "requires a path",
+                serde_json::json!({
+                    "path": { "type": "string", "description": "target" },
+                    "limit": { "type": "integer", "description": "cap" }
+                }),
+                vec!["path"],
+            )
+        }
+        async fn execute(
+            &self,
+            _args: Value,
+            _ctx: &ToolContext,
+        ) -> crate::Result<ToolExecutionResult> {
+            self.ran.store(true, Ordering::SeqCst);
+            Ok(ToolExecutionResult::success("ran"))
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_arguments_fail_before_the_tool_runs() {
+        let mut registry = ToolRegistry::new();
+        let ran = Arc::new(AtomicBool::new(false));
+        registry.register(Box::new(SchemaSpy {
+            name: "strict",
+            ran: ran.clone(),
+        }));
+
+        let hallucinated = FunctionCall {
+            name: "strict".to_string(),
+            arguments: serde_json::json!({ "limit": 1 }).to_string(),
+        };
+        let err = registry
+            .execute_call(&hallucinated, &ToolContext::new("u", "c"))
+            .await
+            .expect_err("schema violation must reject");
+        let msg = err.to_string();
+        assert!(msg.contains("missing required property `path`"), "{msg}");
+        assert!(msg.contains("'strict'"), "{msg}");
+        assert!(!ran.load(Ordering::SeqCst), "the tool body must not have run");
+    }
+
+    #[tokio::test]
+    async fn valid_arguments_reach_the_tool_unchanged() {
+        let mut registry = ToolRegistry::new();
+        let ran = Arc::new(AtomicBool::new(false));
+        registry.register(Box::new(SchemaSpy {
+            name: "strict",
+            ran: ran.clone(),
+        }));
+
+        let good = FunctionCall {
+            name: "strict".to_string(),
+            arguments: serde_json::json!({ "path": "a.rs", "limit": 5 }).to_string(),
+        };
+        let result = registry
+            .execute_call(&good, &ToolContext::new("u", "c"))
+            .await
+            .expect("valid args pass");
+        assert!(result.success);
+        assert!(ran.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn schemas_the_validator_cannot_enforce_are_skipped_not_rejected() {
+        struct ExoticTool;
+
+        #[async_trait::async_trait]
+        impl Tool for ExoticTool {
+            fn name(&self) -> &str {
+                "exotic"
+            }
+            fn description(&self) -> &str {
+                "schema with keywords outside the supported subset"
+            }
+            fn parameters_schema(&self) -> Value {
+                serde_json::json!({
+                    "type": "object",
+                    "properties": { "a": { "type": "string" } },
+                    "oneOf": [{ "required": ["a"] }]
+                })
+            }
+            async fn execute(
+                &self,
+                _args: Value,
+                _ctx: &ToolContext,
+            ) -> crate::Result<ToolExecutionResult> {
+                Ok(ToolExecutionResult::success("ran"))
+            }
+        }
+
+        let mut registry = ToolRegistry::new();
+        registry.register(Box::new(ExoticTool));
+        let call = FunctionCall {
+            name: "exotic".to_string(),
+            arguments: serde_json::json!({ "anything": true }).to_string(),
+        };
+        let result = registry
+            .execute_call(&call, &ToolContext::new("u", "c"))
+            .await
+            .expect("unsupported schema is skipped, never a rejection");
+        assert!(result.success);
+    }
+
+    // ── registration collision semantics ─────────────────────────────────
+
+    #[tokio::test]
+    async fn a_dynamic_tool_cannot_shadow_a_builtin() {
+        let mut registry = ToolRegistry::new();
+        let builtin_ran = Arc::new(AtomicBool::new(false));
+        registry.register(spy("shell", builtin_ran.clone()));
+
+        registry.register_dynamic(Arc::new(SpyTool {
+            name: "shell",
+            ran: Arc::new(AtomicBool::new(false)),
+            requires_approval: false,
+        }));
+
+        // The built-in stays the one and only owner of the name.
+        let available = registry.list();
+        assert_eq!(
+            available.iter().filter(|n| *n == "shell").count(),
+            1,
+            "no duplicate advertisement: {available:?}"
+        );
+        registry
+            .execute_call(&call("shell"), &ToolContext::new("u", "c"))
+            .await
+            .expect("the built-in still runs");
+        assert!(builtin_ran.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn a_dynamic_re_registration_replaces_the_earlier_instance() {
+        let registry = ToolRegistry::new();
+        let first = Arc::new(AtomicBool::new(false));
+        let second = Arc::new(AtomicBool::new(false));
+        registry.register_dynamic(Arc::new(SpyTool {
+            name: "mcp_thing",
+            ran: first,
+            requires_approval: false,
+        }));
+        registry.register_dynamic(Arc::new(SpyTool {
+            name: "mcp_thing",
+            ran: second.clone(),
+            requires_approval: false,
+        }));
+
+        registry
+            .execute_call(&call("mcp_thing"), &ToolContext::new("u", "c"))
+            .await
+            .expect("replacement serves");
+        assert!(second.load(Ordering::SeqCst), "the last registration is the one wired in");
+        // And the name is advertised once, not twice.
+        let available = registry.list();
+        assert_eq!(
+            available.iter().filter(|n| *n == "mcp_thing").count(),
+            1,
+            "no duplicate advertisement: {available:?}"
+        );
+    }
+
+    #[test]
+    fn a_static_duplicate_replaces_and_is_listed_once() {
+        let mut registry = ToolRegistry::new();
+        let first = Arc::new(AtomicBool::new(false));
+        let second = Arc::new(AtomicBool::new(false));
+        registry.register(spy("dup", first));
+        registry.register(spy("dup", second));
+
+        let available = registry.list();
+        assert_eq!(
+            available.iter().filter(|n| *n == "dup").count(),
+            1,
+            "static re-registration replaces, never duplicates: {available:?}"
+        );
+        assert_eq!(registry.tools.read().unwrap().len(), 1);
+        let _ = second;
     }
 }

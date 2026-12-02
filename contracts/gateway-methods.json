@@ -1,0 +1,1014 @@
+{
+  "count": 252,
+  "methods": [
+    {
+      "name": "acp.cancel",
+      "scope": "acp"
+    },
+    {
+      "name": "acp.execute.run",
+      "scope": "acp"
+    },
+    {
+      "name": "acp.execute.session",
+      "scope": "acp"
+    },
+    {
+      "name": "acp.list",
+      "scope": "read"
+    },
+    {
+      "name": "acp.message",
+      "scope": "acp"
+    },
+    {
+      "name": "acp.pause",
+      "scope": "acp"
+    },
+    {
+      "name": "acp.resume",
+      "scope": "acp"
+    },
+    {
+      "name": "acp.spawn",
+      "scope": "acp"
+    },
+    {
+      "name": "acp.status",
+      "scope": "read"
+    },
+    {
+      "name": "acp.step",
+      "scope": "acp"
+    },
+    {
+      "name": "acp.terminate",
+      "scope": "acp"
+    },
+    {
+      "name": "acp.tree",
+      "scope": "read"
+    },
+    {
+      "name": "agents.create",
+      "scope": "write"
+    },
+    {
+      "name": "agents.default",
+      "scope": "write"
+    },
+    {
+      "name": "agents.delete",
+      "scope": "write"
+    },
+    {
+      "name": "agents.export",
+      "scope": "read"
+    },
+    {
+      "name": "agents.get",
+      "scope": "read"
+    },
+    {
+      "name": "agents.get_config",
+      "scope": "read"
+    },
+    {
+      "name": "agents.import",
+      "scope": "write"
+    },
+    {
+      "name": "agents.list",
+      "scope": "read"
+    },
+    {
+      "name": "agents.memory.clear",
+      "scope": "write"
+    },
+    {
+      "name": "agents.memory.get",
+      "scope": "read"
+    },
+    {
+      "name": "agents.purge",
+      "scope": "write"
+    },
+    {
+      "name": "agents.registry",
+      "scope": "read"
+    },
+    {
+      "name": "agents.rename",
+      "scope": "write"
+    },
+    {
+      "name": "agents.update",
+      "scope": "write"
+    },
+    {
+      "name": "approvals.approve",
+      "scope": "write"
+    },
+    {
+      "name": "approvals.deny",
+      "scope": "write"
+    },
+    {
+      "name": "approvals.get",
+      "scope": "read"
+    },
+    {
+      "name": "approvals.list",
+      "scope": "read"
+    },
+    {
+      "name": "ask.respond",
+      "scope": "chat"
+    },
+    {
+      "name": "attachment.get",
+      "scope": "read"
+    },
+    {
+      "name": "audit.all",
+      "scope": "read"
+    },
+    {
+      "name": "audit.recent",
+      "scope": "read"
+    },
+    {
+      "name": "auth_profiles.get",
+      "scope": "read"
+    },
+    {
+      "name": "auth_profiles.list",
+      "scope": "read"
+    },
+    {
+      "name": "auth_profiles.rotate",
+      "scope": "write"
+    },
+    {
+      "name": "channels.disable",
+      "scope": "write"
+    },
+    {
+      "name": "channels.enable",
+      "scope": "write"
+    },
+    {
+      "name": "channels.list",
+      "scope": "read"
+    },
+    {
+      "name": "chat.abort",
+      "scope": "chat"
+    },
+    {
+      "name": "chat.history",
+      "scope": "read"
+    },
+    {
+      "name": "chat.send",
+      "scope": "chat"
+    },
+    {
+      "name": "cloud.credits.claims",
+      "scope": "read"
+    },
+    {
+      "name": "cloud.credits.daily_claim",
+      "scope": "write"
+    },
+    {
+      "name": "cloud.credits.invite",
+      "scope": "read"
+    },
+    {
+      "name": "cloud.credits.invite_redeem",
+      "scope": "write"
+    },
+    {
+      "name": "cloud.credits.ledger",
+      "scope": "read"
+    },
+    {
+      "name": "cloud.credits.packs",
+      "scope": "read"
+    },
+    {
+      "name": "cloud.credits.signup_claim",
+      "scope": "write"
+    },
+    {
+      "name": "cloud.kb.create",
+      "scope": "write"
+    },
+    {
+      "name": "cloud.kb.delete",
+      "scope": "write"
+    },
+    {
+      "name": "cloud.kb.docs",
+      "scope": "read"
+    },
+    {
+      "name": "cloud.kb.list",
+      "scope": "read"
+    },
+    {
+      "name": "cloud.kb.pull",
+      "scope": "write"
+    },
+    {
+      "name": "cloud.kb.push",
+      "scope": "write"
+    },
+    {
+      "name": "cloud.kb.query",
+      "scope": "read"
+    },
+    {
+      "name": "cloud.kb.upload",
+      "scope": "write"
+    },
+    {
+      "name": "cloud.logout",
+      "scope": "write"
+    },
+    {
+      "name": "cloud.status",
+      "scope": "read"
+    },
+    {
+      "name": "cloud.subscription",
+      "scope": "read"
+    },
+    {
+      "name": "cloud.token",
+      "scope": "write"
+    },
+    {
+      "name": "cloud.usage",
+      "scope": "read"
+    },
+    {
+      "name": "commands.execute",
+      "scope": "write"
+    },
+    {
+      "name": "commands.list",
+      "scope": "read"
+    },
+    {
+      "name": "computer.control",
+      "scope": "write"
+    },
+    {
+      "name": "computer.play",
+      "scope": "write"
+    },
+    {
+      "name": "computer.record_start",
+      "scope": "write"
+    },
+    {
+      "name": "computer.record_stop",
+      "scope": "write"
+    },
+    {
+      "name": "computer.resume",
+      "scope": "write"
+    },
+    {
+      "name": "computer.run",
+      "scope": "write"
+    },
+    {
+      "name": "computer.runs",
+      "scope": "read"
+    },
+    {
+      "name": "computer.status",
+      "scope": "read"
+    },
+    {
+      "name": "computer.unwatch",
+      "scope": "write"
+    },
+    {
+      "name": "computer.watch",
+      "scope": "read"
+    },
+    {
+      "name": "config.get",
+      "scope": "read"
+    },
+    {
+      "name": "config.set",
+      "scope": "write"
+    },
+    {
+      "name": "connect",
+      "scope": null
+    },
+    {
+      "name": "connectors.auth_status",
+      "scope": "read"
+    },
+    {
+      "name": "connectors.catalog",
+      "scope": "read"
+    },
+    {
+      "name": "connectors.catalog_install",
+      "scope": "write"
+    },
+    {
+      "name": "connectors.disable",
+      "scope": "write"
+    },
+    {
+      "name": "connectors.enable",
+      "scope": "write"
+    },
+    {
+      "name": "connectors.install",
+      "scope": "write"
+    },
+    {
+      "name": "connectors.list",
+      "scope": "read"
+    },
+    {
+      "name": "connectors.uninstall",
+      "scope": "write"
+    },
+    {
+      "name": "connectors.updates",
+      "scope": "read"
+    },
+    {
+      "name": "cost.get",
+      "scope": "read"
+    },
+    {
+      "name": "cost.reset",
+      "scope": "write"
+    },
+    {
+      "name": "cron.add",
+      "scope": "write"
+    },
+    {
+      "name": "cron.disable",
+      "scope": "write"
+    },
+    {
+      "name": "cron.enable",
+      "scope": "write"
+    },
+    {
+      "name": "cron.get",
+      "scope": "read"
+    },
+    {
+      "name": "cron.list",
+      "scope": "read"
+    },
+    {
+      "name": "cron.logs",
+      "scope": "read"
+    },
+    {
+      "name": "cron.remove",
+      "scope": "write"
+    },
+    {
+      "name": "cron.run",
+      "scope": "write"
+    },
+    {
+      "name": "debug.tool.invoke",
+      "scope": "write"
+    },
+    {
+      "name": "device.adb.pair",
+      "scope": "write"
+    },
+    {
+      "name": "device.adb.status",
+      "scope": "read"
+    },
+    {
+      "name": "device.capabilities",
+      "scope": "read"
+    },
+    {
+      "name": "device.pairing.approve",
+      "scope": "write"
+    },
+    {
+      "name": "device.pairing.authorized",
+      "scope": "write"
+    },
+    {
+      "name": "device.pairing.pending",
+      "scope": "write"
+    },
+    {
+      "name": "device.pairing.qr",
+      "scope": "write"
+    },
+    {
+      "name": "device.pairing.reject",
+      "scope": "write"
+    },
+    {
+      "name": "device.pairing.revoke",
+      "scope": "write"
+    },
+    {
+      "name": "device.pairing.setup",
+      "scope": "write"
+    },
+    {
+      "name": "device.permission.request",
+      "scope": "write"
+    },
+    {
+      "name": "device.permission.status",
+      "scope": "read"
+    },
+    {
+      "name": "device.shortcut.inbox",
+      "scope": "read"
+    },
+    {
+      "name": "device.shortcut.results",
+      "scope": "read"
+    },
+    {
+      "name": "device.shortcut.run",
+      "scope": "write"
+    },
+    {
+      "name": "eval.badcase.confirm",
+      "scope": "write"
+    },
+    {
+      "name": "eval.badcase.dismiss",
+      "scope": "write"
+    },
+    {
+      "name": "eval.badcase.list",
+      "scope": "read"
+    },
+    {
+      "name": "eval.dashboard",
+      "scope": "read"
+    },
+    {
+      "name": "eval.optimizer.resume",
+      "scope": "write"
+    },
+    {
+      "name": "eval.optimizer.rollback",
+      "scope": "write"
+    },
+    {
+      "name": "eval.optimizer.run",
+      "scope": "write"
+    },
+    {
+      "name": "eval.optimizer.status",
+      "scope": "read"
+    },
+    {
+      "name": "eval.propose",
+      "scope": "write"
+    },
+    {
+      "name": "eval.trace.list",
+      "scope": "read"
+    },
+    {
+      "name": "feedback.ops",
+      "scope": "read"
+    },
+    {
+      "name": "feedback.vote",
+      "scope": "chat"
+    },
+    {
+      "name": "health",
+      "scope": "read"
+    },
+    {
+      "name": "kb.collections",
+      "scope": "read"
+    },
+    {
+      "name": "kb.delete_doc",
+      "scope": "write"
+    },
+    {
+      "name": "kb.doc_content",
+      "scope": "read"
+    },
+    {
+      "name": "kb.docs",
+      "scope": "read"
+    },
+    {
+      "name": "kb.ingest",
+      "scope": "write"
+    },
+    {
+      "name": "logs.subscribe",
+      "scope": "read"
+    },
+    {
+      "name": "logs.unsubscribe",
+      "scope": "read"
+    },
+    {
+      "name": "mcp.add",
+      "scope": "write"
+    },
+    {
+      "name": "mcp.auth_cancel",
+      "scope": "write"
+    },
+    {
+      "name": "mcp.auth_status",
+      "scope": "read"
+    },
+    {
+      "name": "mcp.call_tool",
+      "scope": "write"
+    },
+    {
+      "name": "mcp.connect",
+      "scope": "write"
+    },
+    {
+      "name": "mcp.disconnect",
+      "scope": "write"
+    },
+    {
+      "name": "mcp.list",
+      "scope": "read"
+    },
+    {
+      "name": "mcp.presets",
+      "scope": "read"
+    },
+    {
+      "name": "mcp.remove",
+      "scope": "write"
+    },
+    {
+      "name": "mcp.resources",
+      "scope": "read"
+    },
+    {
+      "name": "mcp.tools",
+      "scope": "read"
+    },
+    {
+      "name": "memory.add",
+      "scope": "write"
+    },
+    {
+      "name": "memory.collections",
+      "scope": "read"
+    },
+    {
+      "name": "memory.search",
+      "scope": "read"
+    },
+    {
+      "name": "mention.allowlist",
+      "scope": "read"
+    },
+    {
+      "name": "mention.allowlist.add",
+      "scope": "write"
+    },
+    {
+      "name": "mention.allowlist.remove",
+      "scope": "write"
+    },
+    {
+      "name": "mention.blocklist",
+      "scope": "read"
+    },
+    {
+      "name": "mention.blocklist.add",
+      "scope": "write"
+    },
+    {
+      "name": "mention.blocklist.remove",
+      "scope": "write"
+    },
+    {
+      "name": "mention.policy",
+      "scope": "read"
+    },
+    {
+      "name": "mention.policy.set",
+      "scope": "write"
+    },
+    {
+      "name": "methods.list",
+      "scope": "read"
+    },
+    {
+      "name": "models.add",
+      "scope": "write"
+    },
+    {
+      "name": "models.default",
+      "scope": "read"
+    },
+    {
+      "name": "models.fetch_remote",
+      "scope": "write"
+    },
+    {
+      "name": "models.list",
+      "scope": "read"
+    },
+    {
+      "name": "models.presets",
+      "scope": "read"
+    },
+    {
+      "name": "models.remove",
+      "scope": "write"
+    },
+    {
+      "name": "models.set_default",
+      "scope": "write"
+    },
+    {
+      "name": "onboarding.apply",
+      "scope": "write"
+    },
+    {
+      "name": "onboarding.status",
+      "scope": "read"
+    },
+    {
+      "name": "permissions.request_macos_accessibility",
+      "scope": "write"
+    },
+    {
+      "name": "ping",
+      "scope": null
+    },
+    {
+      "name": "plugins.disable",
+      "scope": "write"
+    },
+    {
+      "name": "plugins.enable",
+      "scope": "write"
+    },
+    {
+      "name": "plugins.list",
+      "scope": "read"
+    },
+    {
+      "name": "plugins.pin",
+      "scope": "write"
+    },
+    {
+      "name": "plugins.reload",
+      "scope": "write"
+    },
+    {
+      "name": "plugins.reload_all",
+      "scope": "write"
+    },
+    {
+      "name": "plugins.rollback",
+      "scope": "write"
+    },
+    {
+      "name": "plugins.sign",
+      "scope": "write"
+    },
+    {
+      "name": "plugins.uninstall",
+      "scope": "write"
+    },
+    {
+      "name": "plugins.unload",
+      "scope": "write"
+    },
+    {
+      "name": "plugins.versions",
+      "scope": "read"
+    },
+    {
+      "name": "providers.auth_cancel",
+      "scope": "write"
+    },
+    {
+      "name": "providers.auth_start",
+      "scope": "write"
+    },
+    {
+      "name": "providers.auth_status",
+      "scope": "read"
+    },
+    {
+      "name": "providers.check",
+      "scope": "write"
+    },
+    {
+      "name": "providers.disable",
+      "scope": "write"
+    },
+    {
+      "name": "providers.enable",
+      "scope": "write"
+    },
+    {
+      "name": "providers.fallback",
+      "scope": "read"
+    },
+    {
+      "name": "providers.health",
+      "scope": "read"
+    },
+    {
+      "name": "providers.list",
+      "scope": "read"
+    },
+    {
+      "name": "providers.switch",
+      "scope": "write"
+    },
+    {
+      "name": "providers.usage",
+      "scope": "read"
+    },
+    {
+      "name": "security.allowlist.add",
+      "scope": "write"
+    },
+    {
+      "name": "security.allowlist.list",
+      "scope": "read"
+    },
+    {
+      "name": "security.allowlist.remove",
+      "scope": "write"
+    },
+    {
+      "name": "security.gate.clear",
+      "scope": "write"
+    },
+    {
+      "name": "security.gate.list",
+      "scope": "read"
+    },
+    {
+      "name": "security.gate.set",
+      "scope": "write"
+    },
+    {
+      "name": "security.status",
+      "scope": "read"
+    },
+    {
+      "name": "sessions.branch",
+      "scope": "write"
+    },
+    {
+      "name": "sessions.create",
+      "scope": "write"
+    },
+    {
+      "name": "sessions.delete",
+      "scope": "write"
+    },
+    {
+      "name": "sessions.export",
+      "scope": "read"
+    },
+    {
+      "name": "sessions.get_mode",
+      "scope": "read"
+    },
+    {
+      "name": "sessions.handoff",
+      "scope": "read"
+    },
+    {
+      "name": "sessions.handoff_take",
+      "scope": "write"
+    },
+    {
+      "name": "sessions.import",
+      "scope": "write"
+    },
+    {
+      "name": "sessions.list",
+      "scope": "read"
+    },
+    {
+      "name": "sessions.plan",
+      "scope": "read"
+    },
+    {
+      "name": "sessions.rename",
+      "scope": "write"
+    },
+    {
+      "name": "sessions.reset",
+      "scope": "write"
+    },
+    {
+      "name": "sessions.rollback",
+      "scope": "write"
+    },
+    {
+      "name": "sessions.set_mode",
+      "scope": "write"
+    },
+    {
+      "name": "sessions.set_model",
+      "scope": "write"
+    },
+    {
+      "name": "sessions.set_pinned",
+      "scope": "write"
+    },
+    {
+      "name": "sessions.snapshot",
+      "scope": "write"
+    },
+    {
+      "name": "sessions.snapshots",
+      "scope": "read"
+    },
+    {
+      "name": "sessions.status",
+      "scope": "read"
+    },
+    {
+      "name": "sessions.subscribe",
+      "scope": "write"
+    },
+    {
+      "name": "sessions.undo",
+      "scope": "write"
+    },
+    {
+      "name": "sessions.unsubscribe",
+      "scope": "write"
+    },
+    {
+      "name": "skills.archive",
+      "scope": "write"
+    },
+    {
+      "name": "skills.archived",
+      "scope": "read"
+    },
+    {
+      "name": "skills.disable",
+      "scope": "write"
+    },
+    {
+      "name": "skills.enable",
+      "scope": "write"
+    },
+    {
+      "name": "skills.get",
+      "scope": "read"
+    },
+    {
+      "name": "skills.install",
+      "scope": "write"
+    },
+    {
+      "name": "skills.install_source",
+      "scope": "write"
+    },
+    {
+      "name": "skills.list",
+      "scope": "read"
+    },
+    {
+      "name": "skills.pin",
+      "scope": "write"
+    },
+    {
+      "name": "skills.restore",
+      "scope": "write"
+    },
+    {
+      "name": "skills.rollback",
+      "scope": "write"
+    },
+    {
+      "name": "skills.run",
+      "scope": "write"
+    },
+    {
+      "name": "skills.uninstall",
+      "scope": "write"
+    },
+    {
+      "name": "skills.versions",
+      "scope": "read"
+    },
+    {
+      "name": "status.get",
+      "scope": "read"
+    },
+    {
+      "name": "subscribe",
+      "scope": "write"
+    },
+    {
+      "name": "subscribe_all",
+      "scope": "write"
+    },
+    {
+      "name": "system.presence",
+      "scope": "read"
+    },
+    {
+      "name": "system.reload",
+      "scope": "write"
+    },
+    {
+      "name": "tasks.delete",
+      "scope": "write"
+    },
+    {
+      "name": "tasks.disable",
+      "scope": "write"
+    },
+    {
+      "name": "tasks.enable",
+      "scope": "write"
+    },
+    {
+      "name": "tasks.list",
+      "scope": "read"
+    },
+    {
+      "name": "tasks.schedule",
+      "scope": "write"
+    },
+    {
+      "name": "traces.get",
+      "scope": "read"
+    },
+    {
+      "name": "turns.replay",
+      "scope": "read"
+    },
+    {
+      "name": "turns.rerun",
+      "scope": "write"
+    },
+    {
+      "name": "turns.rerun_result",
+      "scope": "read"
+    },
+    {
+      "name": "unsubscribe",
+      "scope": "write"
+    },
+    {
+      "name": "update.progress",
+      "scope": "read"
+    },
+    {
+      "name": "update.status",
+      "scope": "read"
+    },
+    {
+      "name": "update.trigger",
+      "scope": "write"
+    },
+    {
+      "name": "workspace.list",
+      "scope": "read"
+    },
+    {
+      "name": "workspace.read",
+      "scope": "read"
+    }
+  ],
+  "schema": "syscity.gateway-methods/1"
+}

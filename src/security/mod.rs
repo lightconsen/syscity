@@ -1782,8 +1782,6 @@ pub mod pii;
 /// Content filter for tool outputs
 pub mod content_filter;
 
-// Re-export SecurityValidator and validation types from tools module for use in
-// security tests
 // Re-export content filter types
 pub use content_filter::{ContentFilter, ContentFilterOutcome, FilterAction};
 // Re-export PII types
@@ -1794,5 +1792,3 @@ pub use runtime_audit::AuditLogger;
 pub use trusted_proxy::{
     TrustedProxyAuthenticator, TrustedProxyConfig, TrustedProxyError, TrustedProxyUser,
 };
-
-pub use crate::tools::{SecurityValidator, ToolValidationError, ToolValidator};
