@@ -302,7 +302,7 @@ serenity = { version = "0.12", default-features = false, features = ["client", "
 # (nix 0.31.3; same bug as rustix 1.1.4, fixed there in 1.1.6).
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
-nix = { version = "0.31", features = ["signal", "process", "poll"] }
+nix = { version = "0.32", features = ["signal", "process", "poll"] }
 
 # Landlock kernel write fence (Linux filesystem MAC; pre_exec `restrict_self`)
 # Landlock crate is Linux-only and never built on other platforms.
