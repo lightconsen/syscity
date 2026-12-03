@@ -453,7 +453,7 @@ hex = "0.4"
 # Generates the keypair at test time rather than embedding one — a private key
 # in the repository would trip the commit gate's secret scan, and rightly so.
 # Already in the tree transitively, so this adds no crate.
-rsa = "0.9"
+rsa = "0.10"
 # Signing that token with the same crate the library verifies with, so the e2e
 # exercises the real construction rather than a hand-rolled one.
 jsonwebtoken = { version = "12", features = ["rust_crypto"] }
