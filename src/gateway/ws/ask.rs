@@ -10,8 +10,8 @@ use serde::Deserialize;
 use super::*;
 
 /// Payload for `ask.respond`.
-#[derive(Debug, Deserialize)]
-struct AskRespondParams {
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub(crate) struct AskRespondParams {
     ask_id: String,
     response: String,
 }

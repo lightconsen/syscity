@@ -1,1014 +1,1604 @@
 {
+  "annotated_params": 19,
   "count": 252,
   "methods": [
     {
       "name": "acp.cancel",
+      "params": null,
       "scope": "acp"
     },
     {
       "name": "acp.execute.run",
+      "params": null,
       "scope": "acp"
     },
     {
       "name": "acp.execute.session",
+      "params": null,
       "scope": "acp"
     },
     {
       "name": "acp.list",
+      "params": null,
       "scope": "read"
     },
     {
       "name": "acp.message",
+      "params": null,
       "scope": "acp"
     },
     {
       "name": "acp.pause",
+      "params": null,
       "scope": "acp"
     },
     {
       "name": "acp.resume",
+      "params": null,
       "scope": "acp"
     },
     {
       "name": "acp.spawn",
+      "params": null,
       "scope": "acp"
     },
     {
       "name": "acp.status",
+      "params": null,
       "scope": "read"
     },
     {
       "name": "acp.step",
+      "params": null,
       "scope": "acp"
     },
     {
       "name": "acp.terminate",
+      "params": null,
       "scope": "acp"
     },
     {
       "name": "acp.tree",
+      "params": null,
       "scope": "read"
     },
     {
       "name": "agents.create",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "agents.default",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "agents.delete",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "agents.export",
+      "params": null,
       "scope": "read"
     },
     {
       "name": "agents.get",
+      "params": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "agent_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "agent_id"
+        ],
+        "title": "AgentGetParams",
+        "type": "object"
+      },
       "scope": "read"
     },
     {
       "name": "agents.get_config",
+      "params": null,
       "scope": "read"
     },
     {
       "name": "agents.import",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "agents.list",
+      "params": {
+        "type": "object"
+      },
       "scope": "read"
     },
     {
       "name": "agents.memory.clear",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "agents.memory.get",
+      "params": null,
       "scope": "read"
     },
     {
       "name": "agents.purge",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "agents.registry",
+      "params": {
+        "type": "object"
+      },
       "scope": "read"
     },
     {
       "name": "agents.rename",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "agents.update",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "approvals.approve",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "approvals.deny",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "approvals.get",
+      "params": null,
       "scope": "read"
     },
     {
       "name": "approvals.list",
+      "params": null,
       "scope": "read"
     },
     {
       "name": "ask.respond",
+      "params": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Payload for `ask.respond`.",
+        "properties": {
+          "ask_id": {
+            "type": "string"
+          },
+          "response": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "ask_id",
+          "response"
+        ],
+        "title": "AskRespondParams",
+        "type": "object"
+      },
       "scope": "chat"
     },
     {
       "name": "attachment.get",
+      "params": null,
       "scope": "read"
     },
     {
       "name": "audit.all",
+      "params": null,
       "scope": "read"
     },
     {
       "name": "audit.recent",
+      "params": null,
       "scope": "read"
     },
     {
       "name": "auth_profiles.get",
+      "params": null,
       "scope": "read"
     },
     {
       "name": "auth_profiles.list",
+      "params": null,
       "scope": "read"
     },
     {
       "name": "auth_profiles.rotate",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "channels.disable",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "channels.enable",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "channels.list",
+      "params": null,
       "scope": "read"
     },
     {
       "name": "chat.abort",
+      "params": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "session_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_id"
+        ],
+        "title": "AbortParams",
+        "type": "object"
+      },
       "scope": "chat"
     },
     {
       "name": "chat.history",
+      "params": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "before": {
+            "default": null,
+            "description": "Optional timestamp in milliseconds. If provided, only messages with\n`created_at` strictly less than this value are returned (older\nmessages).",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "limit": {
+            "default": 100,
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "session_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_id"
+        ],
+        "title": "HistoryParams",
+        "type": "object"
+      },
       "scope": "read"
     },
     {
       "name": "chat.send",
+      "params": {
+        "$defs": {
+          "MentionsParams": {
+            "properties": {
+              "agents": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "skills": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "agent_id": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "mentions": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/MentionsParams"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Entity chips attached by the web composer: skills / agents the user\nexplicitly referenced on this message. Optional; old clients omit it."
+          },
+          "message": {
+            "type": "string"
+          },
+          "session_id": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "message"
+        ],
+        "title": "ChatSendParams",
+        "type": "object"
+      },
       "scope": "chat"
     },
     {
       "name": "cloud.credits.claims",
+      "params": null,
       "scope": "read"
     },
     {
       "name": "cloud.credits.daily_claim",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "cloud.credits.invite",
+      "params": null,
       "scope": "read"
     },
     {
       "name": "cloud.credits.invite_redeem",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "cloud.credits.ledger",
+      "params": null,
       "scope": "read"
     },
     {
       "name": "cloud.credits.packs",
+      "params": null,
       "scope": "read"
     },
     {
       "name": "cloud.credits.signup_claim",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "cloud.kb.create",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "cloud.kb.delete",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "cloud.kb.docs",
+      "params": null,
       "scope": "read"
     },
     {
       "name": "cloud.kb.list",
+      "params": null,
       "scope": "read"
     },
     {
       "name": "cloud.kb.pull",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "cloud.kb.push",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "cloud.kb.query",
+      "params": null,
       "scope": "read"
     },
     {
       "name": "cloud.kb.upload",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "cloud.logout",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "cloud.status",
+      "params": null,
       "scope": "read"
     },
     {
       "name": "cloud.subscription",
+      "params": null,
       "scope": "read"
     },
     {
       "name": "cloud.token",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "cloud.usage",
+      "params": null,
       "scope": "read"
     },
     {
       "name": "commands.execute",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "commands.list",
+      "params": null,
       "scope": "read"
     },
     {
       "name": "computer.control",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "computer.play",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "computer.record_start",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "computer.record_stop",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "computer.resume",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "computer.run",
+      "params": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "goal": {
+            "type": "string"
+          },
+          "session_id": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "turn_id": {
+            "default": null,
+            "description": "The turn that asked for this run, when one did.\n\nA run has its own checkpoint and does not write into a turn's\n`full.json`, so without this the two records of the same work have\nnothing to join on. A turn-scoped caller passes its own id; a caller\nthat starts a run outside a turn (the CLI, a headless job) leaves it\nout, and the run is reachable through `computer.runs` alone.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "goal"
+        ],
+        "title": "RunParams",
+        "type": "object"
+      },
       "scope": "write"
     },
     {
       "name": "computer.runs",
+      "params": {
+        "properties": {
+          "include_finished": {
+            "description": "Also return runs that have already concluded (read from disk).",
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
       "scope": "read"
     },
     {
       "name": "computer.status",
+      "params": {
+        "properties": {
+          "run_id": {
+            "description": "One run, by id; omit for the list of running runs.",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
       "scope": "read"
     },
     {
       "name": "computer.unwatch",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "computer.watch",
+      "params": null,
       "scope": "read"
     },
     {
       "name": "config.get",
+      "params": null,
       "scope": "read"
     },
     {
       "name": "config.set",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "connect",
+      "params": null,
       "scope": null
     },
     {
       "name": "connectors.auth_status",
+      "params": null,
       "scope": "read"
     },
     {
       "name": "connectors.catalog",
+      "params": null,
       "scope": "read"
     },
     {
       "name": "connectors.catalog_install",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "connectors.disable",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "connectors.enable",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "connectors.install",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "connectors.list",
+      "params": null,
       "scope": "read"
     },
     {
       "name": "connectors.uninstall",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "connectors.updates",
+      "params": null,
       "scope": "read"
     },
     {
       "name": "cost.get",
+      "params": null,
       "scope": "read"
     },
     {
       "name": "cost.reset",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "cron.add",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "cron.disable",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "cron.enable",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "cron.get",
+      "params": null,
       "scope": "read"
     },
     {
       "name": "cron.list",
+      "params": null,
       "scope": "read"
     },
     {
       "name": "cron.logs",
+      "params": null,
       "scope": "read"
     },
     {
       "name": "cron.remove",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "cron.run",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "debug.tool.invoke",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "device.adb.pair",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "device.adb.status",
+      "params": null,
       "scope": "read"
     },
     {
       "name": "device.capabilities",
+      "params": null,
       "scope": "read"
     },
     {
       "name": "device.pairing.approve",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "device.pairing.authorized",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "device.pairing.pending",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "device.pairing.qr",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "device.pairing.reject",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "device.pairing.revoke",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "device.pairing.setup",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "device.permission.request",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "device.permission.status",
+      "params": null,
       "scope": "read"
     },
     {
       "name": "device.shortcut.inbox",
+      "params": null,
       "scope": "read"
     },
     {
       "name": "device.shortcut.results",
+      "params": null,
       "scope": "read"
     },
     {
       "name": "device.shortcut.run",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "eval.badcase.confirm",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "eval.badcase.dismiss",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "eval.badcase.list",
+      "params": null,
       "scope": "read"
     },
     {
       "name": "eval.dashboard",
+      "params": null,
       "scope": "read"
     },
     {
       "name": "eval.optimizer.resume",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "eval.optimizer.rollback",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "eval.optimizer.run",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "eval.optimizer.status",
+      "params": null,
       "scope": "read"
     },
     {
       "name": "eval.propose",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "eval.trace.list",
+      "params": null,
       "scope": "read"
     },
     {
       "name": "feedback.ops",
+      "params": null,
       "scope": "read"
     },
     {
       "name": "feedback.vote",
+      "params": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "`feedback.vote` request params.",
+        "properties": {
+          "comment": {
+            "description": "Optional free-text comment.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "input": {
+            "description": "Optional user input for the turn (used to seed a `human:dislike`\npending badcase; not required to record the vote itself).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "response": {
+            "description": "Optional assistant response for the turn (paired with `input`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "turn_id": {
+            "description": "Stable per-turn id from the `chat.final` event.",
+            "type": "string"
+          },
+          "vote": {
+            "description": "\"up\" or \"down\".",
+            "type": "string"
+          }
+        },
+        "required": [
+          "turn_id",
+          "vote"
+        ],
+        "title": "FeedbackVoteParams",
+        "type": "object"
+      },
       "scope": "chat"
     },
     {
       "name": "health",
+      "params": null,
       "scope": "read"
     },
     {
       "name": "kb.collections",
+      "params": null,
       "scope": "read"
     },
     {
       "name": "kb.delete_doc",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "kb.doc_content",
+      "params": null,
       "scope": "read"
     },
     {
       "name": "kb.docs",
+      "params": null,
       "scope": "read"
     },
     {
       "name": "kb.ingest",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "logs.subscribe",
+      "params": null,
       "scope": "read"
     },
     {
       "name": "logs.unsubscribe",
+      "params": null,
       "scope": "read"
     },
     {
       "name": "mcp.add",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "mcp.auth_cancel",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "mcp.auth_status",
+      "params": null,
       "scope": "read"
     },
     {
       "name": "mcp.call_tool",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "mcp.connect",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "mcp.disconnect",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "mcp.list",
+      "params": null,
       "scope": "read"
     },
     {
       "name": "mcp.presets",
+      "params": null,
       "scope": "read"
     },
     {
       "name": "mcp.remove",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "mcp.resources",
+      "params": null,
       "scope": "read"
     },
     {
       "name": "mcp.tools",
+      "params": null,
       "scope": "read"
     },
     {
       "name": "memory.add",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "memory.collections",
+      "params": null,
       "scope": "read"
     },
     {
       "name": "memory.search",
+      "params": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "collection": {
+            "default": "",
+            "type": "string"
+          },
+          "limit": {
+            "default": 10,
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "query": {
+            "type": "string"
+          },
+          "threshold": {
+            "default": 0.699999988079071,
+            "format": "float",
+            "type": "number"
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "title": "MemorySearchRequest",
+        "type": "object"
+      },
       "scope": "read"
     },
     {
       "name": "mention.allowlist",
+      "params": null,
       "scope": "read"
     },
     {
       "name": "mention.allowlist.add",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "mention.allowlist.remove",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "mention.blocklist",
+      "params": null,
       "scope": "read"
     },
     {
       "name": "mention.blocklist.add",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "mention.blocklist.remove",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "mention.policy",
+      "params": null,
       "scope": "read"
     },
     {
       "name": "mention.policy.set",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "methods.list",
+      "params": null,
       "scope": "read"
     },
     {
       "name": "models.add",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "models.default",
+      "params": null,
       "scope": "read"
     },
     {
       "name": "models.fetch_remote",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "models.list",
+      "params": null,
       "scope": "read"
     },
     {
       "name": "models.presets",
+      "params": null,
       "scope": "read"
     },
     {
       "name": "models.remove",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "models.set_default",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "onboarding.apply",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "onboarding.status",
+      "params": null,
       "scope": "read"
     },
     {
       "name": "permissions.request_macos_accessibility",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "ping",
+      "params": null,
       "scope": null
     },
     {
       "name": "plugins.disable",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "plugins.enable",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "plugins.list",
+      "params": null,
       "scope": "read"
     },
     {
       "name": "plugins.pin",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "plugins.reload",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "plugins.reload_all",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "plugins.rollback",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "plugins.sign",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "plugins.uninstall",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "plugins.unload",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "plugins.versions",
+      "params": null,
       "scope": "read"
     },
     {
       "name": "providers.auth_cancel",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "providers.auth_start",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "providers.auth_status",
+      "params": null,
       "scope": "read"
     },
     {
       "name": "providers.check",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "providers.disable",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "providers.enable",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "providers.fallback",
+      "params": null,
       "scope": "read"
     },
     {
       "name": "providers.health",
+      "params": null,
       "scope": "read"
     },
     {
       "name": "providers.list",
+      "params": null,
       "scope": "read"
     },
     {
       "name": "providers.switch",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "providers.usage",
+      "params": null,
       "scope": "read"
     },
     {
       "name": "security.allowlist.add",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "security.allowlist.list",
+      "params": null,
       "scope": "read"
     },
     {
       "name": "security.allowlist.remove",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "security.gate.clear",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "security.gate.list",
+      "params": null,
       "scope": "read"
     },
     {
       "name": "security.gate.set",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "security.status",
+      "params": null,
       "scope": "read"
     },
     {
       "name": "sessions.branch",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "sessions.create",
+      "params": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "agent_id": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "session_id": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "title": "CreateParams",
+        "type": "object"
+      },
       "scope": "write"
     },
     {
       "name": "sessions.delete",
+      "params": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "session_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_id"
+        ],
+        "title": "DeleteParams",
+        "type": "object"
+      },
       "scope": "write"
     },
     {
       "name": "sessions.export",
+      "params": null,
       "scope": "read"
     },
     {
       "name": "sessions.get_mode",
+      "params": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "session_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_id"
+        ],
+        "title": "GetModeParams",
+        "type": "object"
+      },
       "scope": "read"
     },
     {
       "name": "sessions.handoff",
+      "params": null,
       "scope": "read"
     },
     {
       "name": "sessions.handoff_take",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "sessions.import",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "sessions.list",
+      "params": {
+        "type": "object"
+      },
       "scope": "read"
     },
     {
       "name": "sessions.plan",
+      "params": null,
       "scope": "read"
     },
     {
       "name": "sessions.rename",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "sessions.reset",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "sessions.rollback",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "sessions.set_mode",
+      "params": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "mode": {
+            "type": "string"
+          },
+          "session_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_id",
+          "mode"
+        ],
+        "title": "SetModeParams",
+        "type": "object"
+      },
       "scope": "write"
     },
     {
       "name": "sessions.set_model",
+      "params": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "model": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "session_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_id"
+        ],
+        "title": "SetModelParams",
+        "type": "object"
+      },
       "scope": "write"
     },
     {
       "name": "sessions.set_pinned",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "sessions.snapshot",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "sessions.snapshots",
+      "params": null,
       "scope": "read"
     },
     {
       "name": "sessions.status",
+      "params": null,
       "scope": "read"
     },
     {
       "name": "sessions.subscribe",
+      "params": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "session_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "session_ids"
+        ],
+        "title": "SubscribeParams",
+        "type": "object"
+      },
       "scope": "write"
     },
     {
       "name": "sessions.undo",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "sessions.unsubscribe",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "skills.archive",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "skills.archived",
+      "params": null,
       "scope": "read"
     },
     {
       "name": "skills.disable",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "skills.enable",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "skills.get",
+      "params": null,
       "scope": "read"
     },
     {
       "name": "skills.install",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "skills.install_source",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "skills.list",
+      "params": null,
       "scope": "read"
     },
     {
       "name": "skills.pin",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "skills.restore",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "skills.rollback",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "skills.run",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "skills.uninstall",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "skills.versions",
+      "params": null,
       "scope": "read"
     },
     {
       "name": "status.get",
+      "params": null,
       "scope": "read"
     },
     {
       "name": "subscribe",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "subscribe_all",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "system.presence",
+      "params": null,
       "scope": "read"
     },
     {
       "name": "system.reload",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "tasks.delete",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "tasks.disable",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "tasks.enable",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "tasks.list",
+      "params": null,
       "scope": "read"
     },
     {
       "name": "tasks.schedule",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "traces.get",
+      "params": null,
       "scope": "read"
     },
     {
       "name": "turns.replay",
+      "params": null,
       "scope": "read"
     },
     {
       "name": "turns.rerun",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "turns.rerun_result",
+      "params": null,
       "scope": "read"
     },
     {
       "name": "unsubscribe",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "update.progress",
+      "params": null,
       "scope": "read"
     },
     {
       "name": "update.status",
+      "params": null,
       "scope": "read"
     },
     {
       "name": "update.trigger",
+      "params": null,
       "scope": "write"
     },
     {
       "name": "workspace.list",
+      "params": null,
       "scope": "read"
     },
     {
       "name": "workspace.read",
+      "params": null,
       "scope": "read"
     }
   ],
-  "schema": "syscity.gateway-methods/1"
+  "schema": "syscity.gateway-methods/2"
 }

@@ -147,7 +147,7 @@ fn default_memory_threshold() -> f32 {
     0.7
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct MemorySearchRequest {
     pub query: String,
     #[serde(default = "default_memory_limit")]

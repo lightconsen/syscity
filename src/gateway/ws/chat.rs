@@ -1,34 +1,56 @@
 //! chat.send / chat.history / chat.abort handlers.
 
 use super::*;
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub(crate) struct ChatSendParams {
+    #[serde(alias = "content")]
+    message: String,
+    #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default)]
+    agent_id: Option<String>,
+    /// Entity chips attached by the web composer: skills / agents the user
+    /// explicitly referenced on this message. Optional; old clients omit it.
+    #[serde(default)]
+    mentions: Option<MentionsParams>,
+}
+
+#[derive(Debug, Deserialize, serde::Serialize, schemars::JsonSchema)]
+pub(crate) struct MentionsParams {
+    #[serde(default)]
+    skills: Vec<String>,
+    #[serde(default)]
+    agents: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub(crate) struct HistoryParams {
+    session_id: String,
+    #[serde(default = "default_limit")]
+    limit: usize,
+    /// Optional timestamp in milliseconds. If provided, only messages with
+    /// `created_at` strictly less than this value are returned (older
+    /// messages).
+    #[serde(default)]
+    before: Option<i64>,
+}
+
+fn default_limit() -> usize {
+    100
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub(crate) struct AbortParams {
+    session_id: String,
+}
+
 pub(crate) async fn handle_chat_send(
     req: &WsRequest,
     conn: &Arc<tokio::sync::RwLock<ProtocolConnection>>,
     state: &Arc<GatewayState>,
     ctx: &RequestContext,
 ) -> WsResponse {
-    #[derive(Debug, Deserialize)]
-    struct ChatSendParams {
-        #[serde(alias = "content")]
-        message: String,
-        #[serde(default)]
-        session_id: Option<String>,
-        #[serde(default)]
-        agent_id: Option<String>,
-        /// Entity chips attached by the web composer: skills / agents the user
-        /// explicitly referenced on this message. Optional; old clients omit it.
-        #[serde(default)]
-        mentions: Option<MentionsParams>,
-    }
-
-    #[derive(Debug, Deserialize, serde::Serialize)]
-    struct MentionsParams {
-        #[serde(default)]
-        skills: Vec<String>,
-        #[serde(default)]
-        agents: Vec<String>,
-    }
-
     let params: ChatSendParams = match parse_params(req) {
         Ok(p) => p,
         Err(res) => return res,
@@ -373,22 +395,6 @@ pub(super) async fn handle_chat_history(
     _conn: &Arc<tokio::sync::RwLock<ProtocolConnection>>,
     state: &Arc<GatewayState>,
 ) -> WsResponse {
-    #[derive(Debug, Deserialize)]
-    struct HistoryParams {
-        session_id: String,
-        #[serde(default = "default_limit")]
-        limit: usize,
-        /// Optional timestamp in milliseconds. If provided, only messages with
-        /// `created_at` strictly less than this value are returned (older
-        /// messages).
-        #[serde(default)]
-        before: Option<i64>,
-    }
-
-    fn default_limit() -> usize {
-        100
-    }
-
     let params: HistoryParams = match parse_params(req) {
         Ok(p) => p,
         Err(res) => return res,
@@ -450,11 +456,6 @@ pub(super) async fn handle_chat_abort(
     _conn: &Arc<tokio::sync::RwLock<ProtocolConnection>>,
     state: &Arc<GatewayState>,
 ) -> WsResponse {
-    #[derive(Debug, Deserialize)]
-    struct AbortParams {
-        session_id: String,
-    }
-
     let params: AbortParams = match parse_params(req) {
         Ok(p) => p,
         Err(res) => return res,

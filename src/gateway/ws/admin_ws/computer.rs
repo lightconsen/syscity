@@ -1713,8 +1713,8 @@ struct PlayParams {
     session_id: Option<String>,
 }
 
-#[derive(serde::Deserialize)]
-struct RunParams {
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+pub(crate) struct RunParams {
     goal: String,
     #[serde(default)]
     session_id: Option<String>,

@@ -115,6 +115,9 @@ rustls-native-certs = "0.8"
 
 # JSON
 serde_json = "1.0"
+# JSON Schema derive: exports the WS contract's param schemas from the same
+# typed structs the dispatcher deserializes into (src/gateway/contract_export.rs)
+schemars = "1.2.3"
 
 # Utilities
 chrono = { version = "0.4", features = ["serde"] }

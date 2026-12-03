@@ -198,9 +198,9 @@ pub(crate) fn validate_agent_id(id: &str) -> Result<(), &'static str> {
 }
 
 mod acp;
-mod admin_ws;
-mod agents;
-mod ask;
+pub(crate) mod admin_ws;
+pub(crate) mod agents;
+pub(crate) mod ask;
 pub(crate) mod bound;
 pub(crate) mod chat;
 mod config_ws;
@@ -208,13 +208,13 @@ pub(crate) mod connectors_ws;
 mod core;
 mod device_ws;
 mod eval_ws;
-mod feedback;
+pub(crate) mod feedback;
 mod handshake;
 mod kb_ws;
 mod logs;
 mod mcp_ws;
 mod models;
-mod sessions;
+pub(crate) mod sessions;
 mod skills_ws;
 mod tasks;
 pub mod tickets;
