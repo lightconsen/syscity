@@ -796,6 +796,13 @@ pub struct ProviderInstanceConfig {
     pub supports_tools: bool,
     /// Stream family for wrapper selection
     pub stream_family: stream_wrappers::ProviderStreamFamily,
+    /// Extra HTTP headers merged into every request this provider sends.
+    ///
+    /// Relays sometimes require their own routing headers (the opencode
+    /// gateway, for one, 400s a request without `x-opencode-session`).
+    /// Populated by `resolve_provider` from `SYSCITY_PROVIDER_EXTRA_HEADERS`;
+    /// protocol providers merge these after their fixed headers.
+    pub extra_headers: Vec<(String, String)>,
 }
 
 /// Merge provider-specific `extra` parameters into a serialized request body.

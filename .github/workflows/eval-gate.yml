@@ -39,6 +39,9 @@ env:
   TAVILY_API_KEY: ${{ secrets.TAVILY_API_KEY }}
   BRAVE_API_KEY: ${{ secrets.BRAVE_API_KEY }}
   SYSCITY_BASE_URL: ${{ vars.EVAL_BASE_URL || '' }}
+  # The opencode relay 400s a request without a session header ("cannot be
+  # routed efficiently"); one per workflow run keeps attribution readable.
+  SYSCITY_PROVIDER_EXTRA_HEADERS: "x-opencode-session: syscity-eval-${{ github.run_id }}"
 
 jobs:
   gate:

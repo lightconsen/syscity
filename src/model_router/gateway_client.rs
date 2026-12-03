@@ -49,6 +49,20 @@ pub enum MultipartPart {
     },
 }
 
+/// Debug dump of an outgoing request body, gated on
+/// `SYSCITY_DEBUG_REQUEST_BODY=1`. Provider-side 400/empty-reply debugging
+/// needs the exact bytes a protocol family serialized; this writes them to
+/// stderr, which CI logs capture anyway.
+fn debug_dump_request_body(path: &str, body: &impl serde::Serialize) {
+    if std::env::var("SYSCITY_DEBUG_REQUEST_BODY").as_deref() != Ok("1") {
+        return;
+    }
+    match serde_json::to_string(body) {
+        Ok(text) => eprintln!("=== SYSCITY REQUEST BODY ({path}) ===\n{text}\n=== END ==="),
+        Err(e) => eprintln!("=== SYSCITY REQUEST BODY ({path}) === serialize error: {e}"),
+    }
+}
+
 /// Trait abstracting an HTTP client for a single LLM backend.
 ///
 /// Implementors handle connection pooling, auth header injection,
@@ -461,6 +475,7 @@ impl GatewayClient for HttpGatewayClient {
         let credential = self.credential.read().await.clone();
         let (auth_name, auth_value) = self.auth_for_credential(&credential);
         let timeout = *self.timeout.read().await;
+        debug_dump_request_body(path, body);
 
         let resp = self
             .execute_with_retry(|| {
@@ -502,6 +517,7 @@ impl GatewayClient for HttpGatewayClient {
         let credential = self.credential.read().await.clone();
         let (auth_name, auth_value) = self.auth_for_credential(&credential);
         let timeout = *self.timeout.read().await;
+        debug_dump_request_body(path, body);
 
         let resp = self
             .execute_with_retry(|| {
@@ -597,6 +613,7 @@ impl GatewayClient for HttpGatewayClient {
         body: &T,
     ) -> crate::Result<reqwest::Response> {
         let url = self.url(path);
+        debug_dump_request_body(path, body);
         let credential = self.credential.read().await.clone();
         let (auth_name, auth_value) = self.auth_for_credential(&credential);
 
