@@ -169,6 +169,13 @@ impl std::fmt::Debug for HttpGatewayClient {
     }
 }
 
+/// Whether an SSE body carries at least one visible content block (`text` or
+/// `tool_use`). A body with only `thinking` blocks — or none at all — reads
+/// as an empty reply downstream.
+fn sse_has_visible_content(text: &str) -> bool {
+    text.contains("\"type\":\"text\"") || text.contains("\"type\":\"tool_use\"")
+}
+
 impl HttpGatewayClient {
     /// Create a new client.
     pub fn new(
@@ -617,29 +624,97 @@ impl GatewayClient for HttpGatewayClient {
         let credential = self.credential.read().await.clone();
         let (auth_name, auth_value) = self.auth_for_credential(&credential);
 
-        self.execute_with_retry(|| {
-            let url = url.clone();
-            let auth_value = auth_value.clone();
-            async move {
-                let headers = self.request_headers(
-                    auth_name,
-                    &auth_value,
-                    &[
-                        ("Content-Type", "application/json"),
-                        ("Accept", "text/event-stream"),
-                    ],
-                )?;
+        // `SYSCITY_EMPTY_STREAM_RETRY=1`: buffer the SSE body and retry when
+        // the relay terminates a stream with no visible content blocks
+        // (thinking-only, finish=stop) — a transport-level flake observed on
+        // some relays where the identical request succeeds on re-issue. Off
+        // by default; the eval workflows enable it. Bounded: two extra
+        // attempts, then the last body flows downstream unchanged (an
+        // honestly-empty reply still reaches the caller's own nudge logic).
+        let empty_retry = std::env::var("SYSCITY_EMPTY_STREAM_RETRY").as_deref() == Ok("1");
+        if !empty_retry {
+            return self
+                .execute_with_retry(|| {
+                    let url = url.clone();
+                    let auth_value = auth_value.clone();
+                    async move {
+                        let headers = self.request_headers(
+                            auth_name,
+                            &auth_value,
+                            &[
+                                ("Content-Type", "application/json"),
+                                ("Accept", "text/event-stream"),
+                            ],
+                        )?;
 
-                self.inner
-                    .post(&url)
-                    .headers(headers)
-                    .json(body)
-                    .send()
-                    .await
-                    .map_err(crate::error::SyscityError::Http)
+                        self.inner
+                            .post(&url)
+                            .headers(headers)
+                            .json(body)
+                            .send()
+                            .await
+                            .map_err(crate::error::SyscityError::Http)
+                    }
+                })
+                .await;
+        }
+
+        let mut attempt = 0usize;
+        loop {
+            let resp = self
+                .execute_with_retry(|| {
+                    let url = url.clone();
+                    let auth_value = auth_value.clone();
+                    async move {
+                        let headers = self.request_headers(
+                            auth_name,
+                            &auth_value,
+                            &[
+                                ("Content-Type", "application/json"),
+                                ("Accept", "text/event-stream"),
+                            ],
+                        )?;
+
+                        self.inner
+                            .post(&url)
+                            .headers(headers)
+                            .json(body)
+                            .send()
+                            .await
+                            .map_err(crate::error::SyscityError::Http)
+                    }
+                })
+                .await?;
+
+            let status = resp.status();
+            let headers = resp.headers().clone();
+            let text = resp.text().await.unwrap_or_default();
+            let completed = text.contains("message_stop");
+            let has_visible = sse_has_visible_content(&text);
+
+            if has_visible || !completed || attempt >= 2 {
+                // A stream that never completed is a transport error, not an
+                // empty reply — hand it downstream so the caller's error
+                // handling sees the truncation. Same for the last attempt.
+                let mut builder = http::Response::builder().status(status.as_u16());
+                for (name, value) in headers {
+                    if let Some(name) = name {
+                        builder = builder.header(name, value);
+                    }
+                }
+                let http_resp = builder.body(text).map_err(|e| {
+                    crate::error::SyscityError::ExternalService {
+                        source: format!("failed to reassemble streamed body: {e}"),
+                        cause: None,
+                    }
+                })?;
+                return Ok(reqwest::Response::from(http_resp));
             }
-        })
-        .await
+            attempt += 1;
+            tracing::warn!(
+                "Stream from {path} completed with no visible content (attempt {attempt}/3); retrying"
+            );
+        }
     }
 
     async fn get(&self, path: &str) -> crate::Result<reqwest::Response> {
@@ -1078,5 +1153,14 @@ mod tests {
             .post_multipart_streaming("/audio/transcriptions", &parts)
             .await
             .expect("a multipart request should carry exactly one Content-Type");
+    }
+
+    #[test]
+    fn sse_visibility_detection() {
+        let good = "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\"}}";
+        assert!(sse_has_visible_content(good));
+        let thinking_only = "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\"}}\nevent: message_stop";
+        assert!(!sse_has_visible_content(thinking_only));
+        assert!(!sse_has_visible_content(""));
     }
 }

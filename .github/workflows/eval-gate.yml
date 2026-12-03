@@ -42,6 +42,10 @@ env:
   # The opencode relay 400s a request without a session header ("cannot be
   # routed efficiently"); one per workflow run keeps attribution readable.
   SYSCITY_PROVIDER_EXTRA_HEADERS: "x-opencode-session: syscity-eval-${{ github.run_id }}"
+  # Relays occasionally terminate an SSE stream with no visible content
+  # blocks; buffer-and-retry (2 extra attempts) instead of scoring an
+  # empty reply as a zero.
+  SYSCITY_EMPTY_STREAM_RETRY: "1"
 
 jobs:
   gate:
