@@ -115,6 +115,10 @@ rustls-native-certs = "0.8"
 
 # JSON
 serde_json = "1.0"
+# HTTP types (status/headers/body) for synthesizing provider responses in the
+# empty-stream retry path (src/model_router/gateway_client.rs); already in the
+# tree via reqwest.
+http = "1"
 # JSON Schema derive: exports the WS contract's param schemas from the same
 # typed structs the dispatcher deserializes into (src/gateway/contract_export.rs)
 schemars = "1.2.3"
