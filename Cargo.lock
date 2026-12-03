@@ -8485,7 +8485,7 @@ dependencies = [
 
 [[package]]
 name = "syscity"
-version = "0.3.24"
+version = "0.3.25"
 dependencies = [
  "aes 0.8.4",
  "aes-gcm",
@@ -8598,7 +8598,7 @@ dependencies = [
 
 [[package]]
 name = "syscity-desktop"
-version = "0.3.24"
+version = "0.3.25"
 dependencies = [
  "async-trait",
  "jni 0.21.1",

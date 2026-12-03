@@ -11,6 +11,75 @@ if no section matches, the release falls back to auto-generated notes.
 
 ## [Unreleased]
 
+## [0.3.25] - 2026-12-03
+
+### Added
+
+- **Parallel read-only tool calls within a round.** A round's independent
+  read-only tools now execute concurrently (segment plan + never-parallel
+  barriers), instead of a sequential `for` loop wearing a concurrency name.
+- **Explicit Anthropic cache_control breakpoints** sent on every request;
+  `cached_tokens` was only counted before.
+- **The `[memory]` config section is honoured.** `GatewayConfig` carried no
+  `memory` field, so `[memory.dreaming]` / `[memory.multimodal]` / 
+  `[memory.tier]` parsed and silently did nothing; multimodal now reaches the
+  store, `[memory.dreaming]` overrides the flat key when set, an explicit
+  tier request warns loudly instead of pretending, and `GatewayConfig::
+  validate` runs before the listener comes up (unimplemented remote-control
+  protocols and zero ports now fail startup rather than degrade).
+- **Tool-call argument validation at entry.** Arguments are checked against
+  each tool's own `parameters_schema` before any policy or execution work;
+  a structured error names the property so the model can self-correct.
+  Schemas outside the supported subset are skipped (logged once), never a
+  rejection.
+- **Registration collision semantics.** A dynamic tool (MCP server, plugin)
+  can no longer shadow a built-in by naming collision — such registrations
+  are refused; duplicates warn, and a name advertises exactly once.
+- **Generated WS contract artifacts.** `contracts/gateway-methods.json`
+  (all 252 methods with scopes) and `web/src/gatewayContract.generated.ts`
+  (param schemas for the 19 hot request methods, derived from the same
+  typed structs the dispatcher deserializes) are committed and freshness-
+  tested; regenerate with `SYSCITY_UPDATE_CONTRACT=1`.
+- **Prompt-cache read ratios on `/metrics`.** Overall, per-provider and
+  per-model `cache_read_ratio` over a 24-hour window — the measurement half
+  of cache economics.
+- **A real release eval gate.** The Release workflow now refuses to publish
+  unless a green `Eval Release Gate` run exists for the exact tagged commit.
+
+### Changed
+
+- The tool breaker gained a half-open cooldown (default 60 s): a
+  failure-hidden tool recovers instead of disappearing forever.
+- Shell-safety content classes run before the safe-list early return, and
+  cover decoded payloads piped into any shell (base64/xxd/openssl/`tr`),
+  reverse-shell shapes, generic pipe-into-shell, ANSI-C hex escapes, socat,
+  git config-as-execution (`core.fsmonitor`/`core.sshCommand`/filters/
+  `ext::`) and wmic shadow deletion.
+- The placeholder online quality gates were deleted rather than left
+  pretending; `docs/eval-status.md` states what remains.
+- Daemon CLI sentinels (`status`/`restart`/`health`) no longer clobber
+  configured remote-control host/port/protocol values.
+- The context-watcher and session module tree were split for readability
+  (`src/computer/session.rs` → `session/`), with no behavior change.
+
+### Fixed
+
+- Per-session `extra_params` / thinking budgets: the single agent-level slot
+  leaked across concurrent conversations, and the router path dropped
+  `extra` entirely — gateway thinking budgets never reached providers.
+- The tool-iteration budget resets at each user turn instead of accumulating
+  across them.
+- Bundled SQLite updated to 3.54.1 (libsqlite3-sys 0.39.1, enabled by sqlx
+  0.9.1's raised upper bound), closing RUSTSEC-2026-0459; the waiver is
+  removed from both audit gates.
+
+### Dependencies
+
+- sqlx 0.9.1, nix 0.32, resvg 0.50, regex 1.13.2, criterion 0.8,
+  rustls-native-certs 0.8.5, unicode-width 0.2.3, and the usual
+  actions/web/site patch bumps. wasmtime-wasi stays at 50: 51 is a breaking
+  p1-API migration, tracked for later.
+
 ## [0.3.24] - 2026-11-29
 
 ### Added
