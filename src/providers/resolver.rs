@@ -80,9 +80,43 @@ pub fn resolve_provider(
         supports_vision: variant.default_supports_vision,
         supports_tools: variant.default_supports_tools,
         stream_family: variant.default_stream_family,
+        // The standalone/eval constructor honours the extra-headers env so a
+        // run against a relaying gateway can carry its routing headers
+        // (opencode's gateway requires `x-opencode-session`).
+        extra_headers: env_extra_headers(),
     };
 
     create_protocol_provider(&instance)
+}
+
+/// Parse `SYSCITY_PROVIDER_EXTRA_HEADERS` — `"Name: Value"` pairs separated
+/// by `;` or newlines — into header pairs. Malformed entries are skipped with
+/// a warning rather than failing the whole resolution: a routing header is
+/// an optimization, not a correctness requirement of our own protocol.
+///
+/// (Defined above `resolve_provider` so the doc comment below stays attached
+/// to it; the parser is only used on the standalone/eval path.)
+fn env_extra_headers() -> Vec<(String, String)> {
+    let Ok(raw) = std::env::var("SYSCITY_PROVIDER_EXTRA_HEADERS") else {
+        return Vec::new();
+    };
+    raw.split([';', '\n'])
+        .filter_map(|entry| {
+            let entry = entry.trim();
+            if entry.is_empty() {
+                return None;
+            }
+            let (name, value) = entry.split_once(':')?;
+            let (name, value) = (name.trim(), value.trim());
+            if name.is_empty() || value.is_empty() {
+                tracing::warn!(
+                    "SYSCITY_PROVIDER_EXTRA_HEADERS entry '{entry}' is not 'Name: Value'; skipped"
+                );
+                return None;
+            }
+            Some((name.to_string(), value.to_string()))
+        })
+        .collect()
 }
 
 /// Per-field overrides merged over a provider preset's defaults (used by
@@ -148,6 +182,7 @@ pub fn resolve_from_config(
             supports_vision: supports_vision.unwrap_or(true),
             supports_tools: supports_tools.unwrap_or(true),
             stream_family: stream_family.unwrap_or(ProviderStreamFamily::OpenAi),
+            extra_headers: Vec::new(),
         }
     } else {
         let preset = &presets[provider_type];
@@ -179,6 +214,7 @@ pub fn resolve_from_config(
             protocol: variant.protocol,
             auth_method: auth_method.unwrap_or_else(|| variant.auth_method.clone()),
             api_key,
+            extra_headers: Vec::new(),
             base_url: base_url.unwrap_or_else(|| variant.default_base_url.clone()),
             model: model.unwrap_or_else(|| variant.default_model.clone()),
             max_context: max_context.unwrap_or(variant.default_max_context),
@@ -207,6 +243,7 @@ fn resolve_custom_instance(
         protocol,
         auth_method: AuthMethod::Bearer,
         api_key,
+        extra_headers: Vec::new(),
         base_url,
         model: model.unwrap_or_else(|| "default".to_string()),
         max_context: 128_000,
@@ -326,5 +363,31 @@ mod tests {
                 "{key} resolved to the wrong default model"
             );
         }
+    }
+
+    #[test]
+    fn env_extra_headers_parses_pairs_and_skips_garbage() {
+        // The function reads the env directly; drive it through a scoped var.
+        let scoped = env_wrapper("x-opencode-session: run-42;; Bad Entry; X-Tr: v1");
+        assert_eq!(
+            scoped,
+            vec![
+                ("x-opencode-session".to_string(), "run-42".to_string()),
+                ("X-Tr".to_string(), "v1".to_string()),
+            ]
+        );
+        assert!(env_wrapper("").is_empty());
+    }
+
+    // Runs `env_extra_headers` with a temporary variable set. A helper because
+    // the parser itself takes no argument by design — it reads the environment
+    // the same way the eval CLI's other knobs do.
+    fn env_wrapper(value: &str) -> Vec<(String, String)> {
+        // SAFETY-free approach: use a subprocess-free scoped set via
+        // `temp_env` isn't available; instead spawn no threads and set/restore.
+        std::env::set_var("SYSCITY_PROVIDER_EXTRA_HEADERS", value);
+        let parsed = env_extra_headers();
+        std::env::remove_var("SYSCITY_PROVIDER_EXTRA_HEADERS");
+        parsed
     }
 }

@@ -5,7 +5,7 @@
 use std::time::Duration;
 
 use async_trait::async_trait;
-use reqwest::header::{HeaderMap, HeaderValue, CONTENT_TYPE};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_TYPE};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, error, instrument, warn};
 
@@ -289,9 +289,28 @@ impl AnthropicProvider {
     /// Create with a full `Credential` (supports OAuth2, Bearer token, API
     /// key).
     pub fn with_credential(credential: crate::model_router::Credential) -> crate::Result<Self> {
+        Self::with_credential_and_headers(credential, HeaderMap::new())
+    }
+
+    /// Create with a `Credential` plus caller-supplied headers, merged after
+    /// the protocol's fixed ones (`anthropic-version`, `Content-Type`).
+    ///
+    /// Relays fronting the Anthropic protocol may require their own routing
+    /// headers; the resolver feeds these from
+    /// `SYSCITY_PROVIDER_EXTRA_HEADERS`.
+    pub fn with_credential_and_headers(
+        credential: crate::model_router::Credential,
+        extra: HeaderMap,
+    ) -> crate::Result<Self> {
         let mut extra_headers = HeaderMap::new();
         extra_headers.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
         extra_headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        // Caller headers win on collision: they are the more specific claim.
+        for (name, value) in extra {
+            if let Some(name) = name {
+                extra_headers.insert(name, value);
+            }
+        }
 
         let gateway_client = std::sync::Arc::new(
             HttpGatewayClient::new(
@@ -320,7 +339,18 @@ impl AnthropicProvider {
     pub fn from_config(config: &ProviderInstanceConfig) -> crate::Result<Self> {
         let credential =
             crate::model_router::Credential::api_key(config.api_key.clone().unwrap_or_default());
-        let mut this = Self::with_credential(credential)?;
+        let mut extra = HeaderMap::new();
+        for (name, value) in &config.extra_headers {
+            match (name.parse::<HeaderName>(), HeaderValue::from_str(value)) {
+                (Ok(n), Ok(v)) => {
+                    extra.insert(n, v);
+                }
+                _ => tracing::warn!(
+                    "Skipping invalid extra header '{name}' for the anthropic provider"
+                ),
+            }
+        }
+        let mut this = Self::with_credential_and_headers(credential, extra)?;
         this.base_url = config.base_url.clone();
         this.default_model = config.model.clone();
         this.stream_family_override = Some(config.stream_family);
