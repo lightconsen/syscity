@@ -521,9 +521,40 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: write
+      # Reading the eval-gate workflow's run history (`gh api
+      # .../actions/workflows/...`) needs actions:read; contents:write above
+      # is only for creating the release itself.
+      actions: read
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      # The eval gate is the one measurement between this tree and its users:
+      # the placeholder online gates are gone (deleted honestly rather than
+      # faked), and the manual gate — Actions → Eval Release Gate, default
+      # suite `release_gate` — only protects a release if the person tagging
+      # actually ran it. This turns "remember to run it" into "the release
+      # refuses without it". A red suite fails the gate workflow itself (the
+      # runner exits non-zero on a failing verdict), so a green run for this
+      # exact commit is the pass condition. Re-running the release for the
+      # same commit needs no new gate run; a new commit always does.
+      - name: Require a green eval-gate run for this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          SHA="$(git rev-parse "${GITHUB_REF_NAME}^{commit}")"
+          echo "Tag ${GITHUB_REF_NAME} points at ${SHA}"
+          count="$(gh api \
+            "repos/${GITHUB_REPOSITORY}/actions/workflows/eval-gate.yml/runs?head_sha=${SHA}&status=success&per_page=1" \
+            --jq '.total_count')"
+          if [ "${count}" -eq 0 ]; then
+            echo "::error::No green 'Eval Release Gate' run for commit ${SHA}."
+            echo "Run it first: Actions → Eval Release Gate → Run workflow (default suite: release_gate),"
+            echo "wait for green on that same commit, then re-run this release."
+            exit 1
+          fi
+          echo "Eval gate: found a green run for ${SHA}"
 
       - name: Download all artifacts
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
