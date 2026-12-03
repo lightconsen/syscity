@@ -9,7 +9,7 @@ use crate::eval::{InsertPendingParams, PendingSource};
 use crate::gateway::FeedbackVoteKind;
 
 /// `feedback.vote` request params.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct FeedbackVoteParams {
     /// Stable per-turn id from the `chat.final` event.
     pub turn_id: String,

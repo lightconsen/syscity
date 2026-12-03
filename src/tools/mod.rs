@@ -34,7 +34,7 @@ pub use permissions::{
 pub use metadata::ToolDescriptionMeta;
 
 mod registry;
-mod schema_check;
+pub(crate) mod schema_check;
 mod types;
 mod util;
 

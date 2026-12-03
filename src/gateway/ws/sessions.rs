@@ -3,6 +3,43 @@
 use chrono::Utc;
 
 use super::*;
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub(crate) struct CreateParams {
+    #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default)]
+    agent_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub(crate) struct DeleteParams {
+    session_id: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub(crate) struct GetModeParams {
+    session_id: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub(crate) struct SetModeParams {
+    session_id: String,
+    mode: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub(crate) struct SetModelParams {
+    session_id: String,
+    #[serde(default)]
+    model: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub(crate) struct SubscribeParams {
+    session_ids: Vec<String>,
+}
+
 pub(super) async fn handle_sessions_list(
     req: &WsRequest,
     state: &Arc<GatewayState>,
@@ -218,14 +255,6 @@ pub(super) async fn handle_sessions_create(
     // (`"anonymous"` when unauthenticated), so the two cannot drift apart.
     let user = ctx.user_id().to_string();
 
-    #[derive(Debug, Deserialize)]
-    struct CreateParams {
-        #[serde(default)]
-        session_id: Option<String>,
-        #[serde(default)]
-        agent_id: Option<String>,
-    }
-
     let params: CreateParams = match parse_params(req) {
         Ok(p) => p,
         Err(res) => return res,
@@ -309,11 +338,6 @@ pub(super) async fn handle_sessions_delete(
     _conn: &Arc<tokio::sync::RwLock<ProtocolConnection>>,
     state: &Arc<GatewayState>,
 ) -> WsResponse {
-    #[derive(Debug, Deserialize)]
-    struct DeleteParams {
-        session_id: String,
-    }
-
     let params: DeleteParams = match parse_params(req) {
         Ok(p) => p,
         Err(res) => return res,
@@ -1167,13 +1191,6 @@ pub(super) async fn handle_sessions_set_model(
     _conn: &Arc<tokio::sync::RwLock<ProtocolConnection>>,
     state: &Arc<GatewayState>,
 ) -> WsResponse {
-    #[derive(Debug, Deserialize)]
-    struct SetModelParams {
-        session_id: String,
-        #[serde(default)]
-        model: Option<String>,
-    }
-
     let params: SetModelParams = match parse_params(req) {
         Ok(p) => p,
         Err(res) => return res,
@@ -1229,11 +1246,6 @@ pub(super) async fn handle_sessions_get_mode(
     _conn: &Arc<tokio::sync::RwLock<ProtocolConnection>>,
     state: &Arc<GatewayState>,
 ) -> WsResponse {
-    #[derive(Debug, Deserialize)]
-    struct GetModeParams {
-        session_id: String,
-    }
-
     let params: GetModeParams = match parse_params(req) {
         Ok(p) => p,
         Err(res) => return res,
@@ -1264,12 +1276,6 @@ pub(super) async fn handle_sessions_set_mode(
     _conn: &Arc<tokio::sync::RwLock<ProtocolConnection>>,
     state: &Arc<GatewayState>,
 ) -> WsResponse {
-    #[derive(Debug, Deserialize)]
-    struct SetModeParams {
-        session_id: String,
-        mode: String,
-    }
-
     let params: SetModeParams = match parse_params(req) {
         Ok(p) => p,
         Err(res) => return res,
@@ -1354,11 +1360,6 @@ pub(super) async fn handle_sessions_subscribe(
     _conn: &Arc<tokio::sync::RwLock<ProtocolConnection>>,
     cmd_tx: &mpsc::Sender<WsCommand>,
 ) -> WsResponse {
-    #[derive(Debug, Deserialize)]
-    struct SubscribeParams {
-        session_ids: Vec<String>,
-    }
-
     let params: SubscribeParams = match parse_params(req) {
         Ok(p) => p,
         Err(res) => return res,

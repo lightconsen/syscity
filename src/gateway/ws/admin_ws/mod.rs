@@ -16,7 +16,7 @@ mod approvals;
 mod audit;
 mod auth_profiles;
 mod cloud;
-mod computer;
+pub(crate) mod computer;
 mod cost;
 mod cron;
 mod debug;

@@ -2,6 +2,11 @@
 
 use super::*;
 
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub(crate) struct AgentGetParams {
+    agent_id: String,
+}
+
 /// Filter a list of agent ids to what the caller may see.
 ///
 /// Two gates, in order:
@@ -122,12 +127,7 @@ pub(super) async fn handle_agents_get(
     state: &Arc<GatewayState>,
     ctx: &RequestContext,
 ) -> WsResponse {
-    #[derive(Debug, Deserialize)]
-    struct GetParams {
-        agent_id: String,
-    }
-
-    let params: GetParams = match parse_params(req) {
+    let params: AgentGetParams = match parse_params(req) {
         Ok(p) => p,
         Err(res) => return res,
     };
