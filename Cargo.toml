@@ -241,7 +241,9 @@ sqlx = { version = "0.9", features = ["runtime-tokio", "tls-rustls", "sqlite-bun
 
 # Vector database
 pgvector = { version = "0.4", optional = true, features = ["sqlx"] }
-libsqlite3-sys = { version = "0.30.1", optional = true }
+# 0.39.x bundles SQLite 3.54.1, which clears RUSTSEC-2026-0459; reachable
+# since sqlx-sqlite 0.9.1 raised its upper bound to <0.41.0.
+libsqlite3-sys = { version = "0.39.1", optional = true }
 sqlite-vec = { version = "0.1", optional = true }
 
 # Embeddings (using API-based providers for now)
