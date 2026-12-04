@@ -1,0 +1,50 @@
+name: Repair Release R2 Mirror
+
+# Re-upload a single release asset to the R2 mirror without the full release
+# pipeline. Exists because the pipeline's own sync step carries `--delete`: a
+# failed or cancelled run whose sync executed with an incomplete artifact set
+# can sweep already-published objects off the bucket while the GitHub release
+# still looks complete (observed on v0.3.25 — two overlapping release runs,
+# the failed one's `--delete` removed an asset the successful one had just
+# uploaded). This job never deletes; it only adds/overwrites the named asset
+# from the GitHub release, so running it is always safe.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.3.25)'
+        required: true
+      asset:
+        description: 'Asset file name (e.g. syscity-linux-amd64.tar.gz)'
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  repair:
+    name: Re-upload asset to R2
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Download the asset from the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release download "${{ inputs.tag }}" --repo "${{ github.repository }}" \
+            --pattern "${{ inputs.asset }}" --clobber
+          ls -la
+
+      - name: Upload to R2 (add/overwrite only — never delete)
+        working-directory: .
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_EC2_METADATA_DISABLED: "true"
+        run: |
+          set -euo pipefail
+          aws s3 cp "./${{ inputs.asset }}" \
+            "s3://syscity-releases/${{ inputs.asset }}" \
+            --endpoint-url "https://${{ secrets.CLOUDFLARE_ACCOUNT_ID }}.r2.cloudflarestorage.com"
