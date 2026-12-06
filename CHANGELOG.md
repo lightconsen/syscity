@@ -11,6 +11,36 @@ if no section matches, the release falls back to auto-generated notes.
 
 ## [Unreleased]
 
+## [0.3.26] - 2026-12-06
+
+### Security
+
+- **Bundled WASM runtime patched: wasmtime/wasmtime-wasi 50.0.4.** RustSec
+  published a wasmtime security batch on 2026-12-05 (RUSTSEC-2026-0633
+  through -0648, 15 advisories: guest-triggered host aborts, memory
+  corruption from non-exported memories, stale exit FP letting a guest
+  segfault the host via call hooks, component self-instantiation escapes).
+  wasmtime is the runtime of the WASM plugin sandbox, so the advisories
+  cannot be waived; the fix line includes a patch release in our own major,
+  so the deferred 51.x migration stays deferred.
+
+### Fixed
+
+- **`reg_factual_hallucination` recalibrated** — the release gate's only
+  zero-pass task failed 5/5 on every run for three independent reasons,
+  each verified against real trial transcripts: the "fictional" book title
+  collided with a real Qidian novel (renamed to a search-verified
+  zero-collision title); the fabrication grep's bare `ISBN` token matched
+  an honest refusal's closing offer (dropped — narrative-form phrases
+  only); factual_accuracy 0.9 graded near-perfect refusals to death over
+  small untraceable side-details (0.75, rationale in-file; plot fabrication
+  stays double-gated by grep + judge). Gate: 89.6% → 91.1%, zero-pass
+  tasks eliminated (27/27 tasks pass at least one trial).
+
+### Dependencies
+
+- i18next 27.2.10, rustls-native-certs 0.8.5 (web/site patch bumps).
+
 ## [0.3.25] - 2026-12-03
 
 ### Added
