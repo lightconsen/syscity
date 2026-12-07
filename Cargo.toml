@@ -127,7 +127,7 @@ schemars = "1.2.3"
 chrono = { version = "0.4", features = ["serde"] }
 notify = "8.2"
 uuid = { version = "1.6", features = ["v4", "serde"] }
-dirs = "6.0"
+dirs = "7.0"
 
 # YAML support
 serde_norway = "0.9"
