@@ -1150,6 +1150,109 @@ impl ToolRegistry {
             .collect()
     }
 
+    /// Serialised size, in bytes, of the tool manifest a request would carry.
+    ///
+    /// This is the number the `docs/modules/tools.md` tripwire measures: once
+    /// it crosses 32 KiB (or 10% of the target window, whichever is smaller),
+    /// the request should degrade to an indexed surface. It is computed from
+    /// the *advertised* definitions only, so a tool hidden by a closed
+    /// capability group does not count — hiding it is exactly what keeps this
+    /// number down.
+    pub fn manifest_size_bytes(&self, context: &ToolContext) -> usize {
+        self.get_available(context)
+            .iter()
+            .map(|def| serde_json::to_string(def).map(|s| s.len()).unwrap_or(0))
+            .sum()
+    }
+
+    /// One line describing every tool this context would be offered, for the
+    /// `tool_search` catalogue.
+    ///
+    /// Deliberately name + description only, never the schema: the whole point
+    /// of the indexed surface is that the manifest left the context. The same
+    /// visibility filter as [`Self::get_available`] applies, so a tool that is
+    /// not advertised is not listed either — except that a tool *hidden behind
+    /// a closed capability group* is still listed by name with a hint to open
+    /// it, because `list_capabilities` is how it becomes visible.
+    pub fn catalogue(
+        &self,
+        context: &ToolContext,
+    ) -> Vec<crate::tools::tool_search::ToolCatalogueEntry> {
+        self.iter_tools(|name| !self.is_excluded(name, context))
+            .into_iter()
+            .filter(|(_, tool)| tool.is_available(context))
+            .map(|(name, tool)| {
+                let description = self.effective_description(&name, &tool);
+                crate::tools::tool_search::ToolCatalogueEntry { name, description }
+            })
+            .collect()
+    }
+
+    /// Rank the catalogue against a query and return the best `limit` matches.
+    ///
+    /// A simple, deterministic scorer: a tool whose name contains a query
+    /// token scores highest, then one whose description contains it; ties keep
+    /// registration order. No embeddings — the index is there to fit a
+    /// manifest, not to be a fuzzy semantic search, and a wrong "did you mean"
+    /// is worse than a plain substring match a model can reason about.
+    pub fn search_catalogue(
+        &self,
+        context: &ToolContext,
+        query: &str,
+        limit: usize,
+    ) -> Vec<crate::tools::tool_search::ToolCatalogueEntry> {
+        let tokens: Vec<String> = query
+            .split_whitespace()
+            .map(|t| t.to_lowercase())
+            .filter(|t| !t.is_empty())
+            .collect();
+        if tokens.is_empty() {
+            return Vec::new();
+        }
+        let mut scored: Vec<(u32, crate::tools::tool_search::ToolCatalogueEntry)> = self
+            .catalogue(context)
+            .into_iter()
+            .filter_map(|entry| {
+                let name = entry.name.to_lowercase();
+                let desc = entry.description.to_lowercase();
+                let mut score = 0;
+                for token in &tokens {
+                    if name.contains(token.as_str()) {
+                        score += 3;
+                    } else if desc.contains(token.as_str()) {
+                        score += 1;
+                    }
+                }
+                (score > 0).then_some((score, entry))
+            })
+            .collect();
+        // Stable: higher score first, then registration order (the sort is
+        // stable and the catalogue preserves order). `Reverse` because a
+        // higher score sorts first.
+        scored.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+        scored
+            .into_iter()
+            .take(limit)
+            .map(|(_, entry)| entry)
+            .collect()
+    }
+
+    /// The full definition for one tool, when it is available to `context`.
+    ///
+    /// `tool_describe` returns this so the model can inspect the schema of a
+    /// tool `tool_search` named before calling it. Visibility is re-checked
+    /// here, so a describe cannot leak a schema the advertisement withheld.
+    pub fn describe_for(&self, context: &ToolContext, name: &str) -> Option<FunctionDefinition> {
+        if self.is_excluded(name, context) {
+            return None;
+        }
+        self.iter_tools(|candidate| candidate == name)
+            .into_iter()
+            .next()
+            .filter(|(_, tool)| tool.is_available(context))
+            .map(|(name, tool)| self.definition_for(&name, &tool))
+    }
+
     /// Keep what this call is about to replace, while a checkpoint is open.
     ///
     /// Every execution path calls this. A checkpoint that covered only one of
@@ -1704,8 +1807,14 @@ impl ToolRegistry {
 
         // Execute the tool — clone args so the original remains for after-hooks
         let execution_result: Option<crate::Result<ToolExecutionResult>> = {
+            // A bridge tool is dispatched only on the indexed surface, which
+            // is where it was advertised. Off it, the model never saw the
+            // name, so running it would be a call to a tool it was never
+            // offered — treat it as unknown rather than execute.
+            let bridge_off_surface =
+                super::tool_search::is_bridge_tool(name) && !context.indexed_tools();
             // Try static tools first
-            if let Some(tool) = self.get(name) {
+            if let Some(tool) = self.get(name).filter(|_| !bridge_off_surface) {
                 let _t_exec = std::time::Instant::now();
                 let result = tool.execute(args.clone(), context).await;
                 info!("[Timing] tool.execute({}) returned in {:?}", name, _t_exec.elapsed());
@@ -2157,6 +2266,17 @@ impl ToolRegistry {
 
         self.checkpoint_before_write(&tool_name, &args, context)
             .await;
+
+        // A bridge tool is dispatched only on the indexed surface (see
+        // `execute`). Off it, the name was never advertised — refuse it here
+        // too rather than fall through to "unknown tool".
+        if super::tool_search::is_bridge_tool(&tool_name) && !context.indexed_tools() {
+            return Err(crate::error::SyscityError::Validation(format!(
+                "Tool '{}' exists only on the indexed tool surface, which is not active for \
+                 this turn",
+                tool_name
+            )));
+        }
 
         // Try static tools first
         if let Some(tool) = self.get(&tool_name) {

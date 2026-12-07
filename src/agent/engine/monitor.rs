@@ -66,6 +66,11 @@ impl Agent {
         };
 
         let provider = self.provider.clone();
+        // For the judge's model when `judge_model` is unset: the `judge` role
+        // lets a deployment pin a cheaper model without repeating it under
+        // every eval config. Resolved inside the task because the router's
+        // config lock is async.
+        let router = self.model_router.clone();
         let store = Arc::clone(store);
         let session_id = self
             .session_id
@@ -81,6 +86,17 @@ impl Agent {
             // so the verdict can ride along on the badcase row.
             if let Some((threshold, judge_model)) = deep_judge {
                 let mut critic = Critic::new(provider);
+                let judge_model = match judge_model {
+                    Some(model) => Some(model),
+                    None => match router.as_ref() {
+                        Some(router) => {
+                            router
+                                .role_model(crate::model_router::roles::ROLE_JUDGE)
+                                .await
+                        }
+                        None => None,
+                    },
+                };
                 if let Some(model) = judge_model {
                     critic = critic.with_model(model);
                 }

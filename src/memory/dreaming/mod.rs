@@ -250,9 +250,12 @@ mod tests {
 
     #[test]
     fn test_estimate_tokens() {
-        assert_eq!(estimate_tokens("hello"), 1);
+        // bytes/4 rounded up, floored at 1 for a non-empty string.
+        assert_eq!(estimate_tokens("hello"), 2);
         assert_eq!(estimate_tokens("this is a short sentence"), 6);
         assert_eq!(estimate_tokens(""), 1);
+        // An ideograph is about one token, not a quarter (it is three bytes).
+        assert_eq!(estimate_tokens("继续"), 2);
     }
 
     #[tokio::test]

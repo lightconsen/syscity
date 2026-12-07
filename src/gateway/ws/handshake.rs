@@ -333,6 +333,11 @@ const TITLE_GENERATION_MIN_WORDS: usize = 7;
 
 /// Generate a concise session title by asking an LLM to summarize the user's
 /// first message.
+///
+/// The word gate uses [`crate::utils::text::approx_word_count`], not
+/// `split_whitespace`: a Chinese first message has no spaces, so the old gate
+/// counted it as one "word" and every Chinese conversation got a truncated
+/// copy of its own first line as a title instead of a summary.
 pub(super) async fn generate_session_title(
     router: &crate::model_router::ModelRouter,
     message: &str,
@@ -342,7 +347,7 @@ pub(super) async fn generate_session_title(
         return Ok("New Session".to_string());
     }
     if trimmed.chars().count() < TITLE_GENERATION_MIN_CHARS
-        || trimmed.split_whitespace().count() < TITLE_GENERATION_MIN_WORDS
+        || crate::utils::text::approx_word_count(trimmed) < TITLE_GENERATION_MIN_WORDS
     {
         return Ok(fallback_session_name(trimmed));
     }
@@ -354,7 +359,12 @@ pub(super) async fn generate_session_title(
         ProviderMessage::user(prompt),
     ];
 
-    let response = router.complete("default", messages, None).await?;
+    // Title generation is a cheap, high-frequency side task: route it through
+    // the `session_title` role so a deployment can pin a small model instead
+    // of paying the default model's price for a six-word summary.
+    let response = router
+        .complete_for_role(crate::model_router::roles::ROLE_SESSION_TITLE, messages, None)
+        .await?;
     let title = response
         .message
         .content
@@ -376,14 +386,24 @@ pub(super) fn fallback_session_name(message: &str) -> String {
 }
 
 /// Trim and truncate a session title to keep it sidebar-friendly.
+///
+/// Truncation is by **characters**, not bytes. A byte slice at a fixed offset
+/// panics on any multibyte script — a Chinese title of fourteen characters is
+/// already past forty bytes — and the panic lives in a `tokio::spawn` on the
+/// chat path, so the visible failure was every Chinese conversation losing
+/// its title and a panic line on stderr.
 fn clean_session_title(name: &str) -> String {
+    const MAX_CHARS: usize = 40;
     let name = name.replace(['\n', '\r'], " ").trim().to_string();
-    if name.len() > 40 {
-        format!("{}...", &name[..40])
-    } else if name.is_empty() {
-        "New Session".to_string()
+    if name.is_empty() {
+        return "New Session".to_string();
+    }
+    let mut chars = name.chars();
+    let head: String = chars.by_ref().take(MAX_CHARS).collect();
+    if chars.next().is_some() {
+        format!("{head}...")
     } else {
-        name
+        head
     }
 }
 
@@ -835,6 +855,47 @@ mod tests {
         let name = fallback_session_name(&long);
         assert!(name.ends_with("..."));
         assert!(name.len() <= 43);
+    }
+
+    /// A Chinese first message must reach the LLM, not be short-circuited as a
+    /// one-word fragment.
+    ///
+    /// An unconfigured router cannot complete anything, so an `Err` proves the
+    /// LLM path was taken. Before the fix `split_whitespace().count()` was 1
+    /// for the whole sentence, the gate returned the fallback, and every
+    /// Chinese conversation was titled with a copy of its own first line.
+    #[tokio::test]
+    async fn a_long_chinese_message_takes_the_llm_path() {
+        let router = crate::model_router::ModelRouter::new(
+            crate::model_router::ModelRouterConfig::default(),
+        );
+        let message = "帮我把这个项目的配置迁移到新的数据库，并且补上回归测试和迁移文档";
+        assert!(
+            generate_session_title(&router, message).await.is_err(),
+            "a long Chinese message must reach the LLM, not the word-count fallback"
+        );
+    }
+
+    /// Truncating a title must never panic on a multibyte character.
+    ///
+    /// The old byte slice `&name[..40]` landed in the middle of a three-byte
+    /// character for any Chinese title over thirteen characters, and the panic
+    /// ran inside a spawned task, so the whole conversation silently lost its
+    /// title.
+    #[test]
+    fn a_long_chinese_title_truncates_on_a_char_boundary() {
+        let title = "这是一条相当长的中文会话标题用来测试截断不会在字符边界上崩溃".repeat(2);
+        let cleaned = clean_session_title(&title);
+        assert!(cleaned.ends_with("..."));
+        assert_eq!(cleaned.chars().count(), 40 + 3); // 40 chars + "..."
+    }
+
+    /// A twelve-character Chinese title is under forty *bytes* of content but
+    /// must not be truncated just because it is over forty bytes.
+    #[test]
+    fn a_short_chinese_title_is_left_whole() {
+        let title = "中文标题很短不应该被截断";
+        assert_eq!(clean_session_title(title), title);
     }
 
     #[tokio::test]

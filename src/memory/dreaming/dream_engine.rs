@@ -23,10 +23,11 @@ pub struct DreamEngine {
 
 /// Helper to estimate LLM token count from text.
 ///
-/// This is a fast heuristic approximation (characters / 4) when provider
-/// token usage metadata is unavailable.
+/// This is a fast heuristic approximation (shared with the context window's
+/// estimator) when provider token usage metadata is unavailable. A non-empty
+/// string is never reported as zero.
 pub(super) fn estimate_tokens(text: &str) -> u32 {
-    (text.chars().count() as u32 / 4).max(1)
+    (crate::utils::text::estimate_tokens(text) as u32).max(1)
 }
 
 /// Capture current system memory usage in megabytes.

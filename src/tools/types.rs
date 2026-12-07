@@ -328,6 +328,17 @@ pub struct ToolContext {
     /// the agent builds its tool context, so a delegated child inherits the
     /// parent's narrowing through the context it is handed.
     pub allowed_tools: Option<Arc<Vec<String>>>,
+    /// Whether this turn runs on the *indexed* tool surface
+    /// (`tool_search` / `tool_describe` / `tool_call`) rather than a flat
+    /// manifest.
+    ///
+    /// Set by the agent when the manifest crossed the tripwire in
+    /// [`crate::tools::tool_search::should_degrade`]. It gates two things:
+    /// the bridge tools are only advertised when it is set (so they never
+    /// appear beside a full manifest), and a `tool_call` on a bridge tool is
+    /// only permitted when it is set. `false` by default — every ordinary
+    /// deployment keeps the flat surface.
+    pub indexed_tools: bool,
     /// This agent's own narrowing of the gateway permission posture, when the
     /// deployment gave it one.
     ///
@@ -593,6 +604,18 @@ impl ToolContext {
             None => true,
             Some(allowed) => allowed.iter().any(|t| t == name),
         }
+    }
+
+    /// Whether the indexed tool surface is in use (see
+    /// [`ToolContext::indexed_tools`]).
+    pub fn indexed_tools(&self) -> bool {
+        self.indexed_tools
+    }
+
+    /// Turn on the indexed tool surface for this context.
+    pub fn with_indexed_tools(mut self, enabled: bool) -> Self {
+        self.indexed_tools = enabled;
+        self
     }
 
     /// Set the owning agent's own workspace (see [`ToolSandbox::agent_workspace`]).

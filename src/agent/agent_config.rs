@@ -15,11 +15,14 @@ pub struct AgentConfig {
     /// How many calls of one assistant message's tool batch are executed.
     ///
     /// A model may propose more calls in one message than the engine will act
-    /// on; the rest of the batch is dropped, not deferred, and the model is
-    /// told which calls did not run. This is a per-round breadth cap, not a
-    /// limit on how many calls run at once — concurrency inside a round is the
-    /// tools' decision (see `ToolCapabilities::may_run_concurrently`) and the
-    /// loop's to schedule.
+    /// on. The first `max_tools_per_round` are acted on; every later call gets
+    /// a synthetic `[Not executed — re-propose next round]` result so the model
+    /// is told by name which calls did not run and can ask for them again. (It
+    /// used to be a bare `.take()`: the extra calls vanished from the batch
+    /// with no result at all, so the model had no way to know they were
+    /// dropped.) This is a per-round breadth cap, not a limit on how many calls
+    /// run at once — concurrency inside a round is the tools' decision (see
+    /// `ToolCapabilities::may_run_concurrently`) and the loop's to schedule.
     pub max_tools_per_round: usize,
     /// Default temperature for completions
     pub temperature: f32,

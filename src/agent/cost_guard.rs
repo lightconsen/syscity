@@ -205,6 +205,51 @@ impl CostGuard {
         }
     }
 
+    /// Record one provider call, pricing the prompt cache correctly.
+    ///
+    /// [`Self::record_usage`] and [`Self::record_usage_for`] take raw token
+    /// counts, which cannot tell a fresh token from a cache read (0.1×) or a
+    /// cache write (1.25×) — so a cached conversation was being charged as if
+    /// every input token were fresh, and the saving the cache exists for never
+    /// reached the budget guard. This carries the whole [`Usage`], weighting
+    /// the cache tokens before price is applied.
+    pub fn record_usage_details(
+        &self,
+        agent_id: Option<&str>,
+        usage: &crate::providers::Usage,
+        model: &str,
+    ) {
+        self.maybe_reset();
+
+        let (input_cpm, output_cpm) = Self::pricing_for_model(model);
+        let cost_cents = ((usage.billed_input_tokens() * input_cpm as f64)
+            + (usage.completion_tokens as f64 * output_cpm as f64))
+            / 1_000_000.0;
+        let cost_cents = cost_cents as u64;
+
+        let new_daily = self.daily_cents.fetch_add(cost_cents, Ordering::AcqRel) + cost_cents;
+        let new_hourly = self.hourly_actions.fetch_add(1, Ordering::AcqRel) + 1;
+
+        let daily_exceeded = self.daily_limit_cents > 0 && new_daily >= self.daily_limit_cents;
+        let hourly_exceeded =
+            self.hourly_action_limit > 0 && new_hourly >= self.hourly_action_limit;
+
+        if daily_exceeded || hourly_exceeded {
+            self.budget_exceeded.store(true, Ordering::Release);
+            tracing::warn!(
+                daily_cents = new_daily,
+                daily_limit = self.daily_limit_cents,
+                hourly_actions = new_hourly,
+                hourly_limit = self.hourly_action_limit,
+                "CostGuard: budget limit reached"
+            );
+        }
+
+        if let Some(agent_id) = agent_id.filter(|id| !id.is_empty()) {
+            self.charge_agent(agent_id, cost_cents);
+        }
+    }
+
     /// Add one call's cost to an agent's own counters, creating them lazily.
     fn charge_agent(&self, agent_id: &str, cost_cents: u64) {
         // Read path first: an agent that has already spent is the common case

@@ -27,8 +27,8 @@ impl PromptSection {
     /// Create a new prompt section
     pub fn new(name: impl Into<String>, content: impl Into<String>) -> Self {
         let content = content.into();
-        // Rough token estimate: ~4 chars per token
-        let token_estimate = content.len() / 4;
+        // Shared heuristic: bytes/4 for Latin, per-character for CJK.
+        let token_estimate = crate::utils::text::estimate_tokens(&content);
 
         Self {
             name: name.into(),
@@ -476,46 +476,13 @@ fn count_matches(text: &str, needles: &[&str]) -> i32 {
     needles.iter().filter(|n| text.contains(*n)).count() as i32
 }
 
-/// True for scripts that are written without spaces between words.
-///
-/// The distinction matters to [`approx_word_count`] and nowhere else here: the
-/// keyword lists in [`PromptContext::detect_task_type`] are English, so a
-/// non-English message scores zero on every category and the only thing left
-/// deciding its `TaskType` is the length test.
-fn is_unspaced_script(ch: char) -> bool {
-    matches!(ch as u32,
-        0x3040..=0x30FF     // hiragana, katakana
-        | 0x3400..=0x4DBF   // CJK unified ideographs extension A
-        | 0x4E00..=0x9FFF   // CJK unified ideographs
-        | 0xF900..=0xFAFF   // CJK compatibility ideographs
-        | 0xAC00..=0xD7AF   // hangul syllables
-    )
-}
-
 /// Approximate word count that does not collapse a spaceless script to one.
 ///
-/// `split_whitespace().count()` reports 1 for a whole Chinese sentence, which
-/// the follow-up heuristic read as "very short message" — so a long, concrete
-/// Chinese request was classified as a follow-up to something else. Unspaced
-/// scripts are counted per character (a character is roughly a word), and
-/// everything else per run of alphanumerics.
+/// Delegates to [`crate::utils::text::approx_word_count`] — the same count the
+/// session-title gate uses, so a long Chinese request is neither misfiled as a
+/// follow-up here nor titled as a one-word fragment there.
 fn approx_word_count(text: &str) -> usize {
-    let mut words = 0;
-    let mut in_word = false;
-    for ch in text.chars() {
-        if is_unspaced_script(ch) {
-            words += 1;
-            in_word = false;
-        } else if ch.is_alphanumeric() {
-            if !in_word {
-                words += 1;
-                in_word = true;
-            }
-        } else {
-            in_word = false;
-        }
-    }
-    words
+    crate::utils::text::approx_word_count(text)
 }
 
 /// Dynamic prompt builder
@@ -534,7 +501,7 @@ impl PromptBuilder {
     /// Create a new prompt builder
     pub fn new(base_prompt: impl Into<String>) -> Self {
         let base = base_prompt.into();
-        let base_tokens = base.len() / 4;
+        let base_tokens = crate::utils::text::estimate_tokens(&base);
 
         Self {
             base_prompt: base,

@@ -60,6 +60,7 @@ fn tool_context(conversation: &str) -> ToolContext {
         allowed_tools: None,
         // Nor by a per-agent permission posture.
         agent_permissions: None,
+        indexed_tools: false,
     }
 }
 

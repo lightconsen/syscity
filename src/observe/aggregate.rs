@@ -195,6 +195,10 @@ pub fn compute_stats(records: &[TurnRecord]) -> Stats {
     }
     stats.avg_rounds = total_rounds as f64 / records.len() as f64;
     stats.avg_tools = total_tools as f64 / records.len() as f64;
+    // Denominator is the *whole* context the model read. `prompt_tokens`
+    // already includes the cached portion (both providers report it that way),
+    // so this is `cache_read / whole`; dividing by a fresh-only count made the
+    // rate exceed 1 on cached conversations.
     if stats.prompt_tokens > 0 {
         stats.cache_hit_rate = Some(stats.cache_read_tokens as f64 / stats.prompt_tokens as f64);
     }

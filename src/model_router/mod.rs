@@ -25,6 +25,7 @@ pub mod oauth_credential;
 pub mod oauth_flow;
 pub mod pkce;
 pub mod provider_oauth;
+pub mod roles;
 pub mod router;
 pub mod usage_fetcher;
 pub mod usage_formatter;

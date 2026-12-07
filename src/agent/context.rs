@@ -168,15 +168,18 @@ impl Context {
                 .position(|m| m.role == crate::providers::Role::User)
             {
                 let removed = self.messages.remove(oldest_user);
-                self.token_count = self.token_count.saturating_sub(removed.content.len() / 4);
+                self.token_count = self
+                    .token_count
+                    .saturating_sub(crate::utils::text::estimate_tokens(&removed.content));
 
                 // Also remove the assistant reply that follows (if present).
                 if oldest_user < self.messages.len() {
                     let next = &self.messages[oldest_user];
                     if next.role == crate::providers::Role::Assistant {
                         let removed = self.messages.remove(oldest_user);
-                        self.token_count =
-                            self.token_count.saturating_sub(removed.content.len() / 4);
+                        self.token_count = self
+                            .token_count
+                            .saturating_sub(crate::utils::text::estimate_tokens(&removed.content));
                     }
                 }
             } else {
@@ -391,8 +394,9 @@ impl Context {
 
     /// Add a message to the context
     pub fn add_message(&mut self, message: Message) {
-        // Estimate tokens (rough approximation: 4 chars per token)
-        let estimated_tokens = message.content.len() / 4;
+        // One shared heuristic: bytes/4 for Latin scripts, one token per
+        // character for CJK/Hangul (see `utils::text`).
+        let estimated_tokens = crate::utils::text::estimate_tokens(&message.content);
         self.token_count += estimated_tokens;
         self.messages.push(message);
         self.last_accessed = SystemTime::now();
@@ -416,7 +420,7 @@ impl Context {
             return;
         }
         for msg in &messages {
-            self.token_count += msg.content.len() / 4;
+            self.token_count += crate::utils::text::estimate_tokens(&msg.content);
         }
         self.messages.extend(messages);
         self.last_accessed = SystemTime::now();
@@ -448,7 +452,7 @@ impl Context {
     /// Get the approximate token count
     pub fn token_count(&self) -> usize {
         // Include system prompt
-        self.token_count + (self.system_prompt.len() / 4)
+        self.token_count + crate::utils::text::estimate_tokens(&self.system_prompt)
     }
 
     /// Get the maximum tokens allowed
@@ -480,11 +484,15 @@ impl Context {
             if let Some((start, count)) = self.find_prunable_tool_group(&pending_tool_call_ids) {
                 for _ in 0..count {
                     let removed = self.messages.remove(start);
-                    self.token_count = self.token_count.saturating_sub(removed.content.len() / 4);
+                    self.token_count = self
+                        .token_count
+                        .saturating_sub(crate::utils::text::estimate_tokens(&removed.content));
                 }
             } else if let Some(index) = self.find_prunable_message(&pending_tool_call_ids) {
                 let removed = self.messages.remove(index);
-                self.token_count = self.token_count.saturating_sub(removed.content.len() / 4);
+                self.token_count = self
+                    .token_count
+                    .saturating_sub(crate::utils::text::estimate_tokens(&removed.content));
             } else {
                 // Can't prune anything safely, break to avoid infinite loop
                 break;
@@ -614,7 +622,11 @@ impl Context {
 
     /// Recalculate token count from scratch
     fn recalculate_tokens(&mut self) {
-        self.token_count = self.messages.iter().map(|m| m.content.len() / 4).sum();
+        self.token_count = self
+            .messages
+            .iter()
+            .map(|m| crate::utils::text::estimate_tokens(&m.content))
+            .sum();
     }
 
     /// Get the last message
