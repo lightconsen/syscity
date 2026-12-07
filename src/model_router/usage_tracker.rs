@@ -301,7 +301,10 @@ impl ProviderUsageTracker {
             .map(|p| (p.input_cpm, p.output_cpm))
             .unwrap_or_else(|| Self::default_price_for_model(&model_lower));
 
-        let input_cost = usage.prompt_tokens as f64 * input_cpm / 1_000_000.0;
+        // `prompt_tokens` is the whole context; cache hits and writes bill at a
+        // different rate, so the cost must be weighted rather than charged as
+        // fresh input.
+        let input_cost = usage.billed_input_tokens() * input_cpm / 1_000_000.0;
         let output_cost = usage.completion_tokens as f64 * output_cpm / 1_000_000.0;
         input_cost + output_cost
     }

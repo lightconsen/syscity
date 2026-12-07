@@ -78,6 +78,12 @@ pub struct GatewayConfig {
     /// default.
     #[serde(default)]
     pub agent_models: HashMap<String, String>,
+    /// Per-role auxiliary model IDs (role -> concrete model ID), e.g.
+    /// `session_title = "claude-haiku-5-5"`. The role names are the constants
+    /// in [`crate::model_router::roles`]. A role with no entry uses `model`,
+    /// so an unconfigured deployment is unchanged.
+    #[serde(default)]
+    pub model_roles: HashMap<String, String>,
     /// Per-agent parameter overrides (agent_id -> overrides). A named agent's
     /// effective runtime config is its personality-derived base config with
     /// these fields layered on top. The default agent has no entry — it is
@@ -2049,6 +2055,7 @@ impl Default for GatewayConfig {
             model: default_model(),
             model_provider: default_model_provider(),
             agent_models: HashMap::new(),
+            model_roles: HashMap::new(),
             agent_overrides: HashMap::new(),
             mcp: McpSettings::default(),
             cost_guard: CostGuardConfig::default(),
@@ -2984,6 +2991,25 @@ shared_token = "abc"
         assert!(!parsed.security.auth_required);
         assert_eq!(parsed.host, "127.0.0.1");
         assert_eq!(parsed.port, 18080);
+    }
+
+    /// `[model_roles]` parses into `model_roles`, and an absent table leaves
+    /// the map empty (every role then falls back to the default model).
+    #[test]
+    fn model_roles_parse_and_default_to_empty() {
+        let parsed: GatewayConfig = toml::from_str(
+            "[model_roles]\nsession_title = \"claude-haiku-5-5\"\ncompaction = \"claude-haiku-5-5\"\n",
+        )
+        .expect("parse [model_roles]");
+        assert_eq!(
+            parsed.model_roles.get("session_title").map(String::as_str),
+            Some("claude-haiku-5-5")
+        );
+        assert_eq!(parsed.model_roles.len(), 2);
+
+        // Absent table → empty map, so role lookup falls back to the default.
+        let default: GatewayConfig = toml::from_str("port = 18080\n").unwrap_or_default();
+        assert!(default.model_roles.is_empty());
     }
 
     /// `[security] fence_namespaces` parses all three postures, defaults to

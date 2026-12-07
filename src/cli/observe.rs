@@ -241,6 +241,9 @@ fn stats_from_rows(rows: &MetricRows) -> Stats {
         entry.3 += c.completion_tokens as u64;
     }
     if stats.prompt_tokens > 0 {
+        // `prompt_tokens` is the whole context the model read, cached portion
+        // included: a ratio over it cannot exceed 1, and dividing by a
+        // fresh-only count was reading as >100% hit rate on Anthropic calls.
         stats.cache_hit_rate = Some(stats.cache_read_tokens as f64 / stats.prompt_tokens as f64);
     }
 

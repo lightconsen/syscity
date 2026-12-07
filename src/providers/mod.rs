@@ -344,6 +344,27 @@ pub struct Usage {
     pub x_credit_balance: Option<i64>,
 }
 
+impl Usage {
+    /// Input tokens weighted for what the prompt cache actually bills.
+    ///
+    /// Both providers report `prompt_tokens` as the *whole* context the model
+    /// read (fresh + cached). But a cached token is not billed like a fresh
+    /// one: Anthropic bills a cache read at 0.1× and a cache write at 1.25×
+    /// the input rate. Pricing every `prompt_tokens` at the full input price —
+    /// which every cost estimate used to do — understated the 1.25× write and
+    /// ignored the 0.1× read entirely.
+    ///
+    /// `prompt_tokens` already includes `cache_read_tokens` and
+    /// `cache_creation_tokens` (see the Anthropic provider), so the fresh
+    /// portion is the remainder.
+    pub fn billed_input_tokens(&self) -> f64 {
+        let read = self.cache_read_tokens as f64;
+        let written = self.cache_creation_tokens as f64;
+        let fresh = (self.prompt_tokens as f64 - read - written).max(0.0);
+        fresh + read * 0.1 + written * 1.25
+    }
+}
+
 /// A request for text completion
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompletionRequest {
@@ -556,8 +577,13 @@ pub trait Provider: Send + Sync {
 
     /// Count tokens in messages (approximate if not provided by API)
     fn count_tokens(&self, messages: &[Message]) -> usize {
-        // Simple approximation: 4 chars per token on average
-        messages.iter().map(|m| m.content.len() / 4).sum()
+        // Shared heuristic: bytes/4 for Latin scripts, one token per character
+        // for CJK/Hangul — the same estimator the context window uses, so the
+        // two cannot disagree about whether a Chinese conversation fits.
+        messages
+            .iter()
+            .map(|m| crate::utils::text::estimate_tokens(&m.content))
+            .sum()
     }
 
     /// Generate or transcribe media — an image, speech, a transcript, a video.
@@ -1074,6 +1100,26 @@ mod tests {
     }
 
     #[test]
+    fn billed_input_weights_cache_reads_and_writes_separately() {
+        // 100 fresh + 200 cached-read + 40 written, prompt_tokens includes all.
+        let u = Usage {
+            prompt_tokens: 340,
+            cache_read_tokens: 200,
+            cache_creation_tokens: 40,
+            ..Usage::default()
+        };
+        // fresh 100 + read 200*0.1 + write 40*1.25 = 100 + 20 + 50 = 170.
+        assert!((u.billed_input_tokens() - 170.0).abs() < 1e-9);
+
+        // No cache tokens: the whole prompt is billed at the fresh rate.
+        let plain = Usage {
+            prompt_tokens: 100,
+            ..Usage::default()
+        };
+        assert!((plain.billed_input_tokens() - 100.0).abs() < 1e-9);
+    }
+
+    #[test]
     fn test_completion_request_default() {
         let req = CompletionRequest::default();
         assert!(req.messages.is_empty());
@@ -1207,7 +1253,8 @@ mod tests {
             Message::user("Hello there"),
         ];
         let tokens = provider.count_tokens(&msgs);
-        // count_tokens sums per-message: 15/4 + 11/4 = 3 + 2 = 5
-        assert_eq!(tokens, 5);
+        // count_tokens sums per-message, rounding up: ceil(15/4) + ceil(11/4)
+        // = 4 + 3 = 7.
+        assert_eq!(tokens, 7);
     }
 }

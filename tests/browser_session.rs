@@ -48,6 +48,7 @@ fn tool_context() -> ToolContext {
         // Not narrowed: these tests exercise the browser tools themselves.
         allowed_tools: None,
         agent_permissions: None,
+        indexed_tools: false,
     }
 }
 

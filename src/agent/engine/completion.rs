@@ -102,6 +102,74 @@ const MARKUP_NUDGE: &str = "你的上一条回复只包含未解析的工具调�
 Your previous reply contained only unparsed tool-call markup text, not an answer. Do not try to call tools again: give your final answer to the user directly based on the tool results you already have.";
 
 impl Agent {
+    /// Whether this agent's tool manifest has crossed the indexed-surface
+    /// tripwire (`docs/modules/tools.md`).
+    ///
+    /// One decision point, asked both by the advertisement (what to send) and
+    /// by the execution path (whether `tool_call` may dispatch the bridge).
+    /// Computed from the flat manifest the *advertisement* would carry, so the
+    /// two cannot disagree — a turn whose bridge was advertised is exactly a
+    /// turn where `indexed_tools` is set on the execution context.
+    pub(crate) fn indexed_surface_active(&self) -> bool {
+        let context = self.build_tool_context("", "", None);
+        let manifest_bytes: usize = self
+            .tools
+            .get_available(&context)
+            .iter()
+            .map(|def| serde_json::to_string(def).map(|s| s.len()).unwrap_or(0))
+            .sum();
+        crate::tools::tool_search::should_degrade(manifest_bytes, self.provider.max_context())
+    }
+
+    /// The tools to advertise this request: the full manifest, or the indexed
+    /// surface when that manifest has crossed the tripwire.
+    ///
+    /// Below the threshold (`docs/modules/tools.md`: 32 KiB or 10% of the
+    /// model's window) the ordinary per-request exclusion filter decides, as
+    /// before. Above it, advertising every schema is what makes the request
+    /// expensive, so the model is offered `tool_search` / `tool_describe` /
+    /// `tool_call` plus nothing else — a few hundred bytes instead of the
+    /// manifest. The bridge runs the named tool through the same registry gate
+    /// as a direct call, so this changes *visibility*, never permission.
+    pub(crate) fn preferred_tool_definitions(
+        &self,
+        tool_context: &crate::tools::ToolContext,
+    ) -> Vec<crate::providers::FunctionDefinition> {
+        let flat = self.tools.get_available(tool_context);
+        let manifest_bytes: usize = flat
+            .iter()
+            .map(|def| serde_json::to_string(def).map(|s| s.len()).unwrap_or(0))
+            .sum();
+        let window = self.provider.max_context();
+        if !crate::tools::tool_search::should_degrade(manifest_bytes, window) {
+            return flat;
+        }
+
+        tracing::info!(
+            manifest_bytes,
+            window,
+            tools = flat.len(),
+            "tool manifest over the indexed-surface threshold — advertising \
+             tool_search/tool_describe/tool_call instead"
+        );
+
+        // The bridge tools' `is_available` reads `indexed_tools`, so a context
+        // carrying it is the one on which they are advertised *and* on which
+        // the registry will let `tool_call` dispatch. The bridge is built from
+        // the same live registry, so the catalogue it searches is exactly the
+        // manifest that is being withheld here.
+        let indexed_context = tool_context.clone().with_indexed_tools(true);
+        crate::tools::tool_search::bridge_tools(self.tools.clone())
+            .into_iter()
+            .filter(|tool| tool.is_available(&indexed_context))
+            .map(|tool| crate::providers::FunctionDefinition {
+                name: tool.name().to_string(),
+                description: tool.description().to_string(),
+                parameters: tool.parameters_schema(),
+            })
+            .collect()
+    }
+
     /// Resolve the effective model id for a conversation, using the same
     /// precedence as the send path: per-session binding > temporary override >
     /// agent default > provider default.
@@ -232,7 +300,7 @@ impl Agent {
         } else {
             let tool_context =
                 self.build_tool_context(user_id, context.id(), context.delegation().cloned());
-            let tool_defs = self.tools.get_available(&tool_context);
+            let tool_defs = self.preferred_tool_definitions(&tool_context);
             let has_tools = !tool_defs.is_empty();
             // Convert FunctionDefinition to ToolDefinition. Kept owned so the
             // request can be re-armed after a compaction retry below.
@@ -354,12 +422,13 @@ impl Agent {
 
         // Record token usage in cost guard — against this agent's own share as
         // well as the gateway's, so the per-agent limit has something to read.
+        // The whole `Usage` goes in, not two counts, because the prompt cache
+        // bills a hit (0.1×) and a write (1.25×) differently from fresh input.
         if let Some(ref guard) = self.cost_guard {
             if let Some(ref usage) = response.usage {
-                guard.record_usage_for(
-                    &self.agent_id,
-                    usage.prompt_tokens as u64,
-                    usage.completion_tokens as u64,
+                guard.record_usage_details(
+                    Some(self.agent_id.as_str()),
+                    usage,
                     response.model.as_str(),
                 );
             }
@@ -502,7 +571,20 @@ impl Agent {
         collector: Option<&mut TurnMetricsCollector>,
     ) {
         let tokens_before = context.token_count();
-        if let Some(ref compaction_model) = cfg.compaction_model {
+        // Which model summarises: the agent's explicit `compaction_model` first,
+        // then the router's `compaction` role. Only a named model turns on the
+        // LLM round — an unconfigured deployment keeps the free heuristic path,
+        // so nothing starts spending a model call it did not ask for.
+        let compaction_model = match (&cfg.compaction_model, &self.model_router) {
+            (Some(model), _) => Some(model.clone()),
+            (None, Some(router)) => {
+                router
+                    .role_model(crate::model_router::roles::ROLE_COMPACTION)
+                    .await
+            }
+            (None, None) => None,
+        };
+        if let Some(compaction_model) = compaction_model {
             // LLM-assisted compaction: produce a high-quality summary.
             let compressor =
                 crate::agent::compressor::ContextCompressor::new(cfg.max_context_tokens);
@@ -654,7 +736,7 @@ impl Agent {
         } else {
             let tool_context =
                 self.build_tool_context(user_id, context.id(), context.delegation().cloned());
-            let tool_defs = self.tools.get_available(&tool_context);
+            let tool_defs = self.preferred_tool_definitions(&tool_context);
             let has_tools = !tool_defs.is_empty();
             // Convert FunctionDefinition to ToolDefinition. Kept owned so the
             // request can be re-armed after a compaction retry below.
@@ -988,22 +1070,32 @@ impl Agent {
             finish_reason,
         };
 
-        // Record token usage in cost guard (approximate from accumulated text if no
-        // usage provided)
+        // Record token usage in cost guard. Prefer the provider's own counts —
+        // they are the only source that knows which tokens were cache reads or
+        // writes. Only when the provider reported nothing do we fall back to
+        // the local estimate, which cannot.
         if let Some(ref guard) = self.cost_guard {
-            let prompt_tokens = context
-                .to_messages()
-                .iter()
-                .map(|m| m.content.len() / 4)
-                .sum::<usize>() as u64;
-            let completion_tokens =
-                (accumulated_text.len() + accumulated_reasoning.len()) as u64 / 4;
-            guard.record_usage_for(
-                &self.agent_id,
-                prompt_tokens,
-                completion_tokens,
-                response.model.as_str(),
-            );
+            if let Some(ref usage) = response.usage {
+                guard.record_usage_details(
+                    Some(self.agent_id.as_str()),
+                    usage,
+                    response.model.as_str(),
+                );
+            } else {
+                let prompt_tokens = context
+                    .to_messages()
+                    .iter()
+                    .map(|m| crate::utils::text::estimate_tokens(&m.content) as u64)
+                    .sum::<u64>();
+                let completion_tokens = crate::utils::text::estimate_tokens(&accumulated_text)
+                    + crate::utils::text::estimate_tokens(&accumulated_reasoning);
+                guard.record_usage_for(
+                    &self.agent_id,
+                    prompt_tokens,
+                    completion_tokens as u64,
+                    response.model.as_str(),
+                );
+            }
         }
 
         // Report the round's usage to progress subscribers (the gateway turns

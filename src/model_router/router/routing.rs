@@ -52,6 +52,41 @@ impl ModelRouter {
         Ok(self.complete_with_route(model_id, messages, tools).await?.0)
     }
 
+    /// Complete a request for a named *role* (session title, compaction, ...).
+    ///
+    /// Resolves the role to its configured model and falls back to the router's
+    /// default model when the role is unset. This is the one entry point the
+    /// side calls should use so a deployment can pin a cheap model for each
+    /// without touching the turn loop.
+    pub async fn complete_for_role(
+        &self,
+        role: &str,
+        messages: Vec<Message>,
+        tools: Option<Vec<ToolDefinition>>,
+    ) -> crate::Result<CompletionResponse> {
+        let model = {
+            let config = self.config.read().await;
+            config.model_for_role(role).to_string()
+        };
+        self.complete(&model, messages, tools).await
+    }
+
+    /// The model explicitly configured for `role`, or `None` when the role is
+    /// unset.
+    ///
+    /// Distinct from [`ModelRouterConfig::model_for_role`], which falls back
+    /// to the default: a caller that must not turn on an LLM round unless the
+    /// operator asked for one (context compaction, which is heuristic when no
+    /// model is named) needs to tell "configured to X" from "defaulted".
+    pub async fn role_model(&self, role: &str) -> Option<String> {
+        let config = self.config.read().await;
+        config
+            .role_models
+            .get(role)
+            .filter(|m| !m.is_empty())
+            .cloned()
+    }
+
     /// Complete a request with caller-supplied sampling parameters.
     ///
     /// Used by the OpenAI-compatible route, where `temperature` is part of the

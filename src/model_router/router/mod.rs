@@ -639,6 +639,45 @@ mod tests {
         assert_eq!(spend, 0.0);
     }
 
+    /// An unset role resolves to `None` and the request falls through to the
+    /// default model; a configured role names its own model.
+    #[tokio::test]
+    async fn role_model_tells_unset_from_configured() {
+        let router = ModelRouter::new(ModelRouterConfig {
+            default_model: "big-default".to_string(),
+            ..Default::default()
+        });
+        assert_eq!(
+            router
+                .role_model(crate::model_router::roles::ROLE_SESSION_TITLE)
+                .await,
+            None,
+            "an unset role has no explicit model"
+        );
+
+        let mut config = ModelRouterConfig {
+            default_model: "big-default".to_string(),
+            ..Default::default()
+        };
+        config.role_models.insert(
+            crate::model_router::roles::ROLE_SESSION_TITLE.to_string(),
+            "small-haiku".to_string(),
+        );
+        let router = ModelRouter::new(config);
+        assert_eq!(
+            router
+                .role_model(crate::model_router::roles::ROLE_SESSION_TITLE)
+                .await,
+            Some("small-haiku".to_string())
+        );
+        // And the fallback-for-serving accessor prefers it over the default.
+        assert!(router
+            .router_config()
+            .await
+            .role_models
+            .contains_key(crate::model_router::roles::ROLE_SESSION_TITLE));
+    }
+
     #[tokio::test]
     async fn cost_aware_config_default_routing_rules() {
         let config = CostAwareConfig::default();

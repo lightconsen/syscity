@@ -144,11 +144,29 @@ struct AnthropicUsage {
 }
 
 impl AnthropicUsage {
+    /// Anything that reached the model's context this request: fresh input,
+    /// plus whatever was served from or written to the prompt cache.
+    ///
+    /// Anthropic's `input_tokens` **excludes** the cache fields — a request
+    /// with a 10 000-token cached prefix and a 100-token new turn reports
+    /// `input_tokens: 100`. Reporting that as `prompt_tokens` (as this used to)
+    /// made the cache-hit-rate formula `cache_read / prompt` exceed 1 and left
+    /// the cache-write cost out of every budget calculation. The cost is not
+    /// uniform (a cache read bills at 0.1×, a write at 1.25×), so callers that
+    /// need a dollar figure read the two cache fields themselves; this is the
+    /// *token* total the context window sees.
+    fn total_input_tokens(&self) -> u32 {
+        self.input_tokens
+            .saturating_add(self.cache_creation_input_tokens.unwrap_or(0))
+            .saturating_add(self.cache_read_input_tokens.unwrap_or(0))
+    }
+
     fn to_usage(&self) -> Usage {
+        let input = self.total_input_tokens();
         Usage {
-            prompt_tokens: self.input_tokens,
+            prompt_tokens: input,
             completion_tokens: self.output_tokens,
-            total_tokens: self.input_tokens + self.output_tokens,
+            total_tokens: input.saturating_add(self.output_tokens),
             cache_read_tokens: self.cache_read_input_tokens.unwrap_or(0),
             cache_creation_tokens: self.cache_creation_input_tokens.unwrap_or(0),
             x_credits_used: None,
@@ -256,10 +274,15 @@ impl UsageAccum {
 
     fn to_usage(&self) -> Option<Usage> {
         let input = self.input_tokens?;
+        // Same total as the non-streaming path: `input_tokens` excludes the
+        // cache fields, so the context window's own count is the sum.
+        let total_input = input
+            .saturating_add(self.cache_creation_input_tokens.unwrap_or(0))
+            .saturating_add(self.cache_read_input_tokens.unwrap_or(0));
         Some(Usage {
-            prompt_tokens: input,
+            prompt_tokens: total_input,
             completion_tokens: self.output_tokens.unwrap_or(0),
-            total_tokens: input + self.output_tokens.unwrap_or(0),
+            total_tokens: total_input.saturating_add(self.output_tokens.unwrap_or(0)),
             cache_read_tokens: self.cache_read_input_tokens.unwrap_or(0),
             cache_creation_tokens: self.cache_creation_input_tokens.unwrap_or(0),
             x_credits_used: None,
@@ -1229,9 +1252,11 @@ data: {\"type\":\"message_stop\"}\n\n";
         let chunks = AnthropicProvider::parse_sse_events(sse, &mut accum);
         let done = chunks.iter().find(|c| c.is_done).unwrap();
         let usage = done.usage.expect("message_stop should carry usage");
-        assert_eq!(usage.prompt_tokens, 100);
+        // Anthropic's `input_tokens` excludes the cache fields; the context
+        // window saw 100 fresh + 60 read + 10 written = 170 input tokens.
+        assert_eq!(usage.prompt_tokens, 170);
         assert_eq!(usage.completion_tokens, 20);
-        assert_eq!(usage.total_tokens, 120);
+        assert_eq!(usage.total_tokens, 190);
         assert_eq!(usage.cache_read_tokens, 60);
         assert_eq!(usage.cache_creation_tokens, 10);
     }
@@ -1250,8 +1275,22 @@ data: {\"type\":\"message_stop\"}\n\n";
         );
         let done = chunks.iter().find(|c| c.is_done).unwrap();
         let usage = done.usage.unwrap();
-        assert_eq!(usage.prompt_tokens, 42);
+        assert_eq!(usage.prompt_tokens, 84);
         assert_eq!(usage.completion_tokens, 7);
         assert_eq!(usage.cache_read_tokens, 42);
+    }
+
+    /// The non-streaming path carries the same corrected total.
+    #[test]
+    fn non_streaming_usage_sums_cache_tokens_into_the_prompt() {
+        let usage = AnthropicUsage {
+            input_tokens: 100,
+            output_tokens: 20,
+            cache_creation_input_tokens: Some(10),
+            cache_read_input_tokens: Some(60),
+        }
+        .to_usage();
+        assert_eq!(usage.prompt_tokens, 170);
+        assert_eq!(usage.total_tokens, 190);
     }
 }

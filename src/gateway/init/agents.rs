@@ -61,6 +61,7 @@ pub async fn init_model_router(
     // The default model is a concrete model ID owned by a provider.
     let model_router_config = ModelRouterConfig {
         default_model: config.model.clone(),
+        role_models: config.model_roles.clone(),
         ..Default::default()
     };
 

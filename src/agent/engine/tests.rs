@@ -1334,6 +1334,89 @@ impl crate::tools::Tool for CountingTool {
     }
 }
 
+// ── indexed tool surface (tool_search / tool_describe / tool_call) ──
+
+/// A tool with a deliberately fat schema, so a handful of registrations push
+/// the manifest over the tripwire.
+struct FatTool {
+    name: String,
+}
+
+#[async_trait::async_trait]
+impl crate::tools::Tool for FatTool {
+    fn name(&self) -> &str {
+        &self.name
+    }
+    fn description(&self) -> &str {
+        "a tool with a large schema used to push the manifest over the tripwire"
+    }
+    fn parameters_schema(&self) -> serde_json::Value {
+        // ~1 KiB of schema properties, repeated enough times to trip 12.8 KiB.
+        let mut props = serde_json::Map::new();
+        for i in 0..40 {
+            props.insert(
+                format!("field_{i}"),
+                serde_json::json!({ "type": "string", "description": "x".repeat(20) }),
+            );
+        }
+        serde_json::json!({ "type": "object", "properties": props })
+    }
+    async fn execute(
+        &self,
+        _args: serde_json::Value,
+        _context: &crate::tools::ToolContext,
+    ) -> crate::Result<crate::tools::ToolExecutionResult> {
+        Ok(crate::tools::ToolExecutionResult::success("ok"))
+    }
+}
+
+/// Below the tripwire the flat manifest is advertised; over it the indexed
+/// bridge replaces the manifest. This is the whole point of the third
+/// visibility layer — the model never sees every schema when that would be
+/// expensive.
+#[tokio::test]
+async fn a_large_manifest_advertises_the_indexed_bridge_instead() {
+    // Small registry: flat manifest returned.
+    let mut small = crate::tools::ToolRegistry::new();
+    small.register(Box::new(CountingTool {
+        name: "grep",
+        deduplicate: true,
+        runs: Arc::new(AtomicUsize::new(0)),
+    }));
+    let agent = crate::agent::Agent::new(
+        crate::agent::AgentConfig::default(),
+        Arc::new(crate::providers::mock::MockProvider::new()),
+        Arc::new(small),
+    );
+    let ctx = agent.build_tool_context("u", "c", None);
+    let flat = agent.preferred_tool_definitions(&ctx);
+    assert!(
+        flat.iter().any(|d| d.name == "grep"),
+        "under the tripwire the real tools are advertised"
+    );
+    assert!(!flat.iter().any(|d| d.name == "tool_search"), "and the bridge is not");
+
+    // Large registry: the bridge replaces the manifest.
+    let mut big = crate::tools::ToolRegistry::new();
+    for i in 0..40 {
+        big.register(Box::new(FatTool { name: format!("fat_{i}") }));
+    }
+    let agent = crate::agent::Agent::new(
+        crate::agent::AgentConfig::default(),
+        Arc::new(crate::providers::mock::MockProvider::new()),
+        Arc::new(big),
+    );
+    assert!(agent.indexed_surface_active(), "40 fat tools cross the tripwire");
+    let ctx = agent.build_tool_context("u", "c", None);
+    let degraded = agent.preferred_tool_definitions(&ctx);
+    let names: Vec<&str> = degraded.iter().map(|d| d.name.as_str()).collect();
+    assert_eq!(
+        names,
+        vec!["tool_search", "tool_describe", "tool_call"],
+        "over the tripwire only the three bridge tools are advertised"
+    );
+}
+
 /// A provider that asks for the same call on every round, for `rounds` rounds,
 /// then answers.
 struct SameCallEveryRound {
@@ -1478,6 +1561,137 @@ async fn an_identical_call_to_a_pure_tool_is_still_skipped() {
         response.message.content, "done",
         "the skipped rounds still close with a real answer"
     );
+}
+
+/// A round that proposes more calls than `max_tools_per_round` must tell the
+/// model, by name, which ones did not run.
+///
+/// Before this, the over-cap calls were a bare `.take()`: they vanished from
+/// the batch with no result at all, so a model that believed it had issued
+/// five reads got five minus the cap with no way to know which, and no reason
+/// to re-propose them.
+#[tokio::test]
+async fn over_the_per_round_cap_each_dropped_call_gets_a_not_executed_result() {
+    use std::sync::Mutex;
+
+    use crate::providers::Role;
+
+    let provider = Arc::new(TwoRoundsFiveCalls(Arc::new(Mutex::new(Vec::new()))));
+    let mut registry = crate::tools::ToolRegistry::new();
+    registry.register(Box::new(CountingTool {
+        name: "grep",
+        // Not deduplicated and read-only, so the planner would run them all
+        // if it could — the cap is the only thing that stops the last two.
+        deduplicate: false,
+        runs: Arc::new(AtomicUsize::new(0)),
+    }));
+
+    let agent = crate::agent::Agent::new(
+        crate::agent::AgentConfig {
+            max_tools_per_round: 3,
+            ..crate::agent::AgentConfig::default()
+        },
+        provider.clone(),
+        Arc::new(registry),
+    );
+    let mut context = Context::new("conv-cap", "You are a test assistant", 100_000);
+    context.add_message(Message::user("read five things"));
+    let _ = agent.get_completion(&mut context, "user").await.unwrap();
+
+    // The second request is the batch the engine sends back to the model: it
+    // must carry one tool result per proposed call, in proposal order, and the
+    // two over the cap must say they were not executed.
+    let requests = provider.0.lock().unwrap();
+    let tool_messages: Vec<&(Role, String)> = requests[1]
+        .iter()
+        .filter(|(role, _)| *role == Role::Tool)
+        .collect();
+    assert_eq!(tool_messages.len(), 5, "one result per proposed call: {tool_messages:?}");
+    let not_executed = tool_messages
+        .iter()
+        .filter(|(_, content)| content.contains("Not executed"))
+        .count();
+    assert_eq!(not_executed, 2, "the two over the cap are named: {tool_messages:?}");
+    assert!(
+        tool_messages[3].1.contains("Not executed") && tool_messages[4].1.contains("Not executed"),
+        "the drop is at the tail, in proposal order: {tool_messages:?}"
+    );
+}
+
+/// Proposes five distinct `grep` calls on round one, then answers.
+struct TwoRoundsFiveCalls(Arc<std::sync::Mutex<Vec<Vec<(crate::providers::Role, String)>>>>);
+
+#[async_trait::async_trait]
+impl Provider for TwoRoundsFiveCalls {
+    fn name(&self) -> &str {
+        "two-rounds-five-calls"
+    }
+    fn default_model(&self) -> &str {
+        "test-model"
+    }
+    fn supports_tools(&self) -> bool {
+        true
+    }
+    fn max_context(&self) -> usize {
+        128_000
+    }
+
+    async fn complete(&self, request: CompletionRequest) -> crate::Result<CompletionResponse> {
+        self.0.lock().unwrap().push(
+            request
+                .messages
+                .iter()
+                .map(|m| (m.role, m.content.clone()))
+                .collect(),
+        );
+        let offered = request.tools.as_ref().is_some_and(|t| !t.is_empty());
+        let seen_tool_results = request
+            .messages
+            .iter()
+            .any(|m| m.role == crate::providers::Role::Tool);
+        if !offered || seen_tool_results {
+            return Ok(CompletionResponse {
+                message: Message::assistant("done"),
+                model: self.default_model().to_string(),
+                usage: Some(Usage::default()),
+                finish_reason: Some("stop".to_string()),
+            });
+        }
+        // Five distinct arguments so none is a duplicate of another.
+        let calls: Vec<_> = (0..5)
+            .map(|i| crate::providers::ToolCall {
+                id: format!("call_{i}"),
+                call_type: "function".to_string(),
+                function: crate::providers::FunctionCall {
+                    name: "grep".to_string(),
+                    arguments: format!(r#"{{"pattern":"p{i}"}}"#),
+                },
+                index: None,
+                result: None,
+            })
+            .collect();
+        let mut message = Message::assistant("");
+        message.tool_calls = Some(calls);
+        Ok(CompletionResponse {
+            message,
+            model: self.default_model().to_string(),
+            usage: Some(Usage::default()),
+            finish_reason: Some("tool_calls".to_string()),
+        })
+    }
+
+    async fn stream(&self, _request: CompletionRequest) -> crate::Result<CompletionStream> {
+        unimplemented!("non-streaming test");
+    }
+    async fn health_check(&self) -> crate::Result<bool> {
+        Ok(true)
+    }
+    async fn set_credential(
+        &self,
+        _credential: crate::model_router::Credential,
+    ) -> crate::Result<()> {
+        Ok(())
+    }
 }
 
 /// A turn persists each message once, and the request the model sees carries

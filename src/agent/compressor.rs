@@ -15,9 +15,6 @@ use tracing::{debug, info, warn};
 use crate::observe::record::CompressionObservation;
 use crate::providers::{Message, Provider, Role};
 
-/// Estimated tokens per character (approximation)
-const TOKENS_PER_CHAR: f32 = 0.25;
-
 /// Priority levels for messages during compression
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum MessagePriority {
@@ -91,7 +88,7 @@ impl PrioritizedMessage {
 
     /// Estimate token count
     pub fn estimated_tokens(&self) -> usize {
-        (self.message.content.len() as f32 * TOKENS_PER_CHAR) as usize + 4
+        crate::utils::text::estimate_tokens(&self.message.content) + 4
     }
 }
 
@@ -155,7 +152,7 @@ impl ContextCompressor {
     pub fn estimate_tokens(&self, messages: &[Message]) -> usize {
         messages
             .iter()
-            .map(|m| (m.content.len() as f32 * TOKENS_PER_CHAR) as usize + 4)
+            .map(|m| crate::utils::text::estimate_tokens(&m.content) + 4)
             .sum()
     }
 
@@ -265,7 +262,7 @@ impl ContextCompressor {
 
         let system_tokens: usize = system_messages
             .iter()
-            .map(|m| (m.content.len() as f32 * TOKENS_PER_CHAR) as usize)
+            .map(|m| crate::utils::text::estimate_tokens(&m.content))
             .sum();
 
         let available_tokens = self.target_tokens.saturating_sub(system_tokens);
@@ -275,7 +272,7 @@ impl ContextCompressor {
         let mut total_tokens = 0;
 
         for msg in messages.iter().rev().filter(|m| m.role != Role::System) {
-            let tokens = (msg.content.len() as f32 * TOKENS_PER_CHAR) as usize + 4;
+            let tokens = crate::utils::text::estimate_tokens(&msg.content) + 4;
             if total_tokens + tokens <= available_tokens {
                 recent.push(msg.clone());
                 total_tokens += tokens;
@@ -690,8 +687,8 @@ mod tests {
     fn test_compressor_with_threshold() {
         let compressor = ContextCompressor::new(100).with_threshold(0.5);
         // threshold = 100 * 0.5 = 50 tokens
-        // 5 messages * ~7 tokens each = ~35 tokens, under 50
-        assert!(!compressor.needs_compression(&create_test_messages(5)));
+        // 4 messages * ~11 tokens each = ~44 tokens, under 50
+        assert!(!compressor.needs_compression(&create_test_messages(4)));
     }
 
     /// The codebase models a tool call and its result by adjacency, so a kept
@@ -840,8 +837,17 @@ mod tests {
             msg(Role::System, "a".repeat(100)),
             msg(Role::User, "b".repeat(100)),
         ];
-        // Each: 100 * 0.25 = 25 + 4 = 29. Total = 58
+        // Each: 100 ASCII bytes / 4 = 25 + 4 = 29. Total = 58
         assert_eq!(compressor.estimate_tokens(&messages), 58);
+    }
+
+    /// A Chinese message is no longer undercounted as `bytes / 4`.
+    #[test]
+    fn test_estimate_tokens_counts_cjk_per_character() {
+        let compressor = ContextCompressor::new(100);
+        // Six ideographs: bytes/4 would say 4, per-character says 6.
+        let messages = vec![msg(Role::User, "中文消息内容")];
+        assert_eq!(compressor.estimate_tokens(&messages), 6 + 4);
     }
 
     // ── compress strategies ───────────────────────────────────────────────────

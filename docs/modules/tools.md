@@ -89,11 +89,18 @@ Capabilities the AI assistant can use to interact with the world.
 - Dynamic tool registration via `register_dynamic()`
 - Prefix-based cleanup when servers disconnect (`deregister_prefix()`)
 
-### Tool-surface budget (planned degradation)
+### Tool-surface budget (indexed degradation)
 
-Every tool the model can see costs prompt space on every request: `get_definitions()` serialises each tool's name, description and `parameters_schema` into the request (`src/tools/types.rs`, `FunctionDefinition`). Today the surface is bounded — ~41 built-ins plus the gateway's dynamic set — but MCP servers and plugins attach to the same context share, and nothing currently caps their combined size.
+Every tool the model can see costs prompt space on every request: `get_definitions()` serialises each tool's name, description and `parameters_schema` into the request (`src/tools/types.rs`, `FunctionDefinition`). The surface is bounded — ~41 built-ins plus the gateway's dynamic set — but MCP servers and plugins attach to the same context share, and a deployment that connects several large servers can push the combined manifest into thousands of tokens of per-request overhead.
 
-**Measurable threshold** (the trigger for future work, recorded before it is needed): when the total serialised tool-manifest size for a request exceeds **32 KiB or 10% of the target model's context window, whichever is smaller**, the request must degrade to an indexed surface — advertise three bridge tools (`tool_search` / `tool_describe` / `tool_call`) plus the always-loaded core set, and resolve everything else by search. This mirrors the pattern of `Output spill` above: payloads leave the context, a retrieval hint stays. Until an MCP-heavy deployment actually crosses the threshold, nothing degrades — the number is the tripwire, not a feature.
+**Threshold:** when the total serialised tool-manifest size for a request exceeds **32 KiB or 10% of the target model's context window, whichever is smaller**, the request degrades to an indexed surface (`src/tools/tool_search.rs`). `Agent::preferred_tool_definitions` measures the manifest it was about to advertise (`ToolRegistry::manifest_size_bytes`) and, over the line, advertises three bridge tools instead of the manifest:
+
+- `tool_search {query, limit?}` — rank the catalogue (`ToolRegistry::search_catalogue`) by name/description and return names with one-line summaries. Never the schema — the whole point is that the manifest left the context.
+- `tool_describe {name}` — return one tool's full schema (`ToolRegistry::describe_for`). Visibility is re-checked, so it cannot leak a schema the advertisement withheld.
+- `tool_call {name, arguments}` — run a named tool through `ToolRegistry::execute`, i.e. the ordinary gate: allowlist, permission engine, approval, sandbox fence, hooks and audit all apply. The indexed surface changes *visibility*, never permission.
+
+This mirrors `Output spill` above: payloads leave the context, a retrieval hint stays. Under the threshold — every ordinary deployment — nothing degrades and the flat manifest is sent exactly as before. `docs/modules/tools.md`'s old "future work" note is now the implementation; the core set is not special-cased because `tool_search` reaches every visible tool by name.
+
 
 ## Key Types
 

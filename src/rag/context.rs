@@ -3,14 +3,12 @@
 //! Provides token-budget-aware selection of retrieved chunks so they fit
 //! within the LLM's context window, preventing overflow.
 
-/// Approximate characters per token (same heuristic used throughout the
-/// codebase: `src/providers/mod.rs`, `src/agent/context.rs`).
-pub const CHARS_PER_TOKEN: f64 = 4.0;
-
-/// Estimate the token count of a text string using the standard 4-char
-/// heuristic.
+/// Estimate the token count of a text string.
+///
+/// Delegates to the shared heuristic so CJK and other unspaced scripts are
+/// counted per character instead of being under-estimated as `bytes / 4`.
 pub fn estimate_tokens(text: &str) -> usize {
-    (text.len() as f64 / CHARS_PER_TOKEN).ceil() as usize
+    crate::utils::text::estimate_tokens(text)
 }
 
 /// Configuration for context-window-aware result selection.

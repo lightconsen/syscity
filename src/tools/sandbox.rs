@@ -330,6 +330,7 @@ mod tests {
             desktop_grant: None,
             allowed_tools: None,
             agent_permissions: None,
+            indexed_tools: false,
         }
     }
 

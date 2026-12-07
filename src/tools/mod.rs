@@ -95,6 +95,7 @@ pub mod svg_to_png;
 pub mod tiering;
 pub mod time;
 pub mod todo_tool;
+pub mod tool_search;
 pub mod tts;
 pub mod update_plan;
 pub mod web;

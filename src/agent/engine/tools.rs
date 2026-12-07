@@ -18,12 +18,18 @@ fn tool_mutates_filesystem(name: &str) -> bool {
     matches!(name, "file_write" | "file_edit")
 }
 
-/// Synthetic `Role::Tool` result content used when a proposed tool call is not
-/// executed but the model must still be asked for a final answer (duplicate /
-/// disallowed / budget-exhausted). Kept 1:1 with the pending `tool_calls` ids
-/// so strict-pairing providers (DeepSeek) accept the batch.
-const NOT_EXECUTED_NOTE: &str = "[Not executed — provide your final answer now \
-                                 using results already gathered.]";
+/// The synthetic result for a call dropped because the round already used its
+/// [`AgentConfig::max_tools_per_round`](crate::agent::AgentConfig) budget.
+///
+/// Named specifically so the model knows *why* this call did not run and can
+/// re-propose it next round — "not executed" alone reads like a failure, and a
+/// silent drop (what this used to be) reads like the call never existed.
+fn over_cap_note(cap: usize) -> String {
+    format!(
+        "[Not executed — this round already ran its {cap} most recent calls \
+         (`max_tools_per_round`). Re-propose this call in the next round if you still need it.]"
+    )
+}
 
 /// Fraction of the tool-iteration budget after which every subsequent tool
 /// batch carries a "converge now" reminder.
@@ -121,60 +127,36 @@ impl Agent {
             return Box::pin(self.get_completion_inner(context, user_id, true)).await;
         }
 
-        // Filter out duplicate tool calls before adding assistant message
-        // This ensures the tool_call count matches the tool result count,
-        // which is required by APIs like DeepSeek that enforce strict pairing.
-        let filtered_tool_calls: Vec<ToolCall> = tool_calls
-            .iter()
-            .take(cfg.max_tools_per_round)
-            .filter(|tc| {
-                let tool_name = &tc.function.name;
-                let tool_args = &tc.function.arguments;
-                if self.repeats_are_meaningless(tool_name)
-                    && context.is_tool_call_duplicate(tool_name, tool_args)
-                {
-                    warn!("Duplicate tool call detected: {} with same args, skipping", tool_name);
-                    false
-                } else {
-                    true
-                }
-            })
-            .filter(|tc| {
-                if !context.is_tool_allowed(&tc.function.name) {
-                    warn!(
-                        "Tool '{}' is not allowed in this delegation scope, skipping",
-                        tc.function.name
-                    );
-                    false
-                } else {
-                    true
-                }
-            })
-            .cloned()
-            .collect();
+        // Split the proposal into calls to run and 1:1 "not executed" results
+        // for the rest (over the per-round cap / duplicate / out of scope).
+        // Every proposed call_id gets a result message, so the assistant
+        // message below can keep all its tool_calls and strict-pairing
+        // providers accept the batch.
+        let (filtered_tool_calls, skipped) =
+            split_executable_calls(self, context, tool_calls, cfg.max_tools_per_round);
 
         if filtered_tool_calls.is_empty() {
-            // Every proposed call was a duplicate or is disallowed in this
-            // scope. Returning the pending assistant message here would hand
-            // the user a blank reply (a tool-call turn usually carries no text
-            // content). Instead record the pending assistant message plus one
-            // synthetic Tool result per call (1:1 id pairing so
+            // Every proposed call was over the cap, a duplicate, or disallowed
+            // in this scope. Returning the pending assistant message here would
+            // hand the user a blank reply (a tool-call turn usually carries no
+            // text content). Instead record the pending assistant message plus
+            // one synthetic Tool result per call (1:1 id pairing so
             // prune_if_needed keeps the batch), then run one final no-tool
             // round so the model writes a real user-facing answer.
             let mut pending_assistant = original_response.message.clone();
             pending_assistant.tool_calls = Some(tool_calls.to_vec());
 
-            let mut batch = Vec::with_capacity(1 + tool_calls.len());
+            let mut batch = Vec::with_capacity(1 + skipped.len());
             batch.push(pending_assistant);
-            for call in tool_calls {
+            for (id, content) in skipped {
                 batch.push(Message {
                     role: Role::Tool,
-                    content: NOT_EXECUTED_NOTE.to_string(),
+                    content,
                     content_blocks: None,
                     reasoning_content: None,
                     name: None,
                     tool_calls: None,
-                    tool_call_id: Some(call.id.clone()),
+                    tool_call_id: Some(id),
                     metadata: None,
                 });
             }
@@ -207,7 +189,12 @@ impl Agent {
                     .map(|c| -> std::sync::Arc<dyn crate::tools::TurnTrace> {
                         c.trace(c.round_count().saturating_sub(1))
                     }),
-            );
+            )
+            // Mark the context when the tools advertised this turn were the
+            // indexed surface, so the registry lets a `tool_call` dispatch the
+            // bridge tools. Cheap: the decision is a size comparison already
+            // computed for the advertisement.
+            .with_indexed_tools(self.indexed_surface_active());
 
         let mut results = Vec::new();
 
@@ -265,6 +252,10 @@ impl Agent {
 
         attach_notices(&tool_context, &mut results);
 
+        // Merge the skipped calls back in at their original positions, so the
+        // batch carries one result for every proposed call in proposal order.
+        let mut results = in_proposal_order(tool_calls, results, skipped);
+
         // Soft budget reminder, carried on the last result of the batch.
         if let Some(note) = budget_reminder(context) {
             if let Some(last) = results.last_mut() {
@@ -272,12 +263,15 @@ impl Agent {
             }
         }
 
-        // NOW add assistant message with ONLY non-duplicate tool calls,
-        // immediately followed by tool results as a single atomic batch.
-        // This prevents prune_if_needed() from removing the assistant before
-        // its tool results are added.
+        // NOW add assistant message carrying EVERY proposed call, immediately
+        // followed by one tool result per call in proposal order: a strict
+        // pairing provider requires every `tool_calls` id to have a matching
+        // result. Calls that did not run (over the per-round cap, duplicate,
+        // out of scope) carry a synthetic "not executed" result instead of
+        // being dropped from the assistant message, so the model still sees
+        // which ones it proposed and why each did not run.
         let mut assistant_msg = original_response.message.clone();
-        assistant_msg.tool_calls = Some(filtered_tool_calls.clone());
+        assistant_msg.tool_calls = Some(tool_calls.to_vec());
 
         let mut batch = Vec::with_capacity(1 + results.len());
         batch.push(assistant_msg);
@@ -405,90 +399,50 @@ impl Agent {
             .await;
         }
 
-        // Filter out duplicate tool calls before adding assistant message
-        // This ensures the tool_call count matches the tool result count,
-        // which is required by APIs like DeepSeek that enforce strict pairing.
-        let filtered_tool_calls: Vec<ToolCall> = tool_calls
-            .iter()
-            .take(cfg.max_tools_per_round)
-            .filter(|tc| {
-                let tool_name = &tc.function.name;
-                let tool_args = &tc.function.arguments;
-                if self.repeats_are_meaningless(tool_name)
-                    && context.is_tool_call_duplicate(tool_name, tool_args)
-                {
-                    warn!("Duplicate tool call detected: {} with same args, skipping", tool_name);
+        // Split the proposal into runs and 1:1 "not executed" notices (over the
+        // per-round cap / duplicate / out of scope); see the plain path above.
+        let (filtered_tool_calls, skipped) =
+            split_executable_calls(self, context, tool_calls, cfg.max_tools_per_round);
 
-                    // Notify about duplicate via progress callback
-                    let cb = progress_cb.clone();
-                    let name = tool_name.clone();
-                    tokio::spawn(async move {
-                        (cb)(ProgressEvent::ToolResult {
-                            name,
-                            result: "[Duplicate tool call skipped - already executed with same \
-                                     parameters]"
-                                .to_string(),
-                            data: None,
-                            execution_time_ms: 0,
-                        })
-                        .await;
-                    });
-
-                    false
-                } else {
-                    true
-                }
-            })
-            .filter(|tc| {
-                if !context.is_tool_allowed(&tc.function.name) {
-                    warn!(
-                        "Tool '{}' is not allowed in this delegation scope, skipping",
-                        tc.function.name
-                    );
-
-                    // Notify about the disallowed tool via progress callback
-                    let cb = progress_cb.clone();
-                    let name = tc.function.name.clone();
-                    tokio::spawn(async move {
-                        (cb)(ProgressEvent::ToolResult {
-                            name,
-                            result: "[Tool skipped - not allowed in this delegation scope]"
-                                .to_string(),
-                            data: None,
-                            execution_time_ms: 0,
-                        })
-                        .await;
-                    });
-
-                    false
-                } else {
-                    true
-                }
-            })
-            .cloned()
-            .collect();
+        // Tell the progress subscriber about the skipped calls (each as a
+        // zero-duration result) so a live client is not left waiting on a step
+        // that will not produce a real one.
+        for (_, note) in &skipped {
+            let cb = progress_cb.clone();
+            let name = "skipped".to_string();
+            let result = note.clone();
+            tokio::spawn(async move {
+                (cb)(ProgressEvent::ToolResult {
+                    name,
+                    result,
+                    data: None,
+                    execution_time_ms: 0,
+                })
+                .await;
+            });
+        }
 
         if filtered_tool_calls.is_empty() {
-            // Every proposed call was a duplicate or is disallowed in this
-            // scope. Do NOT end the turn on the (usually content-less) pending
-            // assistant message: append it plus one synthetic Tool result per
-            // call (1:1 id pairing so prune_if_needed keeps the batch) and run
-            // one final no-tool round so the model writes a real user-facing
-            // answer instead of returning a blank reply.
+            // Every proposed call was over the cap, a duplicate, or disallowed
+            // in this scope. Do NOT end the turn on the (usually content-less)
+            // pending assistant message: append it plus one synthetic Tool
+            // result per call (1:1 id pairing so prune_if_needed keeps the
+            // batch) and run one final no-tool round so the model writes a
+            // real user-facing answer instead of returning a blank reply.
             let mut pending_assistant = original_response.message.clone();
             pending_assistant.tool_calls = Some(tool_calls.to_vec());
 
-            let mut batch = Vec::with_capacity(1 + tool_calls.len());
+            let mut batch = Vec::with_capacity(1 + skipped.len());
             batch.push(pending_assistant);
-            for call in tool_calls {
+            for (id, content) in skipped {
                 batch.push(Message {
                     role: Role::Tool,
-                    content: NOT_EXECUTED_NOTE.to_string(),
+                    content,
                     content_blocks: None,
                     reasoning_content: None,
                     name: None,
                     tool_calls: None,
-                    tool_call_id: Some(call.id.clone()),
+                    tool_call_id: Some(id),
                     metadata: None,
                 });
             }
@@ -522,7 +476,9 @@ impl Agent {
             .with_steers(self.controller_for(context.id()).await)
             // And its trace, so a step the computer ladder took is replayable
             // from `full.json` rather than only readable as result text.
-            .with_trace(Some(collector.trace(collector.round_count().saturating_sub(1))));
+            .with_trace(Some(collector.trace(collector.round_count().saturating_sub(1))))
+            // Same indexed-surface marker as the plain path (see above).
+            .with_indexed_tools(self.indexed_surface_active());
 
         let mut results = Vec::new();
 
@@ -614,7 +570,14 @@ impl Agent {
             }
         }
 
-        // Build a map of tool_call_id -> result content for history persistence
+        // Merge the skipped calls back in at their original positions, so the
+        // batch carries every proposed call in proposal order (see the plain
+        // path).
+        let mut results = in_proposal_order(tool_calls, results, skipped);
+
+        // Build a map of tool_call_id -> result content for history
+        // persistence, after the merge so a skipped call's notice is recorded
+        // too (`call.result` then shows "not executed" instead of "running").
         let tool_result_map: std::collections::HashMap<String, String> = results
             .iter()
             .map(|r| (r.tool_call_id.clone(), r.content.clone()))
@@ -627,12 +590,12 @@ impl Agent {
             }
         }
 
-        // NOW add assistant message with ONLY non-duplicate tool calls,
-        // immediately followed by tool results as a single atomic batch.
-        // This prevents prune_if_needed() from removing the assistant before
-        // its tool results are added.
+        // NOW add assistant message carrying EVERY proposed call, immediately
+        // followed by one tool result per call (skipped calls carry a
+        // "not executed" result — see the plain path for why the assistant
+        // message keeps them).
         let mut assistant_msg = original_response.message.clone();
-        assistant_msg.tool_calls = Some(filtered_tool_calls.clone());
+        assistant_msg.tool_calls = Some(tool_calls.to_vec());
 
         let mut batch = Vec::with_capacity(1 + results.len());
         batch.push(assistant_msg);
@@ -777,6 +740,95 @@ fn attach_notices(tool_context: &crate::tools::ToolContext, results: &mut [ToolR
         text.push_str(notice);
     }
     last.content.push_str(&text);
+}
+
+/// Split one round's proposed calls into the calls to run and the 1:1
+/// tool-result messages for the ones that will not run.
+///
+/// Three reasons a call does not run, and each produces a distinct message so
+/// the model can act on it:
+///
+/// - **over the per-round cap** ([`over_cap_note`]) — the call is deferred, and
+///   saying so is the whole point: the model re-proposes it next round. This
+///   used to be a bare `.take()`: the over-cap calls vanished from the batch,
+///   no result was emitted, and a model that believed it had made four reads
+///   got three with no way to know which.
+/// - **a duplicate** — the identical `(tool, args)` pair already ran this turn
+///   and is meaningless to repeat; the note is what stops a looping model from
+///   re-proposing it.
+/// - **not allowed in this delegation scope** — a narrowing rule, named as such.
+///
+/// The returned messages are kept 1:1 with the *original* proposal so strict
+/// pairing providers (DeepSeek) accept the assistant message that still
+/// carries all the `tool_calls` ids. A skipped call is recorded in
+/// `skipped` (by `tool_call_id`) so the caller can attach its result after the
+/// real results, in proposal order.
+fn split_executable_calls(
+    agent: &Agent,
+    context: &Context,
+    tool_calls: &[ToolCall],
+    max_tools_per_round: usize,
+) -> (Vec<ToolCall>, Vec<(String, String)>) {
+    let mut runnable = Vec::new();
+    let mut skipped: Vec<(String, String)> = Vec::new();
+    let cap = max_tools_per_round;
+
+    for (index, call) in tool_calls.iter().enumerate() {
+        let name = &call.function.name;
+        if index >= cap {
+            skipped.push((call.id.clone(), over_cap_note(cap)));
+            continue;
+        }
+        if agent.repeats_are_meaningless(name)
+            && context.is_tool_call_duplicate(name, &call.function.arguments)
+        {
+            warn!("Duplicate tool call detected: {} with same args, skipping", name);
+            skipped.push((
+                call.id.clone(),
+                "[Not executed — an identical call already ran this turn; repeating it would \
+                 return the same result. Use that result.]"
+                    .to_string(),
+            ));
+            continue;
+        }
+        if !context.is_tool_allowed(name) {
+            warn!("Tool '{}' is not allowed in this delegation scope, skipping", name);
+            skipped.push((
+                call.id.clone(),
+                "[Not executed — this tool is not allowed in the current delegation scope.]"
+                    .to_string(),
+            ));
+            continue;
+        }
+        runnable.push(call.clone());
+    }
+
+    (runnable, skipped)
+}
+
+/// Merge the real tool results and the skipped-call notices back into the
+/// proposal's original order.
+///
+/// `results` are the outcomes of `runnable` calls; `skipped` are the notices
+/// for the rest. Each is keyed by `tool_call_id`, so ordering by the original
+/// proposal is what puts every result next to the call it answers — the shape
+/// the provider requires, regardless of how the two lists interleaved.
+fn in_proposal_order(
+    tool_calls: &[ToolCall],
+    mut results: Vec<ToolResult>,
+    mut skipped: Vec<(String, String)>,
+) -> Vec<ToolResult> {
+    let mut by_id: std::collections::HashMap<String, ToolResult> = results
+        .drain(..)
+        .map(|result| (result.tool_call_id.clone(), result))
+        .collect();
+    for (id, content) in skipped.drain(..) {
+        by_id.insert(id.clone(), ToolResult::error(&id, content));
+    }
+    tool_calls
+        .iter()
+        .filter_map(|call| by_id.remove(&call.id))
+        .collect()
 }
 
 #[cfg(test)]

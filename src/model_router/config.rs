@@ -314,7 +314,10 @@ pub struct ModelCost {
 impl ModelCost {
     /// Estimate cost for a given usage
     pub fn estimate(&self, usage: &crate::providers::Usage) -> f64 {
-        let input = usage.prompt_tokens as f64 * self.input_cost_per_1k / 1000.0;
+        // Cache reads and writes are not billed at the plain input rate, so a
+        // cached conversation would otherwise be priced as if every token were
+        // fresh. `billed_input_tokens` weights them.
+        let input = usage.billed_input_tokens() * self.input_cost_per_1k / 1000.0;
         let output = usage.completion_tokens as f64 * self.output_cost_per_1k / 1000.0;
         input + output
     }
@@ -643,6 +646,30 @@ pub struct ModelRouterConfig {
     /// Cost-aware routing configuration
     #[serde(default)]
     pub cost_aware: Option<CostAwareConfig>,
+    /// Per-role auxiliary model IDs (role name -> concrete model ID).
+    ///
+    /// The turn loop's replies use `default_model`; the side calls around it —
+    /// session titles, context compaction, evaluation judging — do not need
+    /// it. A role with no entry here resolves to the default model, so an
+    /// unconfigured deployment behaves exactly as before. Keys are the
+    /// constants in [`crate::model_router::roles`].
+    #[serde(default)]
+    pub role_models: HashMap<String, String>,
+}
+
+impl ModelRouterConfig {
+    /// The model ID that serves `role`, falling back to the default model.
+    ///
+    /// Unknown or empty roles fall through to the default, which is the safe
+    /// direction: a typo in the role map must not make a call fail, only make
+    /// it use the default model.
+    pub fn model_for_role(&self, role: &str) -> &str {
+        self.role_models
+            .get(role)
+            .map(String::as_str)
+            .filter(|m| !m.is_empty())
+            .unwrap_or(&self.default_model)
+    }
 }
 
 impl Default for ModelRouterConfig {
@@ -655,6 +682,7 @@ impl Default for ModelRouterConfig {
             circuit_breaker_threshold: 5,
             circuit_breaker_reset_secs: 300,
             cost_aware: None,
+            role_models: HashMap::new(),
         }
     }
 }

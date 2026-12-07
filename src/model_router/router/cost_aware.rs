@@ -149,7 +149,10 @@ impl ModelRouter {
             return cost_aware.default_model.clone();
         };
 
-        let estimated_tokens: u32 = messages.iter().map(|m| m.content.len() as u32 / 4).sum();
+        let estimated_tokens: u32 = messages
+            .iter()
+            .map(|m| crate::utils::text::estimate_tokens(&m.content) as u32)
+            .sum();
         if let Some(max_tokens) = rule.max_input_tokens {
             if estimated_tokens > max_tokens {
                 info!(

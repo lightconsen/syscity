@@ -1423,7 +1423,7 @@ mod tests {
 
         let personality = AgentPersonality::load(&agent_dir).await.unwrap();
         let config = personality.to_agent_config_for(PersonalityContext::Primary);
-        let estimated_tokens = config.system_prompt.chars().count() / 4;
+        let estimated_tokens = crate::utils::text::estimate_tokens(&config.system_prompt);
         assert!(
             estimated_tokens <= 8000,
             "Primary system prompt estimated {} tokens, exceeds 8k budget",
