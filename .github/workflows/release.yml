@@ -651,7 +651,16 @@ jobs:
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           AWS_EC2_METADATA_DISABLED: "true"
         run: |
+          # No --delete: the bucket is "latest" semantics over a FIXED key set
+          # (the same 26 asset names every release — the download worker maps
+          # /releases/<file> to the flat bucket root), so there is nothing for
+          # the delete phase to remove. It only adds a failure mode: on
+          # v0.3.26 the delete phase ran seconds AFTER the upload phase and
+          # deleted the freshly-uploaded syscity-linux-amd64.tar.gz out from
+          # under the sync, leaving the bucket missing the flagship Linux
+          # binary while the step exited green (aws s3 sync planned the delete
+          # against a stale destination listing). If an asset is ever renamed,
+          # drop the old key explicitly with `aws s3 rm` next to the upload.
           aws s3 sync . s3://syscity-releases/ \
-            --endpoint-url "https://${{ secrets.CLOUDFLARE_ACCOUNT_ID }}.r2.cloudflarestorage.com" \
-            --delete
+            --endpoint-url "https://${{ secrets.CLOUDFLARE_ACCOUNT_ID }}.r2.cloudflarestorage.com"
 
