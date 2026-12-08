@@ -53,6 +53,13 @@ syscity observe prune  [--older-than 30d]
 
 The daemon sweeps old observability data at startup, governed by `observe.retention_days` in the gateway config (default 30; `0` disables auto-cleanup). JSON date directories are removed by lexicographic date comparison (`YYYY-MM-DD` names sort correctly); metric rows are removed by `delete_metrics_before` against a local-midnight epoch-ms cutoff. `syscity observe prune --older-than` overrides the configured value for a one-off run.
 
+## Volume budgeting
+
+Two additional `[observe]` knobs bound disk use on a high-traffic deployment:
+
+- `sample_rate` (default `1.0`) — fraction of turns whose record is written. The decision is deterministic on the turn id (`ObserveConfig::keeps_turn`), so a replayed turn makes the same decision rather than recording a different subset. `0.0` records none; a mid value thins the stream. A turn that is not kept runs normally — it is simply not observed (no `summary.json`, no `full.json`, no SQLite metrics row).
+- `full_trace` (default `true`) — whether the untruncated, append-only `full.json` trace is written. It is the raw material for offline improvement *and* the part that grows without bound; setting it `false` keeps the bounded `summary.json` metrics and skips `full.json` (`TurnMetricsWriter::without_full_trace`).
+
 ## Key Types
 
 ```rust

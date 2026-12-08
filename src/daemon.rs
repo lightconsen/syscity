@@ -461,6 +461,7 @@ fn apply_env_provider_overrides(config: &mut crate::gateway::GatewayConfig) {
                 timeout: std::time::Duration::from_secs(60),
                 max_retries: 3,
                 retry_delay_ms: 1000,
+                cache_ttl: None,
             };
             config
                 .providers
@@ -486,6 +487,7 @@ fn apply_env_provider_overrides(config: &mut crate::gateway::GatewayConfig) {
                 timeout: std::time::Duration::from_secs(60),
                 max_retries: 3,
                 retry_delay_ms: 1000,
+                cache_ttl: None,
             };
             config
                 .providers
@@ -511,6 +513,7 @@ fn apply_env_provider_overrides(config: &mut crate::gateway::GatewayConfig) {
                 timeout: std::time::Duration::from_secs(60),
                 max_retries: 3,
                 retry_delay_ms: 1000,
+                cache_ttl: None,
             };
             config
                 .providers
@@ -1419,6 +1422,7 @@ mod tests {
                 timeout: std::time::Duration::from_secs(60),
                 max_retries: 3,
                 retry_delay_ms: 1000,
+                cache_ttl: None,
             },
         );
         config.security.credential_precedence = CredentialPrecedence::EnvFirst;
@@ -1454,6 +1458,7 @@ mod tests {
                 timeout: std::time::Duration::from_secs(60),
                 max_retries: 3,
                 retry_delay_ms: 1000,
+                cache_ttl: None,
             },
         );
         config.security.credential_precedence = CredentialPrecedence::ConfigFirst;

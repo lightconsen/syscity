@@ -13,7 +13,7 @@ pub mod writer;
 
 use std::sync::atomic::AtomicU64;
 
-pub use collector::{ActionTraceSink, TurnContext, TurnMetricsCollector};
+pub use collector::{keep_turn, ActionTraceSink, TurnContext, TurnMetricsCollector};
 pub use record::{
     ActionTraceEvent, ChannelObservation, CompressionObservation, ErrorSource, LlmRoundRecord,
     ObservedError, ObservedToolCall, ObservedUsage, PlanSnapshot, PlanStepSnapshot, RouteRecord,

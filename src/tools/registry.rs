@@ -122,6 +122,15 @@ pub struct ToolRegistry {
     /// nothing is hidden. Only the advertisement is filtered by it — a call by
     /// name still finds the tool (see [`ToolTiering`]).
     tiering: std::sync::Arc<super::tiering::ToolTiering>,
+    /// Monotonic counter bumped on every registration/removal that can change
+    /// which tools are advertised (static register, dynamic register/deregister,
+    /// blocked-prefix change, degraded/breaker state).
+    ///
+    /// A cache that depends on the advertised manifest (the indexed-surface
+    /// decision in `Agent::indexed_surface_active`) keys on this: an unchanged
+    /// epoch means the manifest — and therefore the decision — is unchanged, so
+    /// the O(tools) size scan need not run every round.
+    mutation_epoch: std::sync::atomic::AtomicU64,
 }
 
 /// Whether this call overwrites a named file.
@@ -180,6 +189,7 @@ impl Default for ToolRegistry {
             spill_threshold: Some(Self::DEFAULT_SPILL_THRESHOLD),
             metadata: std::sync::RwLock::new(HashMap::new()),
             tiering: std::sync::Arc::new(super::tiering::ToolTiering::new()),
+            mutation_epoch: std::sync::atomic::AtomicU64::new(0),
         }
     }
 }
@@ -275,6 +285,7 @@ impl ToolRegistry {
             spill_threshold: Some(Self::DEFAULT_SPILL_THRESHOLD),
             metadata: std::sync::RwLock::new(HashMap::new()),
             tiering: std::sync::Arc::new(super::tiering::ToolTiering::new()),
+            mutation_epoch: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -312,6 +323,7 @@ impl ToolRegistry {
             spill_threshold: Some(Self::DEFAULT_SPILL_THRESHOLD),
             metadata: std::sync::RwLock::new(HashMap::new()),
             tiering: std::sync::Arc::new(super::tiering::ToolTiering::new()),
+            mutation_epoch: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -368,6 +380,7 @@ impl ToolRegistry {
                 );
             }
         }
+        self.bump_epoch();
     }
 
     /// Reset the failure count for `name` (e.g. after a successful execution).
@@ -375,6 +388,7 @@ impl ToolRegistry {
         if let Ok(mut counts) = self.failure_counts.write() {
             counts.remove(name);
         }
+        self.bump_epoch();
     }
 
     /// Returns `true` if the tool has been circuit-broken due to repeated
@@ -940,17 +954,20 @@ impl ToolRegistry {
             }
             Err(e) => warn!("Tools RwLock poisoned in register: {}", e),
         }
+        self.bump_epoch();
     }
 
     /// Remove a single tool by exact name.
     pub fn remove(&mut self, name: &str) -> Option<SharedTool> {
-        match self.tools.write() {
+        let removed = match self.tools.write() {
             Ok(mut map) => map.remove(name),
             Err(e) => {
                 warn!("Tools RwLock poisoned in remove: {}", e);
                 None
             }
-        }
+        };
+        self.bump_epoch();
+        removed
     }
 
     /// Replace a statically-registered tool by exact name.
@@ -961,13 +978,15 @@ impl ToolRegistry {
             warn!("Tool replacement name mismatch: replacing '{}' with '{}'", name, new_name);
         }
         let tool: SharedTool = tool.into();
-        match self.tools.write() {
+        let previous = match self.tools.write() {
             Ok(mut map) => map.insert(new_name, tool),
             Err(e) => {
                 warn!("Tools RwLock poisoned in replace: {}", e);
                 None
             }
-        }
+        };
+        self.bump_epoch();
+        previous
     }
 
     /// Remove all tools whose names start with `prefix`.
@@ -990,6 +1009,7 @@ impl ToolRegistry {
         if let Ok(mut map) = self.dynamic_tools.write() {
             map.retain(|k, _| !k.starts_with(prefix));
         }
+        self.bump_epoch();
     }
 
     /// Dynamically register a tool without requiring `&mut self`.
@@ -1033,6 +1053,7 @@ impl ToolRegistry {
         } else {
             warn!("Tools RwLock poisoned in register_dynamic");
         }
+        self.bump_epoch();
     }
 
     /// Remove a single dynamically-registered tool by exact name.
@@ -1040,6 +1061,23 @@ impl ToolRegistry {
         if let Ok(mut map) = self.dynamic_tools.write() {
             map.remove(name);
         }
+        self.bump_epoch();
+    }
+
+    /// The monotonic manifest-mutation counter (see [`Self::mutation_epoch`]).
+    ///
+    /// Bumped on every change that can affect which tools are advertised. A
+    /// caller that caches a decision derived from the advertised manifest keys
+    /// its cache on this: equal epochs mean the manifest is unchanged.
+    pub fn epoch(&self) -> u64 {
+        self.mutation_epoch
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Bump [`Self::epoch`] after a registration/removal change.
+    fn bump_epoch(&self) {
+        self.mutation_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
     }
 
     /// Get a tool by name (returns `None` for blocked or degraded tools).

@@ -515,6 +515,7 @@ pub(super) async fn handle_models_add(req: &WsRequest, state: &Arc<GatewayState>
         timeout: std::time::Duration::from_secs(30),
         max_retries: 3,
         retry_delay_ms: 1000,
+        cache_ttl: None,
     };
 
     // Register (or replace) the provider; add_provider registers its models in
@@ -716,6 +717,7 @@ mod tests {
             timeout: std::time::Duration::from_secs(30),
             max_retries: 3,
             retry_delay_ms: 1000,
+            cache_ttl: None,
         }
     }
 

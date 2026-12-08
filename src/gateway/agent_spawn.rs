@@ -134,6 +134,9 @@ pub(crate) async fn spawn_agent_inner(
     // Snapshot the 生产流量在线采样 (§…) config; when enabled, the agent
     // persists a sampled subset of completed turns to the sample store.
     let sampling = state.config.read().await.eval.sampling.clone();
+    // Snapshot the per-turn observability policy (record sampling + full-trace
+    // switch); read lock-free when each turn builds its collector.
+    let observe_config = state.config.read().await.observe.clone();
 
     // Reserve the agent ID across the async setup to prevent concurrent
     // callers from both passing the duplicate check and creating ghost tasks.
@@ -204,6 +207,7 @@ pub(crate) async fn spawn_agent_inner(
             .with_cost_guard(cost_guard)
             .with_online_monitoring(online_monitoring.clone())
             .with_compression_quality(compression_quality.clone())
+            .with_observe_config(observe_config.clone())
             .with_sample_store(state.infra.sample_store.clone())
             .with_sampling(sampling.clone())
             .with_transcript_store(Arc::clone(&state.infra.transcript_store))
@@ -235,6 +239,7 @@ pub(crate) async fn spawn_agent_inner(
             .with_cost_guard(cost_guard)
             .with_online_monitoring(online_monitoring.clone())
             .with_compression_quality(compression_quality.clone())
+            .with_observe_config(observe_config.clone())
             .with_sample_store(state.infra.sample_store.clone())
             .with_sampling(sampling.clone())
             .with_skill_manager(Arc::clone(&state.tools.skills_manager))

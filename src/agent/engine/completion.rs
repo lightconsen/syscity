@@ -110,7 +110,23 @@ impl Agent {
     /// Computed from the flat manifest the *advertisement* would carry, so the
     /// two cannot disagree — a turn whose bridge was advertised is exactly a
     /// turn where `indexed_tools` is set on the execution context.
+    ///
+    /// The decision requires a full `get_available()` + serialise pass over
+    /// every tool, and is asked more than once per round (the advertisement,
+    /// then the execution gate). It is cached keyed by the registry's
+    /// [`ToolRegistry::epoch`](crate::tools::ToolRegistry::epoch): a registry
+    /// whose tool set has not changed (MCP connect/disconnect, plugin load,
+    /// breaker trip) yields the cached answer instead of rescanning.
     pub(crate) fn indexed_surface_active(&self) -> bool {
+        let epoch = self.tools.epoch();
+        if let Ok(cache) = self.indexed_surface_cache.lock() {
+            if let Some((cached_epoch, decision)) = *cache {
+                if cached_epoch == epoch {
+                    return decision;
+                }
+            }
+        }
+
         let context = self.build_tool_context("", "", None);
         let manifest_bytes: usize = self
             .tools
@@ -118,7 +134,13 @@ impl Agent {
             .iter()
             .map(|def| serde_json::to_string(def).map(|s| s.len()).unwrap_or(0))
             .sum();
-        crate::tools::tool_search::should_degrade(manifest_bytes, self.provider.max_context())
+        let decision =
+            crate::tools::tool_search::should_degrade(manifest_bytes, self.provider.max_context());
+
+        if let Ok(mut cache) = self.indexed_surface_cache.lock() {
+            *cache = Some((epoch, decision));
+        }
+        decision
     }
 
     /// The tools to advertise this request: the full manifest, or the indexed

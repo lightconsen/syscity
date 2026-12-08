@@ -84,6 +84,7 @@ pub fn resolve_provider(
         // run against a relaying gateway can carry its routing headers
         // (opencode's gateway requires `x-opencode-session`).
         extra_headers: env_extra_headers(),
+        cache_ttl: None,
     };
 
     create_protocol_provider(&instance)
@@ -139,6 +140,8 @@ pub struct ProviderOverrides {
     pub stream_family: Option<ProviderStreamFamily>,
     /// Auth method override.
     pub auth_method: Option<AuthMethod>,
+    /// Prompt-cache TTL tier for the Anthropic protocol (`"5m"`/`"1h"`).
+    pub cache_ttl: Option<String>,
 }
 
 /// Resolve from a fully-specified set of parameters (used by `ModelRouter`).
@@ -163,6 +166,7 @@ pub fn resolve_from_config(
         supports_tools,
         stream_family,
         auth_method,
+        cache_ttl,
     } = overrides;
     let presets = builtin_providers();
     let provider_type = canonical_provider_name(provider_type);
@@ -183,6 +187,7 @@ pub fn resolve_from_config(
             supports_tools: supports_tools.unwrap_or(true),
             stream_family: stream_family.unwrap_or(ProviderStreamFamily::OpenAi),
             extra_headers: Vec::new(),
+            cache_ttl,
         }
     } else {
         let preset = &presets[provider_type];
@@ -221,6 +226,7 @@ pub fn resolve_from_config(
             supports_vision: supports_vision.unwrap_or(variant.default_supports_vision),
             supports_tools: supports_tools.unwrap_or(variant.default_supports_tools),
             stream_family: stream_family.unwrap_or(variant.default_stream_family),
+            cache_ttl: None,
         }
     };
 
@@ -250,6 +256,7 @@ fn resolve_custom_instance(
         supports_vision: true,
         supports_tools: true,
         stream_family: ProviderStreamFamily::OpenAi,
+        cache_ttl: None,
     })
 }
 

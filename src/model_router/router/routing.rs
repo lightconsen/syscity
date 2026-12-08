@@ -850,6 +850,7 @@ mod tests {
             timeout: std::time::Duration::from_secs(30),
             max_retries: 3,
             retry_delay_ms: 1000,
+            cache_ttl: None,
         }
     }
 

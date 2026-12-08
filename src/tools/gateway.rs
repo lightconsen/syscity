@@ -705,6 +705,7 @@ mod tests {
                 timeout: Duration::from_secs(30),
                 max_retries: 3,
                 retry_delay_ms: 1000,
+                cache_ttl: None,
             },
         );
         cfg.search.api_key = "tvly-plaintext-1234".to_string();

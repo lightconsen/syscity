@@ -15,11 +15,31 @@ use super::record::{FullTraceEvent, TurnRecord};
 #[derive(Debug)]
 pub struct TurnMetricsWriter {
     base: PathBuf,
+    /// Whether `full.json` (the untruncated, append-only trace) is written.
+    ///
+    /// `summary.json` is small and bounded, so it is always written; the full
+    /// trace is the part that grows without bound and carries raw
+    /// request/response text. A deployment that only wants metrics, or one
+    /// that is turning the trace off to bound disk use, sets `false` — the
+    /// summary still lands.
+    full_trace: bool,
 }
 
 impl TurnMetricsWriter {
+    /// A writer that persists both the summary and the full trace.
     pub fn new(base: PathBuf) -> Self {
-        Self { base }
+        Self { base, full_trace: true }
+    }
+
+    /// A writer rooted at `base` that persists `summary.json` but skips
+    /// `full.json`.
+    pub fn without_full_trace(base: PathBuf) -> Self {
+        Self { base, full_trace: false }
+    }
+
+    /// Whether this writer persists the full trace.
+    pub fn full_trace_enabled(&self) -> bool {
+        self.full_trace
     }
 
     /// Default writer rooted at `~/.syscity/turns`.
@@ -89,6 +109,9 @@ impl TurnMetricsWriter {
     /// The event is intentionally NOT passed through [`TurnRecord::finalize`],
     /// so request/response/args/result stay untruncated.
     pub fn append_event(&self, turn_id: &str, event: &FullTraceEvent) -> Result<()> {
+        if !self.full_trace {
+            return Ok(());
+        }
         use std::io::Write;
         let target = self.full_path(turn_id);
         if let Some(parent) = target.parent() {
@@ -234,5 +257,33 @@ mod tests {
         assert_eq!(lines[0]["response"].as_str().unwrap(), "full output");
         assert_eq!(lines[1]["type"].as_str().unwrap(), "tool");
         assert_eq!(lines[1]["args"].as_str().unwrap(), r#"{"path":"/tmp/x"}"#);
+    }
+
+    /// With the full trace disabled, `append_event` is a no-op: no
+    /// `full.json` is created, so per-turn disk use is bounded to the
+    /// summary.
+    #[test]
+    fn without_full_trace_writes_no_full_json() {
+        let dir = TempDir::new().unwrap();
+        let writer = TurnMetricsWriter::without_full_trace(dir.path().to_path_buf());
+        assert!(!writer.full_trace_enabled());
+
+        let event = FullTraceEvent::Tool {
+            round: 0,
+            name: "file_read".into(),
+            args: "{}".into(),
+            result: "x".into(),
+            success: true,
+            duration_ms: 1,
+        };
+        writer.append_event("t8", &event).unwrap();
+        assert!(
+            !date_dir(&dir).join("t8").join("full.json").exists(),
+            "full.json must not be written when the trace is disabled"
+        );
+
+        // The summary is still written.
+        writer.write_blocking(&sample_record("t8")).unwrap();
+        assert!(date_dir(&dir).join("t8").join("summary.json").exists());
     }
 }

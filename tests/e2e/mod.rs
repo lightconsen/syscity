@@ -295,6 +295,7 @@ pub fn test_config(port: u16, with_provider: bool) -> GatewayConfig {
                 timeout: Duration::from_secs(60),
                 max_retries: 3,
                 retry_delay_ms: 1000,
+                cache_ttl: None,
             };
             config
                 .providers
