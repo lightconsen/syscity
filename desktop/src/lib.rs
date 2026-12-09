@@ -1042,6 +1042,7 @@ async fn start_gateway(
             timeout: std::time::Duration::from_secs(60),
             max_retries: 3,
             retry_delay_ms: 1000,
+            cache_ttl: None,
         };
         gateway_config
             .providers
@@ -1059,6 +1060,7 @@ async fn start_gateway(
             timeout: std::time::Duration::from_secs(60),
             max_retries: 3,
             retry_delay_ms: 1000,
+            cache_ttl: None,
         };
         gateway_config
             .providers
@@ -1076,6 +1078,7 @@ async fn start_gateway(
             timeout: std::time::Duration::from_secs(60),
             max_retries: 3,
             retry_delay_ms: 1000,
+            cache_ttl: None,
         };
         gateway_config
             .providers
