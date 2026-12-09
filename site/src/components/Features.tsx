@@ -1,7 +1,7 @@
 import {
   MousePointer,
   Globe,
-  Plug,
+  ShieldCheck,
   Lock,
   Layers,
   Cpu,
@@ -10,10 +10,12 @@ import type { ReactNode } from "react";
 import { useLanguage } from "../i18n";
 
 const ICONS: ReactNode[] = [
-  <MousePointer key="0" className="h-5 w-5" />,
-  <Globe key="1" className="h-5 w-5" />,
-  <Plug key="2" className="h-5 w-5" />,
-  <Lock key="3" className="h-5 w-5" />,
+  // Order matches `t.features.items`: machine / bounded / desktop / browser /
+  // native / models.
+  <Lock key="0" className="h-5 w-5" />,
+  <ShieldCheck key="1" className="h-5 w-5" />,
+  <MousePointer key="2" className="h-5 w-5" />,
+  <Globe key="3" className="h-5 w-5" />,
   <Layers key="4" className="h-5 w-5" />,
   <Cpu key="5" className="h-5 w-5" />,
 ];

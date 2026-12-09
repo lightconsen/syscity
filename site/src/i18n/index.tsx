@@ -23,11 +23,11 @@ const en = {
     closeMenu: "Close menu",
   },
   hero: {
-    badge: "Syscity · AI Agent System",
-    titleTop: "One agent runtime,",
-    titleBottom: "every device.",
+    badge: "Syscity · Personal Agent",
+    titleTop: "An agent that runs",
+    titleBottom: "on your machine.",
     subtitle:
-      "Syscity turns a language model into an agent that lives inside your machine — clicking buttons, browsing the web, running code, and managing files. Runs natively on macOS, Windows, Linux, iOS, and Android. Your data stays on it — what leaves goes only where you point it: your model provider, and any chat channel or MCP server you connect.",
+      "Syscity controls your desktop for real — clicking, typing, reading UI trees — and runs inside a kernel fence, so it can act on your computer without being able to wander off it. Your files, memory and knowledge bases never leave the machine; the engine sends no telemetry. Native on macOS, Windows, Linux and Android.",
     getStarted: "Get Started",
     viewOnGithub: "View on GitHub",
     copyInstall: "Copy install command",
@@ -49,27 +49,27 @@ const en = {
     titleBefore: "Why",
     titleBrand: "Syscity",
     titleAfter: "?",
-    lead: "Most “AI agents” are just chatbots with function calling. Syscity agents control your computer — not just your API keys.",
+    lead: "Most “AI agents” are chatbots with function calling, or a cloud service driving a virtual desktop on someone else's server. Syscity runs on your machine, acts on your desktop for real, and stays inside a fence it cannot step out of.",
     items: [
       {
+        title: "Your machine, not a server",
+        body: "The agent runtime is your computer's process. Files, memory and knowledge bases never leave it; what leaves goes only where you point it. The engine sends no telemetry.",
+      },
+      {
+        title: "Bounded by design",
+        body: "Shell and code execution run under an OS-level write fence (macOS Seatbelt, Linux Landlock, Windows AppContainer). Writes land only in the granted workspace — and every action reports Verified, Failed, or Unverifiable, never a guess.",
+      },
+      {
         title: "Your desktop is the canvas",
-        body: "Click buttons, type text, read UI trees, take screenshots. Agents act on your computer — not just chat.",
+        body: "Click buttons, type text, read UI trees, take screenshots. The agent acts on your computer — not just chat.",
       },
       {
         title: "Your browser, automated",
         body: "Navigate, fill forms, capture network requests, debug console errors with sourcemaps. The agent debugs like a developer.",
       },
       {
-        title: "Your tools, connected",
-        body: "MCP servers, shell commands, file operations, AppleScript. Bring your own ecosystem into the loop.",
-      },
-      {
-        title: "Your data, private",
-        body: "Memory, knowledge bases and artifacts stay on your machine, with no service of ours in the middle. Only the endpoints you configure — your model provider, the chat channels you connect — see what you send them.",
-      },
-      {
-        title: "Every platform, one agent",
-        body: "macOS, Windows, Linux, iOS, Android. The same runtime and memory, on every device you own.",
+        title: "Native, cross-platform",
+        body: "The same action ladder over each OS's own integration: UIAutomation on Windows, AX + AppleScript on macOS, AT-SPI on Linux, an accessibility-tree device tool on Android.",
       },
       {
         title: "Multiple models, one agent",
@@ -127,7 +127,7 @@ const en = {
     termRunning: "gateway running at http://127.0.0.1:18080",
   },
   footer: {
-    tagline: "AI agents that control your computer. Local-first, one runtime, every device.",
+    tagline: "A personal agent that runs on your own machine — acts on your desktop, inside a fence it cannot step out of.",
     product: "Product",
     community: "Community",
     features: "Features",
@@ -156,11 +156,11 @@ const zh: Dict = {
     closeMenu: "关闭菜单",
   },
   hero: {
-    badge: "Syscity · AI 智能体系统",
-    titleTop: "一个智能体运行时，",
-    titleBottom: "覆盖每一台设备。",
+    badge: "Syscity · 个人智能体",
+    titleTop: "一个跑在你自己机器上",
+    titleBottom: "的智能体。",
     subtitle:
-      "Syscity 把大语言模型变成住在你电脑里的智能体——点击按钮、浏览网页、运行代码、管理文件。原生支持 macOS、Windows、Linux、iOS 和 Android。数据留在本机，只有你指向的地方会收到它——你配置的模型服务，以及你接入的聊天渠道或 MCP 服务器。",
+      "Syscity 真正操控你的桌面——点击、输入、读取 UI 树——并运行在内核围栏之内，所以它能替你操作电脑，却无法越界。文件、记忆和知识库永不离机，引擎不上报任何遥测。原生支持 macOS、Windows、Linux 和 Android。",
     getStarted: "开始使用",
     viewOnGithub: "在 GitHub 查看",
     copyInstall: "复制安装命令",
@@ -182,8 +182,16 @@ const zh: Dict = {
     titleBefore: "为什么选择",
     titleBrand: "Syscity",
     titleAfter: "？",
-    lead: "市面上大多数“AI 智能体”只是带函数调用的聊天机器人。Syscity 的智能体真正掌控你的电脑——而不只是你的 API 密钥。",
+    lead: "市面上大多数“AI 智能体”要么是带函数调用的聊天机器人，要么是跑在别人服务器上、操作虚拟桌面的云服务。Syscity 跑在你自己的机器上，真正替你操作桌面，并被约束在一道它无法越出的围栏之内。",
     items: [
+      {
+        title: "在你自己机器上，而非服务器",
+        body: "智能体运行时就是你电脑上的进程。文件、记忆和知识库永不离机；只有你指向的地方会收到内容。引擎不上报任何遥测。",
+      },
+      {
+        title: "设计上就有边界",
+        body: "Shell 与代码执行跑在操作系统级写围栏之下（macOS Seatbelt、Linux Landlock、Windows AppContainer）。写入只落在授权的工作区里，且每个动作都报告 Verified / Failed / Unverifiable，从不靠猜。",
+      },
       {
         title: "桌面就是画布",
         body: "点击按钮、输入文字、读取 UI 树、截取屏幕。智能体直接操作你的电脑，而不只是陪你聊天。",
@@ -193,16 +201,8 @@ const zh: Dict = {
         body: "导航、填表单、抓网络请求、结合 sourcemap 排查控制台报错。智能体像开发者一样调试。",
       },
       {
-        title: "连接你的工具",
-        body: "MCP 服务、Shell 命令、文件操作、AppleScript。把你自己的生态接入整个循环。",
-      },
-      {
-        title: "数据完全私有",
-        body: "记忆、知识库和产物文件都留在你自己的机器上，中间没有我们的服务。只有你配置的端点——模型服务、你接入的聊天渠道——会看到你发给它们的内容。",
-      },
-      {
-        title: "全平台，同一个智能体",
-        body: "macOS、Windows、Linux、iOS、Android。同一套运行时和记忆，跟着你走每一台设备。",
+        title: "原生，跨平台",
+        body: "同一套动作阶梯，分别接在各自 OS 的原生集成上：Windows 的 UIAutomation、macOS 的 AX + AppleScript、Linux 的 AT-SPI、Android 的无障碍树设备工具。",
       },
       {
         title: "多模型，同一个智能体",
@@ -260,7 +260,7 @@ const zh: Dict = {
     termRunning: "网关运行于 http://127.0.0.1:18080",
   },
   footer: {
-    tagline: "掌控你电脑的 AI 智能体。本地优先，一套运行时，覆盖每一台设备。",
+    tagline: "跑在你自己机器上的个人智能体——替你操作桌面，却困在一道无法越出的围栏里。",
     product: "产品",
     community: "社区",
     features: "功能",
