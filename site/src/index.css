@@ -96,7 +96,7 @@ body {
  * viewport, so the demo's rounded corners and hairline border would leave black
  * wedges at the corners and a visible seam. Filling with the page colour and
  * squaring the corners removes both. The clip itself keeps its own aspect ratio
- * (`object-contain`) so a 1600×662 recording letterboxes against the page
+ * (`object-contain`) so a 1280×760 recording letterboxes against the page
  * colour on a portrait phone rather than being cropped or stretched.
  *
  * The `-webkit-` selector is Safari's; it is a selector alias, not a second

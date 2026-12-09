@@ -2,33 +2,18 @@ import { useEffect, useRef, useState } from "react";
 import { Maximize2, Minimize2 } from "lucide-react";
 import { useLanguage } from "../i18n";
 
-import demoMp4 from "../assets/demo-desktop.mp4";
-import demoPoster from "../assets/demo-desktop-poster.webp";
-import demoWebm from "../assets/demo-desktop.webm";
-import androidDarkAvif from "../assets/mobile-android-dark.avif";
-import androidDarkWebp from "../assets/mobile-android-dark.webp";
-import androidLightAvif from "../assets/mobile-android-light.avif";
-import androidLightWebp from "../assets/mobile-android-light.webp";
-import iosDarkAvif from "../assets/mobile-ios-dark.avif";
-import iosDarkWebp from "../assets/mobile-ios-dark.webp";
-import iosLightAvif from "../assets/mobile-ios-light.avif";
-import iosLightWebp from "../assets/mobile-ios-light.webp";
+import demoMp4 from "../assets/demo-highlight.mp4";
+import demoPoster from "../assets/demo-highlight-poster.webp";
+import demoWebm from "../assets/demo-highlight.webm";
 
-/** The demo clip's encoded size. It is a composite: the app and the Linux
- * desktop it drove, side by side, with a caption band along the bottom, so the
- * frame is wider and taller than a plain 1200×566 screen recording. `Demo.tsx`
- * reserves exactly this box before the clip decodes, so the poster and the
- * video are the same shape. */
-const DEMO_W = 1600;
-const DEMO_H = 662;
-
-/** The phone screenshots' encoded size. The Android capture is 26 px taller
- * than the iOS one, so the two are declared separately — a shared height
- * would reserve the wrong box for one of them and shift the layout when it
- * decoded. */
-const SHOT_W = 480;
-const IOS_SHOT_H = 1040;
-const ANDROID_SHOT_H = 1066;
+/** The highlight clip's encoded size (1280×760). `Demo.tsx` reserves exactly
+ * this box before the clip decodes, so the poster and the video are the same
+ * shape and starting playback moves nothing. The clip is a three-beat push-in
+ * cut by `scripts/make-demo-highlight.sh` from the authored three-panel
+ * composite: the instruction, the three-step ladder, then the terminal
+ * result. */
+const DEMO_W = 1280;
+const DEMO_H = 760;
 
 /**
  * Play `video` once it scrolls into view, and never for a visitor who asked
@@ -218,58 +203,6 @@ export default function Demo() {
         {t.demo.captionBefore} <code className="font-mono">{t.demo.captionTool}</code>
         {t.demo.captionAfter}
       </p>
-
-      {/* Mobile app screenshots (iOS + Android), below the demo animation.
-          Each visitor downloads one theme's set: the dark sources are
-          media-scoped, so a dark-mode browser never fetches the light pair. */}
-      {/* Two 258 px-wide screenshots plus the gap need 532 px; a phone has
-          ~327. Left as a non-wrapping flex row the pair was shrunk to 148/163
-          px and `object-contain` letterboxed the capture inside a 560 px box
-          — the screenshots read as tiny and half-empty. Wrapping (and
-          refusing to shrink) puts them one above the other there, at full
-          size, and keeps the side-by-side row on anything wider. */}
-      <div className="mt-10 flex flex-wrap justify-center gap-4">
-        <figure className="flex shrink-0 flex-col items-center">
-          <picture>
-            <source media="(prefers-color-scheme: dark)" type="image/avif" srcSet={iosDarkAvif} />
-            <source media="(prefers-color-scheme: dark)" type="image/webp" srcSet={iosDarkWebp} />
-            <source type="image/avif" srcSet={iosLightAvif} />
-            <source type="image/webp" srcSet={iosLightWebp} />
-            <img
-              src={iosLightWebp}
-              alt="Syscity on iOS"
-              width={SHOT_W}
-              height={IOS_SHOT_H}
-              className="card h-[560px] w-auto rounded-2xl object-contain"
-              loading="lazy"
-              decoding="async"
-            />
-          </picture>
-          <figcaption className="mt-2 text-sm text-muted">{t.demo.iosCaption}</figcaption>
-        </figure>
-        <figure className="flex shrink-0 flex-col items-center">
-          <picture>
-            <source
-              media="(prefers-color-scheme: dark)"
-              type="image/avif"
-              srcSet={androidDarkAvif}
-            />
-            <source media="(prefers-color-scheme: dark)" type="image/webp" srcSet={androidDarkWebp} />
-            <source type="image/avif" srcSet={androidLightAvif} />
-            <source type="image/webp" srcSet={androidLightWebp} />
-            <img
-              src={androidLightWebp}
-              alt="Syscity on Android"
-              width={SHOT_W}
-              height={ANDROID_SHOT_H}
-              className="card h-[560px] w-auto rounded-2xl object-contain"
-              loading="lazy"
-              decoding="async"
-            />
-          </picture>
-          <figcaption className="mt-2 text-sm text-muted">{t.demo.androidCaption}</figcaption>
-        </figure>
-      </div>
     </section>
   );
 }

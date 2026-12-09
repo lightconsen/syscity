@@ -23,25 +23,17 @@ SRC=public/assets
 OUT=src/assets
 mkdir -p "$OUT"
 
-# ── Phone screenshots: PNG → WebP (primary) + AVIF (smallest) ──────────────
-# Both themes, because the page picks one with `<picture>` +
-# `prefers-color-scheme`: each visitor downloads one set, not both.
-for name in mobile-ios-light mobile-ios-dark mobile-android-light mobile-android-dark; do
-  cwebp -quiet -q 82 -m 6 "$SRC/$name.png" -o "$OUT/$name.webp"
-  avifenc -q 62 --speed 4 -s 8 "$SRC/$name.png" "$OUT/$name.avif" >/dev/null
-done
-
 # ── Logo: 192×172 PNG used at 20–80 px ─────────────────────────────────────
 # One WebP is enough; it lands under 5 KB.
 cwebp -quiet -q 88 -m 6 -alpha_q 100 "$SRC/../syscity.png" -o "$OUT/syscity.webp"
 
 # ── Demo clip ───────────────────────────────────────────────────────────────
-# NOT generated here. The landing page's demo is a composite screen recording —
-# the app next to the Linux desktop it drove, with captions burned in — that is
-# cut by hand from a real run, not derived from a checked-in GIF. The previous
-# per-theme `demo-light`/`demo-dark` pair came from `public/assets/*.gif` and no
-# longer exists; `src/assets/demo-desktop.mp4|webm|-poster.webp` is authored, so
-# re-running this script must not overwrite or recreate the old pair.
+# NOT generated here. The landing page's demo is a three-beat highlight cut by
+# `make-demo-highlight.sh` from the authored three-panel composite
+# (`src/assets/demo-desktop.mp4`, the app + the Linux desktop it drove, with
+# captions burned in). Re-run that script — not this one — to rebuild the
+# highlight after changing the composite. The phone screenshots this script
+# used to emit are gone: the landing page no longer shows them.
 
 echo "Generated:"
 ls -la "$OUT" | awk 'NF>3 && $9 !~ /^\.\.?$/ {printf "  %-32s %7.0f KB\n", $9, $5/1024}'
