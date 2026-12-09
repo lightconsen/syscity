@@ -49,26 +49,47 @@ needs WebDriverAgent, which is not implemented yet.
 
 ## Why Syscity?
 
-Most "AI agents" today are just chatbots with function calling — they can fetch
-data or send emails, but they can't *act* on your machine. Syscity is
-different:
+Most "AI agents" today are either chatbots with function calling — they can
+fetch data or send emails but can't *act* on your machine — or a cloud
+computer-use service that drives a virtual desktop on someone else's server.
+Syscity is neither.
 
-**Syscity agents control your computer, not just your API keys.**
+**Syscity is a personal agent that runs on your own machine.** It controls your
+desktop for real — clicking, typing, reading UI trees, taking screenshots — and
+it runs inside a kernel fence, so it can act on your computer without being able
+to wander off it.
 
+- **Your machine, not a server** — The agent runtime is your computer's process.
+  Your files, memory and knowledge bases never leave it. There is no service of
+  ours in the middle; what leaves goes only where you point it — your model
+  provider, the chat channel you connect, the MCP server you add. The engine
+  sends no telemetry.
+- **Bounded, and it says so** — Shell and code-execution packets run under an
+  OS-level write fence (macOS Seatbelt, Linux Landlock, Windows AppContainer).
+  Writes land only in the granted workspace; `.git` and `.syscity` are never
+  writable even inside it. Every action carries a machine-readable effect —
+  `Verified`, `Failed`, or `Unverifiable` — and a parse that fails is
+  `Unverifiable`, never `Done`. Nothing is reported as done because the model
+  said so.
+- **Ask before acting** — Tool calls that touch something irreversible land in
+  an approval queue. With no human reachable, the gate fails closed; it never
+  runs ungated because nobody was there to ask.
 - **Your desktop is the canvas** — Click buttons, type text, read UI trees, take
-  screenshots. Not just chat.
+  screenshots. The agent acts on your computer, not just talks about it.
 - **Your browser, automated** — Navigate, fill forms, capture network requests,
   debug console errors with sourcemaps. The agent debugs like a developer.
 - **Your tools, connected** — MCP servers, shell commands, file operations,
   AppleScript. Bring your own ecosystem.
-- **Your data, private** — Memory, knowledge bases and artifacts live on your
-  machine, with no service of ours in the middle. Only the endpoints you
-  configure — your model provider, the chat channels you connect — see what you
-  send them.
-- **Every platform, one agent** — macOS, Windows, Linux, iOS, Android. The same
-  local runtime and memory, on every device you own.
 - **Multiple models, one agent** — Swap between OpenAI, Anthropic, DeepSeek,
   GLM, Ollama, or custom endpoints. Use the right model for each task.
+
+**Native on macOS, Windows, Linux and Android.** Each platform exposes the same
+action ladder — accessibility action, then a pixel click, then keyboard, then the
+page protocol — over its own OS integration (UIAutomation on Windows, AX +
+AppleScript on macOS, AT-SPI on Linux, an accessibility-tree device tool on
+Android). iOS runs the same runtime for chat, voice, camera and device tools;
+full touch automation there still needs WebDriverAgent and is not implemented
+yet.
 
 You don't need a new IDE, a cloud subscription, or a complex deployment. Just
 `curl | bash` and start.

@@ -21,13 +21,16 @@
   </a>
 </p>
 
-Syscity is an **agent system** — a runtime that lets AI agents act on your computer. Unlike chatbots that only read and write text, Syscity agents can **control your desktop**, **execute code**, **operate your browser**, and **manage your files**.
+Syscity is a **personal agent that runs on your own machine**. It controls your desktop — clicking, typing, reading UI trees, taking screenshots — and it does so **inside a kernel fence**, so it can act on your computer without being able to wander off it.
 
-Traditional AI lives inside a browser tab. Syscity lives inside your machine.
+Two things make it different from a cloud "computer use" agent or a chatbot with function calling:
 
-**One agent runtime, every device.** Run the same local agent on **macOS**, **Windows**, **Linux**, **iOS**, and **Android** — your data, memory, and tools stay on your machine. What leaves it goes where you point it: your model provider, and any chat channel or MCP server you connect.
+- **Your machine, not a server.** The agent runtime *is* your computer's process. Your files, memory and knowledge bases never leave it. There is no service of ours in the middle — what leaves goes only where you point it: your model provider, and the chat channel or MCP server you connect. The engine sends no telemetry.
+- **Bounded by design.** Shell and code-execution packets run under an OS-level write fence (macOS Seatbelt, Linux Landlock, Windows AppContainer) that even the agent cannot step outside: writes land only in the granted workspace, `.git` and `.syscity` are never writable, and every action carries a machine-readable effect — `Verified`, `Failed`, or `Unverifiable` — instead of a guess. Tool calls that need a human land in an approval queue; nothing is silent.
 
-**For developers** who want to build LLM-powered automation. **For power users** who want AI to control their desktop, not just chat.
+For developers who want an LLM-powered agent with real hands, and for anyone who wants automation on their own machine without handing the machine to a cloud.
+
+**Native on macOS, Windows, Linux and Android** — desktop control, browser, shell, files and code execution, with deep platform integration (UIA on Windows, AX + AppleScript on macOS, AT-SPI on Linux, an accessibility-tree-driven device tool on Android). iOS runs the same runtime for chat, voice, camera and device tools; full touch automation there still needs WebDriverAgent and is not implemented yet.
 
 <img src="docs/assets/demo-desktop.gif" alt="Syscity demo — an agent opens a terminal on a real Linux desktop, runs a command, and shows each step in the run panel" width="800" />
 <br/>
