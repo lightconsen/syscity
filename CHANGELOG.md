@@ -11,6 +11,60 @@ if no section matches, the release falls back to auto-generated notes.
 
 ## [Unreleased]
 
+## [0.3.27] - 2026-12-09
+
+### Added
+
+- **Indexed tool surface.** When the serialised tool manifest exceeds 32 KiB
+  or 10% of the model's context window, the model is offered
+  `tool_search` / `tool_describe` / `tool_call` instead of every tool schema.
+  Visibility only — `tool_call` runs the named tool through the ordinary gate
+  (allowlist, permissions, approval, fence, audit). Gated by
+  `ToolContext::indexed_tools` so the bridge dispatches only on the surface
+  where it was advertised.
+- **Per-role auxiliary models.** New `[model_roles]` config and
+  `ModelRouter::complete_for_role` / `role_model`, wired for session titles,
+  context compaction (only when configured) and the online judge fallback, so
+  a six-word title no longer pays the default model's price.
+- **Cache TTL tier per provider.** `ProviderConfig.cache_ttl` (`"5m"` default,
+  `"1h"` for long low-frequency sessions) threaded through to the Anthropic
+  provider; a typo falls back to five minutes.
+
+### Changed
+
+- **Tool-manifest decision is cached.** `ToolRegistry::epoch()` (bumped on
+  every registration/removal/breaker change) keys the indexed-surface
+  decision, so the full manifest scan runs once per registry change instead of
+  twice per round.
+- **CJK-aware token estimate.** All estimators now count unspaced scripts
+  (CJK/Hangul) per character instead of `bytes / 4`, which under-counted them
+  by 30–50% and delayed compaction until after the provider rejected the
+  request.
+
+### Fixed
+
+- **CJK session titles.** `clean_session_title` byte-sliced a fixed offset,
+  panicking on any 14+ character Chinese title inside a spawned task, so every
+  Chinese conversation silently lost its title; the LLM title gate also
+  counted a whole Chinese sentence as one word. Now char-wise truncation +
+  `approx_word_count`.
+- **Anthropic cache accounting.** `input_tokens` excludes the cache read/write
+  fields, so using it as `prompt_tokens` made the cache-hit rate exceed 1 and
+  dropped cache cost from every budget; the full usage (cache reads at 0.1×,
+  writes at 1.25×) now feeds CostGuard, ModelCost and the usage tracker.
+- **Over-cap tool calls are named.** `max_tools_per_round` was a bare
+  `.take()`: over-cap calls vanished from the batch with no result. Each
+  skipped call (over the cap / duplicate / out of scope) now carries a named
+  result, merged back 1:1 in proposal order.
+- **Observe volume budgeting.** `ObserveConfig` gains `sample_rate` (fraction
+  of turns recorded, deterministic on the turn id) and `full_trace` (skip the
+  unbounded `full.json` while keeping the bounded `summary.json`).
+
+### Dependencies
+
+- serde_json 1.0.157 (RUSTSEC-2026-0649/0650/0659: stack overflow on
+  untrusted `Value`, `RawValue` validation skip, non-UTF-8 error message).
+
 ## [0.3.26] - 2026-12-06
 
 ### Security
