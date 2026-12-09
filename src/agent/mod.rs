@@ -303,6 +303,19 @@ pub struct Agent {
     /// 风险信号收集进 pending 池（additive，不改判）。`min_retention_ratio`
     /// 同时传给 `TurnMetricsCollector` 以量化 `quality_flag`。
     compression_quality: crate::gateway::config::CompressionQualityConfig,
+    /// Observability policy for per-turn records: sampling rate and whether
+    /// the full trace is persisted. Defaults to "record every turn, keep the
+    /// full trace", matching the prior behaviour.
+    observe_config: crate::gateway::config::ObserveConfig,
+    /// Cached result of the indexed-surface decision, keyed by the tool
+    /// registry's mutation epoch.
+    ///
+    /// The decision needs a full `get_available()` + serialise pass over every
+    /// tool; doing that twice per tool round (once to advertise, once to gate
+    /// `tool_call`) is the cost this cache removes. An unchanged registry
+    /// epoch means the manifest — and therefore the decision — is unchanged,
+    /// so a repeat call is a load, not a rescan.
+    indexed_surface_cache: std::sync::Arc<std::sync::Mutex<Option<(u64, bool)>>>,
     /// Production turn sampling store. When attached (and `sampling.enabled`),
     /// a subset of completed turns is persisted to `turn_samples` for the
     /// scoring / compression-gate / feedback / shadow-replay pipelines.

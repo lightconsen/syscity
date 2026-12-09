@@ -71,6 +71,8 @@ impl Agent {
             pending_badcase_store: None,
             online_monitoring: crate::gateway::config::OnlineMonitoringConfig::default(),
             compression_quality: crate::gateway::config::CompressionQualityConfig::default(),
+            observe_config: crate::gateway::config::ObserveConfig::default(),
+            indexed_surface_cache: std::sync::Arc::new(std::sync::Mutex::new(None)),
             sample_store: None,
             sampling: crate::gateway::config::OnlineSamplingConfig::default(),
         }
@@ -553,6 +555,13 @@ impl Agent {
         cfg: crate::gateway::config::CompressionQualityConfig,
     ) -> Self {
         self.compression_quality = cfg;
+        self
+    }
+
+    /// Attach the per-turn observability policy (sampling rate + full-trace
+    /// switch). Defaults to recording every turn with the full trace.
+    pub fn with_observe_config(mut self, cfg: crate::gateway::config::ObserveConfig) -> Self {
+        self.observe_config = cfg;
         self
     }
 

@@ -208,6 +208,16 @@ pub struct ProviderConfig {
     /// Retry delay base
     #[serde(default = "default_retry_delay_ms")]
     pub retry_delay_ms: u64,
+    /// Prompt-cache TTL tier for the Anthropic protocol.
+    ///
+    /// `"5m"` (the default) is the five-minute tier: writes at 1.25× input,
+    /// the right choice unless turns are genuinely minutes apart. `"1h"` writes
+    /// at 2×, so it pays off only for long, low-frequency sessions. Ignored by
+    /// providers that are not the Anthropic protocol (the same wire format on a
+    /// relay is not guaranteed to accept the extension; the cache markers are
+    /// only applied to Anthropic's own host regardless).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_ttl: Option<String>,
 }
 
 fn default_timeout() -> Duration {
@@ -856,6 +866,7 @@ mod tests {
             timeout: Duration::from_secs(30),
             max_retries: 3,
             retry_delay_ms: 1000,
+            cache_ttl: None,
         };
 
         // api_keys takes precedence over api_key
@@ -890,6 +901,7 @@ mod tests {
             timeout: Duration::from_secs(30),
             max_retries: 3,
             retry_delay_ms: 1000,
+            cache_ttl: None,
         };
         assert_eq!(config.effective_key(None).await, "");
 
@@ -1029,6 +1041,7 @@ mod tests {
             timeout: Duration::from_secs(30),
             max_retries: 3,
             retry_delay_ms: 1000,
+            cache_ttl: None,
         };
         let proxy = ProviderConfig {
             provider_type: ProviderType::OpenAi,
@@ -1045,6 +1058,7 @@ mod tests {
             timeout: Duration::from_secs(30),
             max_retries: 3,
             retry_delay_ms: 1000,
+            cache_ttl: None,
         };
         let mut config = ModelRouterConfig::default();
         config.providers.insert("deepseek".to_string(), direct);
@@ -1117,6 +1131,7 @@ mod tests {
             timeout: Duration::from_secs(30),
             max_retries: 3,
             retry_delay_ms: 1000,
+            cache_ttl: None,
         }
     }
 }

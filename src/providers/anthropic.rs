@@ -30,6 +30,10 @@ pub struct AnthropicProvider {
     stream_family_override: Option<ProviderStreamFamily>,
     /// Maximum context length (0 = use model-based estimate).
     max_context: usize,
+    /// Prompt-cache TTL tier (`FiveMinutes` by default). Set from
+    /// `ProviderConfig.cache_ttl`; only the five-minute tier is exposed via
+    /// config today, but the one-hour tier parses and is used when configured.
+    cache_ttl: super::anthropic_cache::CacheTtl,
 }
 
 /// Anthropic API request body
@@ -351,6 +355,7 @@ impl AnthropicProvider {
             gateway_client,
             stream_family_override: None,
             max_context: 0,
+            cache_ttl: super::anthropic_cache::CacheTtl::FiveMinutes,
         })
     }
 
@@ -378,6 +383,11 @@ impl AnthropicProvider {
         this.default_model = config.model.clone();
         this.stream_family_override = Some(config.stream_family);
         this.max_context = config.max_context;
+        this.cache_ttl = config
+            .cache_ttl
+            .as_deref()
+            .map(super::anthropic_cache::CacheTtl::parse)
+            .unwrap_or(super::anthropic_cache::CacheTtl::FiveMinutes);
         Ok(this)
     }
 
@@ -789,10 +799,7 @@ impl Provider for AnthropicProvider {
         // is the five-minute default: Syscity has no idle-gap measurement to
         // justify the 2x write cost of the one-hour tier.
         let _breakpoints = if super::anthropic_cache::endpoint_honours_cache_control(&request_url) {
-            super::anthropic_cache::apply_cache_control(
-                &mut body_value,
-                super::anthropic_cache::CacheTtl::FiveMinutes,
-            )
+            super::anthropic_cache::apply_cache_control(&mut body_value, self.cache_ttl)
         } else {
             0
         };
@@ -846,10 +853,7 @@ impl Provider for AnthropicProvider {
         // re-sends it), so leaving it unmarked would cache nothing in the common
         // case.
         let _breakpoints = if super::anthropic_cache::endpoint_honours_cache_control(&request_url) {
-            super::anthropic_cache::apply_cache_control(
-                &mut body_value,
-                super::anthropic_cache::CacheTtl::FiveMinutes,
-            )
+            super::anthropic_cache::apply_cache_control(&mut body_value, self.cache_ttl)
         } else {
             0
         };

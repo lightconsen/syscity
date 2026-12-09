@@ -660,6 +660,7 @@ mod tests {
                     timeout: std::time::Duration::from_secs(30),
                     max_retries: 1,
                     retry_delay_ms: 10,
+                    cache_ttl: None,
                 },
             )
             .await

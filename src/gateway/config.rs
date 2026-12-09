@@ -619,11 +619,42 @@ pub struct ObserveConfig {
     /// Keep turn records for this many days. Records older than this are
     /// pruned at daemon startup. `0` disables auto-cleanup.
     pub retention_days: u32,
+    /// Fraction of turns whose *record* is written, in `[0.0, 1.0]`.
+    ///
+    /// `1.0` (the default) records every turn — the behaviour before this
+    /// knob existed. A value in `(0.0, 1.0)` keeps roughly that fraction via a
+    /// cheap deterministic per-turn-id hash, so a high-traffic deployment can
+    /// bound disk use without turning observability off. `0.0` records none.
+    pub sample_rate: f64,
+    /// Whether to persist the untruncated `full.json` trace per turn.
+    ///
+    /// The bounded `summary.json` is always written; `full.json` is the
+    /// append-only, untruncated request/response trace that is the raw
+    /// material for offline improvement — and the part that grows without
+    /// bound. `true` (the default) keeps it, matching prior behaviour. Set
+    /// `false` to keep only the summary metrics and bound per-turn disk use.
+    pub full_trace: bool,
 }
 
 impl Default for ObserveConfig {
     fn default() -> Self {
-        Self { retention_days: 30 }
+        Self {
+            retention_days: 30,
+            sample_rate: 1.0,
+            full_trace: true,
+        }
+    }
+}
+
+impl ObserveConfig {
+    /// Whether the turn identified by `turn_id` should have its record
+    /// written, per [`Self::sample_rate`].
+    ///
+    /// Deterministic on the turn id, so replaying the same turn id makes the
+    /// same decision (unlike `rand`, which would record a different subset on
+    /// a retry). Rate `<= 0.0` keeps nothing; `>= 1.0` keeps everything.
+    pub fn keeps_turn(&self, turn_id: &str) -> bool {
+        crate::observe::keep_turn(turn_id, self.sample_rate)
     }
 }
 
@@ -3012,6 +3043,53 @@ shared_token = "abc"
         assert!(default.model_roles.is_empty());
     }
 
+    /// `[observe]` defaults to recording every turn with the full trace, so
+    /// existing deployments are unchanged; the sampling knob is deterministic
+    /// on the turn id.
+    #[test]
+    fn observe_config_defaults_and_sampling() {
+        let d = ObserveConfig::default();
+        assert_eq!(d.retention_days, 30);
+        assert_eq!(d.sample_rate, 1.0);
+        assert!(d.full_trace);
+
+        // Rate 1.0 keeps everything; rate 0.0 keeps nothing.
+        let keep_all = ObserveConfig {
+            sample_rate: 1.0,
+            ..ObserveConfig::default()
+        };
+        assert!(keep_all.keeps_turn("any-turn"));
+        let keep_none = ObserveConfig {
+            sample_rate: 0.0,
+            ..ObserveConfig::default()
+        };
+        assert!(!keep_none.keeps_turn("any-turn"));
+
+        // A mid rate is deterministic: the same id always gets the same answer.
+        let half = ObserveConfig {
+            sample_rate: 0.5,
+            ..ObserveConfig::default()
+        };
+        assert_eq!(half.keeps_turn("turn-x"), half.keeps_turn("turn-x"));
+    }
+
+    /// A provider table may set `cache_ttl`; absent, it is `None` (five-minute
+    /// default at the provider).
+    #[test]
+    fn provider_cache_ttl_parses_and_defaults_to_none() {
+        let cfg: GatewayConfig = toml::from_str(
+            "[providers.anthropic]\nprovider_type = \"anthropic\"\nmodels = [\"claude\"]\ncache_ttl = \"1h\"\n",
+        )
+        .expect("parse provider with cache_ttl");
+        assert_eq!(cfg.providers["anthropic"].cache_ttl.as_deref(), Some("1h"));
+
+        let cfg: GatewayConfig = toml::from_str(
+            "[providers.anthropic]\nprovider_type = \"anthropic\"\nmodels = [\"claude\"]\n",
+        )
+        .expect("parse provider without cache_ttl");
+        assert_eq!(cfg.providers["anthropic"].cache_ttl, None);
+    }
+
     /// `[security] fence_namespaces` parses all three postures, defaults to
     /// `auto` when the key is absent, and rejects unknown spellings — a
     /// typo'd posture silently meaning "off" would be a fence with a hole.
@@ -3103,6 +3181,7 @@ shared_token = "abc"
                 timeout: std::time::Duration::from_secs(30),
                 max_retries: 3,
                 retry_delay_ms: 1000,
+                cache_ttl: None,
             },
         );
         assert_eq!(config.provider_for_model("deepseek-chat"), Some("deepseek"));

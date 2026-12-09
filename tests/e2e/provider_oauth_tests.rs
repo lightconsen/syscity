@@ -42,6 +42,7 @@ fn add_oauth_provider(config: &mut GatewayConfig, id: &str, token_url: String) {
             timeout: Duration::from_secs(30),
             max_retries: 3,
             retry_delay_ms: 1000,
+            cache_ttl: None,
         },
     );
 }

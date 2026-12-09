@@ -72,6 +72,7 @@ impl ModelRouter {
                 // `model: None` request (query expansion, utility calls) would
                 // send the wrong model to the configured endpoint.
                 model: (!config.default_model.is_empty()).then(|| config.default_model.clone()),
+                cache_ttl: config.cache_ttl.clone(),
                 ..ProviderOverrides::default()
             },
         )? as Arc<dyn Provider + Send + Sync>;

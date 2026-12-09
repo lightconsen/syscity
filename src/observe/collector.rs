@@ -26,6 +26,25 @@ use super::TurnMetricsSink;
 /// In-memory cap for accumulated streamed text / reasoning (abort fallback).
 const MAX_PARTIAL_BYTES: usize = 64 * 1024;
 
+/// Deterministic per-turn sampling decision (see `ObserveConfig::keeps_turn`).
+///
+/// Public so the config type and the collector share exactly one rule; the
+/// collector owns the turn id the decision hashes on, the config exposes it
+/// for `sample_rate`.
+pub fn keep_turn(turn_id: &str, sample_rate: f64) -> bool {
+    if sample_rate >= 1.0 {
+        return true;
+    }
+    if sample_rate <= 0.0 {
+        return false;
+    }
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    turn_id.hash(&mut hasher);
+    let frac = (hasher.finish() % 10_000) as f64 / 10_000.0;
+    frac < sample_rate
+}
+
 struct OpenRound {
     round: u32,
     provider: String,
@@ -74,6 +93,10 @@ pub struct TurnMetricsCollector {
     /// `CompressionQualityConfig.min_retention_ratio`; defaults to
     /// [`DEFAULT_MIN_RETENTION_RATIO`]. `<= 0.0` disables the flag.
     min_retention_ratio: f64,
+    /// Whether this turn is sampled in for recording at all (see
+    /// [`Self::with_writer_and_policy`]). When `false`, no JSON is written and
+    /// the metrics sink is skipped.
+    record: bool,
     terminal: bool,
     writer: Arc<TurnMetricsWriter>,
     metrics_sink: Option<Arc<dyn TurnMetricsSink>>,
@@ -103,6 +126,20 @@ impl TurnMetricsCollector {
     }
 
     pub fn with_writer(ctx: TurnContext, writer: Arc<TurnMetricsWriter>) -> Self {
+        Self::with_writer_and_policy(ctx, writer, 1.0)
+    }
+
+    /// Like [`Self::with_writer`], but samples this turn in at `sample_rate`.
+    ///
+    /// The decision is deterministic on the generated turn id (see
+    /// `ObserveConfig::keeps_turn`): rate `>= 1.0` keeps every turn, `<= 0.0`
+    /// keeps none. A turn that is not kept writes nothing and skips the
+    /// metrics sink — it runs normally, it is simply not observed.
+    pub fn with_writer_and_policy(
+        ctx: TurnContext,
+        writer: Arc<TurnMetricsWriter>,
+        sample_rate: f64,
+    ) -> Self {
         let TurnContext {
             session_id,
             conversation_id,
@@ -112,6 +149,8 @@ impl TurnMetricsCollector {
             user_message,
             enqueued_at,
         } = ctx;
+        let turn_id = uuid::Uuid::new_v4().to_string();
+        let record = keep_turn(&turn_id, sample_rate);
         let now = Instant::now();
         let queue_wait_ms = enqueued_at.map(|t| {
             chrono::Utc::now()
@@ -120,7 +159,7 @@ impl TurnMetricsCollector {
                 .max(0) as u64
         });
         Self {
-            turn_id: uuid::Uuid::new_v4().to_string(),
+            turn_id,
             session_id,
             conversation_id,
             agent_id,
@@ -144,6 +183,7 @@ impl TurnMetricsCollector {
             plan_snapshot: None,
             channel: None,
             min_retention_ratio: DEFAULT_MIN_RETENTION_RATIO,
+            record,
             terminal: false,
             writer,
             metrics_sink: None,
@@ -159,6 +199,13 @@ impl TurnMetricsCollector {
 
     pub fn turn_id(&self) -> &str {
         &self.turn_id
+    }
+
+    /// Whether this turn is being recorded (sampled in). `false` means the
+    /// collector is a no-op: nothing is written and no metrics row is
+    /// persisted.
+    pub fn is_recording(&self) -> bool {
+        self.record
     }
 
     /// The model that produced this turn's response. Empty when no LLM round
@@ -386,6 +433,9 @@ impl TurnMetricsCollector {
 
     /// Append a full-trace event to `full.json` immediately (true append-only).
     fn append_full_event(&self, event: &FullTraceEvent) {
+        if !self.record {
+            return;
+        }
         if let Err(e) = self.writer.append_event(&self.turn_id, event) {
             super::WRITE_FAILURES.fetch_add(1, Ordering::Relaxed);
             warn!("Failed to append full trace event for turn {}: {}", self.turn_id, e);
@@ -535,6 +585,9 @@ impl TurnMetricsCollector {
 
     async fn persist(&mut self, rec: TurnRecord) {
         self.terminal = true;
+        if !self.record {
+            return;
+        }
         if let Err(e) = self.writer.write(&rec).await {
             super::WRITE_FAILURES.fetch_add(1, Ordering::Relaxed);
             warn!("Failed to write turn observability record {}: {}", rec.turn_id, e);
@@ -626,7 +679,7 @@ impl crate::tools::TurnTrace for ActionTraceSink {
 
 impl Drop for TurnMetricsCollector {
     fn drop(&mut self) {
-        if self.terminal {
+        if self.terminal || !self.record {
             return;
         }
         // True future-drop abort: persist best-effort. (full.json events have

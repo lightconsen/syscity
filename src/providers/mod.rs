@@ -829,6 +829,10 @@ pub struct ProviderInstanceConfig {
     /// Populated by `resolve_provider` from `SYSCITY_PROVIDER_EXTRA_HEADERS`;
     /// protocol providers merge these after their fixed headers.
     pub extra_headers: Vec<(String, String)>,
+    /// Prompt-cache TTL tier for the Anthropic protocol (`"5m"` default,
+    /// `"1h"` for long low-frequency sessions). `None` means the default
+    /// five-minute tier. Ignored by non-Anthropic protocols.
+    pub cache_ttl: Option<String>,
 }
 
 /// Merge provider-specific `extra` parameters into a serialized request body.

@@ -1417,6 +1417,40 @@ async fn a_large_manifest_advertises_the_indexed_bridge_instead() {
     );
 }
 
+/// The indexed-surface decision is cached by the registry's mutation epoch:
+/// unchanged tools reuse the cached answer, and adding tools invalidates it.
+#[tokio::test]
+async fn indexed_surface_decision_is_cached_until_the_registry_changes() {
+    let registry = Arc::new(crate::tools::ToolRegistry::new());
+    // A fresh registry holds no tools: not degraded.
+    let agent = crate::agent::Agent::new(
+        crate::agent::AgentConfig::default(),
+        Arc::new(crate::providers::mock::MockProvider::new()),
+        registry.clone(),
+    );
+    assert!(!agent.indexed_surface_active(), "an empty registry does not degrade");
+
+    // Registering through an Arc bumps the epoch; the next query must
+    // recompute and see the new (still small) set.
+    let epoch_before = registry.epoch();
+    registry.register_dynamic(Arc::new(FatTool { name: "fat_0".into() }));
+    assert!(registry.epoch() > epoch_before, "dynamic registration bumps the epoch");
+    assert!(!agent.indexed_surface_active(), "one fat tool is still under the tripwire");
+
+    // Push it over the tripwire; the cached decision must be invalidated by
+    // the epoch bump and re-evaluated to `true`.
+    let dynamic: Vec<Arc<dyn crate::tools::Tool>> = (1..40)
+        .map(|i| Arc::new(FatTool { name: format!("fat_{i}") }) as Arc<dyn crate::tools::Tool>)
+        .collect();
+    for tool in dynamic {
+        registry.register_dynamic(tool);
+    }
+    assert!(
+        agent.indexed_surface_active(),
+        "the cache must recompute after enough tools are added"
+    );
+}
+
 /// A provider that asks for the same call on every round, for `rounds` rounds,
 /// then answers.
 struct SameCallEveryRound {

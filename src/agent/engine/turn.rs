@@ -8,6 +8,7 @@ use super::super::agent_cache::{are_tools_cacheable, should_use_cache_llm};
 use crate::channels::{IncomingMessage, OutgoingMessage};
 use crate::observe::{
     ChannelObservation, ErrorSource, TurnContext, TurnMetricsCollector, TurnMetricsSink,
+    TurnMetricsWriter,
 };
 use crate::providers::Message;
 use tracing::{debug, error, info, warn};
@@ -15,6 +16,24 @@ use tracing::{debug, error, info, warn};
 use super::super::*;
 
 impl Agent {
+    /// Build a per-turn observability collector that honours the agent's
+    /// `observe_config`: the sampling rate decides whether this turn is
+    /// recorded at all, and `full_trace` decides whether the untruncated
+    /// `full.json` is written (the bounded `summary.json` always is).
+    fn observe_collector(&self, ctx: TurnContext) -> TurnMetricsCollector {
+        let base = crate::dirs::turns_dir();
+        let writer = if self.observe_config.full_trace {
+            TurnMetricsWriter::new(base)
+        } else {
+            TurnMetricsWriter::without_full_trace(base)
+        };
+        TurnMetricsCollector::with_writer_and_policy(
+            ctx,
+            std::sync::Arc::new(writer),
+            self.observe_config.sample_rate,
+        )
+    }
+
     /// Begin-of-turn reset for the active plan surfaces.
     ///
     /// The currently effective plan is the todo list written during the most
@@ -191,20 +210,21 @@ impl Agent {
                     // no round record. Persist a lightweight turn record whose
                     // whole observable payload is the plan DAG snapshot (closes
                     // the §五 planner blind spot).
-                    let mut collector = TurnMetricsCollector::new(TurnContext {
-                        session_id: self.session_id.clone(),
-                        conversation_id: conversation_id.clone(),
-                        agent_id: self.agent_id.clone(),
-                        thread_id: format!("thread-{}", conversation_id),
-                        turn_index: 0,
-                        user_message: content.clone(),
-                        enqueued_at: None,
-                    })
-                    .with_metrics_sink(
-                        self.session_store
-                            .clone()
-                            .map(|s| -> Arc<dyn TurnMetricsSink> { s }),
-                    );
+                    let mut collector = self
+                        .observe_collector(TurnContext {
+                            session_id: self.session_id.clone(),
+                            conversation_id: conversation_id.clone(),
+                            agent_id: self.agent_id.clone(),
+                            thread_id: format!("thread-{}", conversation_id),
+                            turn_index: 0,
+                            user_message: content.clone(),
+                            enqueued_at: None,
+                        })
+                        .with_metrics_sink(
+                            self.session_store
+                                .clone()
+                                .map(|s| -> Arc<dyn TurnMetricsSink> { s }),
+                        );
                     collector
                         .record_plan_snapshot(crate::observe::record::PlanSnapshot::from(&plan));
                     collector.finish(&summary).await;
@@ -537,20 +557,21 @@ impl Agent {
                 // cache-hit rate / cost statistics stay accurate. The collector
                 // must be created BEFORE emitting Completed so the cache-hit
                 // turn has a stable turn_id for feedback.vote.
-                let mut cache_collector = TurnMetricsCollector::new(TurnContext {
-                    session_id: self.session_id.clone(),
-                    conversation_id: conversation_id.clone(),
-                    agent_id: self.agent_id.clone(),
-                    thread_id: format!("thread-{}", conversation_id),
-                    turn_index: 0,
-                    user_message: content.clone(),
-                    enqueued_at: Some(message.metadata.timestamp),
-                })
-                .with_metrics_sink(
-                    self.session_store
-                        .clone()
-                        .map(|s| -> Arc<dyn TurnMetricsSink> { s }),
-                );
+                let mut cache_collector = self
+                    .observe_collector(TurnContext {
+                        session_id: self.session_id.clone(),
+                        conversation_id: conversation_id.clone(),
+                        agent_id: self.agent_id.clone(),
+                        thread_id: format!("thread-{}", conversation_id),
+                        turn_index: 0,
+                        user_message: content.clone(),
+                        enqueued_at: Some(message.metadata.timestamp),
+                    })
+                    .with_metrics_sink(
+                        self.session_store
+                            .clone()
+                            .map(|s| -> Arc<dyn TurnMetricsSink> { s }),
+                    );
                 let cache_turn_id = cache_collector.turn_id().to_string();
 
                 // Notify completed with cached response
@@ -680,21 +701,22 @@ impl Agent {
         thread.turns[turn_idx].start();
 
         // Per-turn observability collector (persisted on finish/fail/abort).
-        let mut collector = TurnMetricsCollector::new(TurnContext {
-            session_id: self.session_id.clone(),
-            conversation_id: conversation_id.clone(),
-            agent_id: self.agent_id.clone(),
-            thread_id: thread.id.clone(),
-            turn_index: turn_idx,
-            user_message: content.clone(),
-            enqueued_at: Some(message.metadata.timestamp),
-        })
-        .with_metrics_sink(
-            self.session_store
-                .clone()
-                .map(|s| -> Arc<dyn TurnMetricsSink> { s }),
-        )
-        .with_min_retention_ratio(self.compression_quality.min_retention_ratio);
+        let mut collector = self
+            .observe_collector(TurnContext {
+                session_id: self.session_id.clone(),
+                conversation_id: conversation_id.clone(),
+                agent_id: self.agent_id.clone(),
+                thread_id: thread.id.clone(),
+                turn_index: turn_idx,
+                user_message: content.clone(),
+                enqueued_at: Some(message.metadata.timestamp),
+            })
+            .with_metrics_sink(
+                self.session_store
+                    .clone()
+                    .map(|s| -> Arc<dyn TurnMetricsSink> { s }),
+            )
+            .with_min_retention_ratio(self.compression_quality.min_retention_ratio);
 
         // Capture the stable turn id BEFORE the collector is consumed by
         // finish()/fail()/abort(); it is threaded into the Completed event.

@@ -50,6 +50,7 @@ pub fn provider_config(cfg: &CloudConfig, models: &[String]) -> ProviderConfig {
         timeout: Duration::from_secs(60),
         max_retries: 2,
         retry_delay_ms: 200,
+        cache_ttl: None,
     }
 }
 

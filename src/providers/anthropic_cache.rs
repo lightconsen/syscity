@@ -45,22 +45,31 @@ const MAX_BREAKPOINTS: usize = 4;
 /// `{"type": "ephemeral", "ttl": "1h"}`, or `{"type": "ephemeral"}` for the
 /// default 5-minute tier.
 ///
-/// Only [`CacheTtl::FiveMinutes`] is reached from the providers today: it is the
-/// one that pays for itself without an idle-gap measurement, which Syscity does
-/// not keep. [`CacheTtl::OneHour`] exists so the tier is expressed in the type
-/// (and tested) rather than in a string spliced in at a call site, once there is
-/// a reason to offer it.
+/// The tier is chosen per provider by `ProviderConfig.cache_ttl`. The
+/// five-minute tier writes at 1.25× input and is the default because it pays
+/// for itself without an idle-gap measurement; the one-hour tier writes at 2×
+/// and pays off only when turns are genuinely minutes apart, so a deployment
+/// opts into it explicitly. An unrecognised value falls back to five minutes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CacheTtl {
     /// The default five-minute tier: writes at 1.25x input.
     FiveMinutes,
     /// The one-hour tier: writes at 2x input, so it only pays off when turns are
     /// minutes apart.
-    #[allow(dead_code)]
     OneHour,
 }
 
 impl CacheTtl {
+    /// Parse a configured tier string. `"1h"` / `"hour"` selects the one-hour
+    /// tier; anything else (including empty/absent) is the five-minute default,
+    /// which is the safe direction: a typo must not turn on the 2× write cost.
+    pub(crate) fn parse(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "1h" | "hour" | "one_hour" | "onehour" => CacheTtl::OneHour,
+            _ => CacheTtl::FiveMinutes,
+        }
+    }
+
     fn as_json(self) -> serde_json::Value {
         match self {
             CacheTtl::FiveMinutes => serde_json::json!({"type": "ephemeral"}),
@@ -239,6 +248,16 @@ fn mark_last_text_block(blocks: &mut [serde_json::Value], ttl: CacheTtl) -> bool
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ttl_parses_the_hour_tier_and_falls_back_to_five_minutes() {
+        assert_eq!(CacheTtl::parse("1h"), CacheTtl::OneHour);
+        assert_eq!(CacheTtl::parse(" HOUR "), CacheTtl::OneHour);
+        assert_eq!(CacheTtl::parse("5m"), CacheTtl::FiveMinutes);
+        // A typo must not turn on the 2x write cost.
+        assert_eq!(CacheTtl::parse("soon"), CacheTtl::FiveMinutes);
+        assert_eq!(CacheTtl::parse(""), CacheTtl::FiveMinutes);
+    }
 
     fn body(system: Option<&str>, tools: bool, messages: &[(&str, &str)]) -> serde_json::Value {
         let messages: Vec<serde_json::Value> = messages
