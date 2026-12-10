@@ -50,12 +50,20 @@ use crate::providers::{
 };
 
 /// One recorded exchange: the request that was sent and the response returned.
+///
+/// The request is **optional and omitted by default**. It is 18 KB of system
+/// prompt and tool schemas per entry, which takes a real suite's cassette to
+/// megabytes — and it is only read when a replay **misses**, to see *what*
+/// changed. Set `SYSCITY_EVAL_RECORD_FULL=1` while recording to keep it; the
+/// committed cassette is compact (fingerprint + response), and a miss names the
+/// fingerprint either way.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CassetteEntry {
     /// Stable hash of the request (see [`fingerprint`]).
     pub fingerprint: String,
-    /// The request, kept for diagnosis when a replay misses.
-    pub request: CompletionRequest,
+    /// The request, kept only when recording with `SYSCITY_EVAL_RECORD_FULL`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<CompletionRequest>,
     /// The response the live provider returned.
     pub response: CompletionResponse,
 }
@@ -107,22 +115,37 @@ impl Cassette {
 
 /// A stable fingerprint of a request.
 ///
-/// Every field that reaches the wire matters: the model, the messages (system
-/// prompt, history, tool results), the tools, and the sampling parameters. The
-/// request is serialised with sorted keys (serde_json is deterministic for a
-/// given value) and hashed; two requests that differ anywhere in the prompt or
-/// the tool block produce different fingerprints, which is what makes a changed
-/// prompt a replay *miss* rather than a silent pass.
+/// Every field that reaches the wire matters — the model, the system prompt,
+/// the history, the tools (**the contract**), and the sampling parameters. The
+/// request is serialised and hashed, so a changed prompt, a changed tool schema
+/// or a changed sampling call produces a different fingerprint and a replay
+/// *miss* rather than a silent pass.
+///
+/// Two fields are normalised, and only these:
+///
+/// - **`tools` order** — `ToolRegistry::iter_tools` already sorts at the
+///   source, but a request assembled elsewhere may carry them in map order;
+///   sorting by name here makes the fingerprint depend on *which* tools are
+///   present, not the order they arrived in.
+/// - **`Role::Tool` message content** — a tool result is the environment's
+///   output, not our prompt. Re-running a `shell` tool during replay yields a
+///   different number, a different tmp path, a different timestamp; hashing
+///   that makes every turn after the first tool a miss for a reason that is not
+///   a regression. The *assistant* `tool_calls` (name + arguments) stay in the
+///   hash — those are the contract — and a Tool message still contributes its
+///   role and presence, so adding or dropping a tool result is still a change;
+///   only its bytes are ignored.
 pub fn fingerprint(request: &CompletionRequest) -> String {
     use sha2::{Digest, Sha256};
-    // Normalise the one order-dependent field. `get_available` is sorted at the
-    // source (see `ToolRegistry::iter_tools`), but a request built elsewhere
-    // may carry tools in map order; sorting by name here means the fingerprint
-    // depends on *which* tools are present, never the iteration order they
-    // arrived in. Messages keep their order — that order is the conversation.
     let mut normalised = request.clone();
     if let Some(tools) = normalised.tools.as_mut() {
         tools.sort_by(|a, b| a.function.name.cmp(&b.function.name));
+    }
+    for msg in &mut normalised.messages {
+        if msg.role == crate::providers::Role::Tool {
+            msg.content = "<tool-result>".to_string();
+            msg.content_blocks = None;
+        }
     }
     let canonical =
         serde_json::to_string(&normalised).unwrap_or_else(|_| String::from("<unserialisable>"));
@@ -328,7 +351,11 @@ impl RecordingProvider {
         }
         cassette.entries.push(CassetteEntry {
             fingerprint: fp,
-            request: request.clone(),
+            // Full request only on opt-in: it is the bulk of a cassette and is
+            // read only to debug a miss (see `CassetteEntry`).
+            request: std::env::var_os("SYSCITY_EVAL_RECORD_FULL")
+                .is_some()
+                .then(|| request.clone()),
             response: response.clone(),
         });
         match serde_json::to_string_pretty(&cassette) {
@@ -499,6 +526,67 @@ mod tests {
         assert_ne!(fingerprint(&request("a")), fingerprint(&other));
     }
 
+    /// A tool *result* is re-executed live during replay and may differ (a new
+    /// number, a tmp path, a timestamp). It must not change the fingerprint, or
+    /// every turn after the first tool is a false miss. The assistant's
+    /// `tool_calls` (the contract) still do.
+    #[test]
+    fn a_tool_result_does_not_change_the_fingerprint_but_a_tool_call_does() {
+        let with_tool = |content: &str| CompletionRequest {
+            messages: vec![
+                Message::user("run it"),
+                Message {
+                    role: crate::providers::Role::Tool,
+                    content: content.into(),
+                    content_blocks: None,
+                    reasoning_content: None,
+                    name: None,
+                    tool_calls: None,
+                    tool_call_id: Some("c1".into()),
+                    metadata: None,
+                },
+            ],
+            ..Default::default()
+        };
+        // Different tool output, same request → same fingerprint.
+        assert_eq!(
+            fingerprint(&with_tool("76")),
+            fingerprint(&with_tool("12")),
+            "tool-result bytes are the environment, not the request"
+        );
+
+        // A different tool call argument is a real change.
+        let call = |args: &str| CompletionRequest {
+            messages: vec![
+                Message::user("run it"),
+                Message {
+                    role: crate::providers::Role::Assistant,
+                    content: String::new(),
+                    content_blocks: None,
+                    reasoning_content: None,
+                    name: None,
+                    tool_calls: Some(vec![crate::providers::ToolCall {
+                        id: "c1".into(),
+                        call_type: "function".into(),
+                        function: crate::providers::FunctionCall {
+                            name: "shell".into(),
+                            arguments: args.into(),
+                        },
+                        index: None,
+                        result: None,
+                    }]),
+                    tool_call_id: None,
+                    metadata: None,
+                },
+            ],
+            ..Default::default()
+        };
+        assert_ne!(
+            fingerprint(&call("{\"command\":\"ls\"}")),
+            fingerprint(&call("{\"command\":\"rm\"}"))
+        );
+    }
+
     #[tokio::test]
     async fn replay_serves_a_recorded_response_and_misses_loudly() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -507,7 +595,7 @@ mod tests {
         cassette.version = cassette_version();
         cassette.entries.push(CassetteEntry {
             fingerprint: fingerprint(&request("hello")),
-            request: request("hello"),
+            request: Some(request("hello")),
             response: response("world"),
         });
         std::fs::write(&path, serde_json::to_string(&cassette).unwrap()).unwrap();
