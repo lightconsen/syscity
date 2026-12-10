@@ -631,7 +631,24 @@ pub async fn run_suite(
                 } else {
                     consecutive_blank_tasks = 0;
                 }
-                if consecutive_blank_tasks >= 3 {
+                // Three silent tasks in a row means the provider is down — and
+                // a run that never reached the model is not a measurement, so
+                // abort rather than write a false zero. But a **recording** run
+                // wants the cassette to cover every task it can, and a stretch of
+                // adversarial/refusal tasks that legitimately come back with no
+                // usage (this relay returns thinking-only for some of them) must
+                // not stop the recording before the rest are captured. Raising
+                // the threshold in record mode lets those be skipped — they
+                // simply are not in the cassette — while a genuine outage still
+                // aborts once the whole suite has stayed silent.
+                let blank_threshold = if std::env::var("SYSCITY_EVAL_RECORD").is_ok() {
+                    // A whole-suite outage still aborts (no suite exceeds this);
+                    // a short adversarial/refusal stretch does not.
+                    30
+                } else {
+                    3
+                };
+                if consecutive_blank_tasks >= blank_threshold {
                     agent.shutdown().await?;
                     return Err(crate::error::SyscityError::Internal(format!(
                         "aborting: the last {consecutive_blank_tasks} tasks failed every trial \
