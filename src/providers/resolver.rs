@@ -29,6 +29,17 @@ pub fn resolve_provider(
     model: Option<String>,
     protocol: Option<Protocol>,
 ) -> crate::Result<Arc<dyn Provider>> {
+    // `mock` is a first-class preset for the eval transport: it makes
+    // `SYSCITY_EVAL_RECORD` able to produce a cassette with no API key at all
+    // (the recorded answers are the mock's scripted ones). It is never a real
+    // deployment provider — an unknown preset still errors below, and nothing
+    // routes user traffic through this arm.
+    if canonical_provider_name(provider_type) == "mock" {
+        return Ok(Arc::new(
+            super::mock::MockProvider::new().with_responses(super::mock::default_eval_responses()),
+        ));
+    }
+
     let presets = builtin_providers();
     let provider_type = canonical_provider_name(provider_type);
 

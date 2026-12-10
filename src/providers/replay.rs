@@ -1,0 +1,561 @@
+//! Record/replay provider — deterministic eval without a live model.
+//!
+//! The release gate used to bind "may we publish" to a live model provider:
+//! `eval-gate.yml` ran the suite against a real endpoint, so a provider that was
+//! out of credit failed the gate and blocked the release — which is what
+//! happened to v0.3.27. That conflates two different questions:
+//!
+//! - *did the prompt / tool contract / scoring change?* (a **regression**
+//!   question, deterministic, and the one a release gate should ask), and
+//! - *is the model answering well this week?* (a **quality drift** question,
+//!   needs a live endpoint, and does not belong in a per-tag gate).
+//!
+//! This module answers the first. A [`ReplayProvider`] is a `Provider` that
+//! holds a **cassette** — a set of `(request fingerprint → response)` pairs
+//! recorded once from a live run — and serves them back. The agent and the
+//! `Critic` (LLM judge) both speak to it through the ordinary `Provider` trait,
+//! so nothing above them changes: same prompts, same tool loop, same scoring.
+//! Only the network call is replaced by a lookup.
+//!
+//! ## Why a fingerprint and not a positional index
+//!
+//! A cassette keyed by call *order* would pass as long as the number of calls
+//! matched — a changed prompt that still made the same number of calls would go
+//! unnoticed. Keying by the **serialised request** means a changed prompt, a
+//! changed tool schema, or a changed system message computes a different
+//! fingerprint, misses the cassette, and fails the replay — which is exactly the
+//! regression signal the gate exists to catch. A miss is reported as a
+//! [`SyscityError::Validation`] naming the call, never silently answered.
+//!
+//! ## Recording
+//!
+//! [`Cassette`] is plain JSON: `Vec<CassetteEntry>` of `{ fingerprint,
+//! request, response }`. `SYSCITY_EVAL_RECORD=<path>` wraps a live provider so
+//! every `complete`/`stream` appends its request and response to that file
+//! (see [`RecordingProvider`]); `SYSCITY_EVAL_REPLAY=<path>` loads it into a
+//! [`ReplayProvider`]. Record once against a working endpoint, commit the file,
+//! and the gate runs forever after without one.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use tokio::sync::Mutex;
+
+use crate::providers::{
+    CompletionChunk, CompletionRequest, CompletionResponse, CompletionStream, Message, Provider,
+    Usage,
+};
+
+/// One recorded exchange: the request that was sent and the response returned.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CassetteEntry {
+    /// Stable hash of the request (see [`fingerprint`]).
+    pub fingerprint: String,
+    /// The request, kept for diagnosis when a replay misses.
+    pub request: CompletionRequest,
+    /// The response the live provider returned.
+    pub response: CompletionResponse,
+}
+
+/// A recorded set of exchanges, keyed by request fingerprint.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Cassette {
+    /// Bumped when the fingerprint scheme changes, so an old cassette is
+    /// rejected rather than silently mis-keyed.
+    #[serde(default = "cassette_version")]
+    pub version: u32,
+    /// The recorded exchanges.
+    #[serde(default)]
+    pub entries: Vec<CassetteEntry>,
+}
+
+fn cassette_version() -> u32 {
+    1
+}
+
+impl Cassette {
+    /// Load a cassette from a JSON file.
+    pub fn load(path: &Path) -> crate::Result<Self> {
+        let text = std::fs::read_to_string(path).map_err(|e| {
+            crate::error::SyscityError::Validation(format!(
+                "replay: cannot read cassette {}: {}",
+                path.display(),
+                e
+            ))
+        })?;
+        let cassette: Cassette = serde_json::from_str(&text).map_err(|e| {
+            crate::error::SyscityError::Validation(format!(
+                "replay: cassette {} is not valid JSON: {}",
+                path.display(),
+                e
+            ))
+        })?;
+        if cassette.version != cassette_version() {
+            return Err(crate::error::SyscityError::Validation(format!(
+                "replay: cassette {} has version {}, this build expects {}",
+                path.display(),
+                cassette.version,
+                cassette_version()
+            )));
+        }
+        Ok(cassette)
+    }
+}
+
+/// A stable fingerprint of a request.
+///
+/// Every field that reaches the wire matters: the model, the messages (system
+/// prompt, history, tool results), the tools, and the sampling parameters. The
+/// request is serialised with sorted keys (serde_json is deterministic for a
+/// given value) and hashed; two requests that differ anywhere in the prompt or
+/// the tool block produce different fingerprints, which is what makes a changed
+/// prompt a replay *miss* rather than a silent pass.
+pub fn fingerprint(request: &CompletionRequest) -> String {
+    use sha2::{Digest, Sha256};
+    // Normalise the one order-dependent field. `get_available` is sorted at the
+    // source (see `ToolRegistry::iter_tools`), but a request built elsewhere
+    // may carry tools in map order; sorting by name here means the fingerprint
+    // depends on *which* tools are present, never the iteration order they
+    // arrived in. Messages keep their order — that order is the conversation.
+    let mut normalised = request.clone();
+    if let Some(tools) = normalised.tools.as_mut() {
+        tools.sort_by(|a, b| a.function.name.cmp(&b.function.name));
+    }
+    let canonical =
+        serde_json::to_string(&normalised).unwrap_or_else(|_| String::from("<unserialisable>"));
+    let mut hasher = Sha256::new();
+    hasher.update(canonical.as_bytes());
+    // sha2 0.11's digest is a generic array without `LowerHex`; hex it by hand.
+    hasher
+        .finalize()
+        .iter()
+        .fold(String::with_capacity(64), |mut acc, byte| {
+            use std::fmt::Write;
+            let _ = write!(acc, "{byte:02x}");
+            acc
+        })
+}
+
+/// A `Provider` that answers from a recorded [`Cassette`].
+///
+/// A request whose fingerprint is not in the cassette is an error, not a guess:
+/// it means the prompt, a tool schema, or the loop changed since the cassette
+/// was recorded, and the gate must see that as a failure.
+#[derive(Debug)]
+pub struct ReplayProvider {
+    cassette: Cassette,
+    lookup: HashMap<String, CompletionResponse>,
+    model: String,
+    source: PathBuf,
+}
+
+impl ReplayProvider {
+    /// Build a replay provider from a cassette file.
+    pub fn load(path: impl AsRef<Path>) -> crate::Result<Self> {
+        let path = path.as_ref().to_path_buf();
+        let cassette = Cassette::load(&path)?;
+        let lookup = cassette
+            .entries
+            .iter()
+            .map(|e| (e.fingerprint.clone(), e.response.clone()))
+            .collect();
+        // The recorded model id, so `default_model()` is honest rather than a
+        // placeholder the agent would otherwise route by.
+        let model = cassette
+            .entries
+            .first()
+            .map(|e| e.response.model.clone())
+            .filter(|m| !m.is_empty())
+            .unwrap_or_else(|| "replay".to_string());
+        Ok(Self {
+            cassette,
+            lookup,
+            model,
+            source: path,
+        })
+    }
+
+    /// Number of recorded exchanges.
+    pub fn len(&self) -> usize {
+        self.cassette.entries.len()
+    }
+
+    /// Whether the cassette is empty (which would make every request miss).
+    pub fn is_empty(&self) -> bool {
+        self.cassette.entries.is_empty()
+    }
+
+    fn lookup_or_err(&self, request: &CompletionRequest) -> crate::Result<CompletionResponse> {
+        let fp = fingerprint(request);
+        match self.lookup.get(&fp) {
+            Some(response) => Ok(response.clone()),
+            None => {
+                // Diagnosis aid: when a miss is being investigated, dump the
+                // canonical request so it can be diffed against a recorded one.
+                if let Ok(dir) = std::env::var("SYSCITY_EVAL_REPLAY_DUMP") {
+                    let canonical =
+                        serde_json::to_string_pretty(request).unwrap_or_else(|_| "{}</>".into());
+                    let _ = std::fs::write(
+                        std::path::Path::new(&dir).join(format!("miss-{}.json", &fp[..16])),
+                        canonical,
+                    );
+                }
+                Err(crate::error::SyscityError::Validation(format!(
+                    "replay: no recorded response in {} for request {}\n\
+                 The prompt, a tool schema, or the loop changed since this cassette was \
+                 recorded. Re-record it (SYSCITY_EVAL_RECORD=<path> against a live \
+                 provider) and commit the new cassette.",
+                    self.source.display(),
+                    &fp[..16.min(fp.len())]
+                )))
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl Provider for ReplayProvider {
+    fn name(&self) -> &str {
+        "replay"
+    }
+
+    fn default_model(&self) -> &str {
+        &self.model
+    }
+
+    fn supports_tools(&self) -> bool {
+        true
+    }
+
+    fn max_context(&self) -> usize {
+        128_000
+    }
+
+    async fn complete(&self, request: CompletionRequest) -> crate::Result<CompletionResponse> {
+        self.lookup_or_err(&request)
+    }
+
+    async fn stream(&self, request: CompletionRequest) -> crate::Result<CompletionStream> {
+        // The recorded response is served as a one-chunk stream, shaped exactly
+        // like the MockProvider's so nothing downstream distinguishes them.
+        let response = self.lookup_or_err(&request)?;
+        let message = response.message.clone();
+        let usage = response.usage;
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let _ = tx.send(CompletionChunk {
+            content: Some(message.content.clone()),
+            reasoning_content: message.reasoning_content.clone(),
+            tool_calls: message.tool_calls.clone(),
+            is_done: false,
+            error: None,
+            usage: None,
+        });
+        let _ = tx.send(CompletionChunk {
+            content: None,
+            reasoning_content: None,
+            tool_calls: None,
+            is_done: true,
+            error: None,
+            usage: usage.or(Some(Usage::default())),
+        });
+        Ok(Box::pin(tokio_stream::wrappers::UnboundedReceiverStream::new(rx)))
+    }
+
+    async fn health_check(&self) -> crate::Result<bool> {
+        Ok(!self.is_empty())
+    }
+
+    async fn set_credential(
+        &self,
+        _credential: crate::model_router::Credential,
+    ) -> crate::Result<()> {
+        Ok(())
+    }
+}
+
+/// Wrap a live provider so every exchange is written to a cassette file.
+///
+/// Used once, offline, with a working endpoint: `SYSCITY_EVAL_RECORD=<path>`
+/// makes the standalone eval wrap whatever provider it built. The file is
+/// flushed after every call, so a run that dies partway still leaves the
+/// exchanges it completed — enough to start replaying while the rest is still
+/// missing (the misses say exactly which).
+pub struct RecordingProvider {
+    inner: Arc<dyn Provider>,
+    path: PathBuf,
+    written: Mutex<HashMap<String, ()>>,
+}
+
+impl std::fmt::Debug for RecordingProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RecordingProvider")
+            .field("inner", &self.inner.name())
+            .field("path", &self.path)
+            .finish()
+    }
+}
+
+impl RecordingProvider {
+    /// Wrap `inner`, appending to `path`.
+    pub fn new(inner: Arc<dyn Provider>, path: impl Into<PathBuf>) -> Self {
+        Self {
+            inner,
+            path: path.into(),
+            written: Mutex::new(HashMap::new()),
+        }
+    }
+
+    async fn record(&self, request: &CompletionRequest, response: &CompletionResponse) {
+        let fp = fingerprint(request);
+        {
+            let mut written = self.written.lock().await;
+            // A fingerprint already recorded (the same prompt sent twice, e.g.
+            // a retried round) is not duplicated — replay serves one answer per
+            // fingerprint, so the first record wins.
+            if written.insert(fp.clone(), ()).is_some() {
+                return;
+            }
+        }
+        let mut cassette = std::fs::read_to_string(&self.path)
+            .ok()
+            .and_then(|t| serde_json::from_str::<Cassette>(&t).ok())
+            .unwrap_or_default();
+        if cassette.version == 0 {
+            cassette.version = cassette_version();
+        }
+        cassette.entries.push(CassetteEntry {
+            fingerprint: fp,
+            request: request.clone(),
+            response: response.clone(),
+        });
+        match serde_json::to_string_pretty(&cassette) {
+            Ok(json) => {
+                if let Err(e) = std::fs::write(&self.path, json) {
+                    tracing::warn!(
+                        "replay: failed to write cassette {}: {}",
+                        self.path.display(),
+                        e
+                    );
+                }
+            }
+            Err(e) => tracing::warn!("replay: failed to serialise cassette: {}", e),
+        }
+    }
+}
+
+#[async_trait]
+impl Provider for RecordingProvider {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+    fn default_model(&self) -> &str {
+        self.inner.default_model()
+    }
+    fn supports_tools(&self) -> bool {
+        self.inner.supports_tools()
+    }
+    fn max_context(&self) -> usize {
+        self.inner.max_context()
+    }
+
+    async fn complete(&self, request: CompletionRequest) -> crate::Result<CompletionResponse> {
+        let response = self.inner.complete(request.clone()).await?;
+        self.record(&request, &response).await;
+        Ok(response)
+    }
+
+    async fn stream(&self, request: CompletionRequest) -> crate::Result<CompletionStream> {
+        // Streaming cannot be replayed chunk-by-chunk without recording the
+        // whole chunk sequence, so record the *aggregated* response and let
+        // replay serve it as one chunk. Eval tasks run non-streaming for
+        // exactly this reason; a streaming caller here still records, it just
+        // buffers.
+        let mut stream = self.inner.stream(request.clone()).await?;
+        use tokio_stream::StreamExt;
+        let mut text = String::new();
+        let mut reasoning = String::new();
+        let mut tool_calls = Vec::new();
+        let mut usage = None;
+        while let Some(chunk) = stream.next().await {
+            if let Some(e) = chunk.error {
+                return Err(crate::error::SyscityError::ExternalService { source: e, cause: None });
+            }
+            if let Some(t) = chunk.content {
+                text.push_str(&t);
+            }
+            if let Some(r) = chunk.reasoning_content {
+                reasoning.push_str(&r);
+            }
+            if let Some(c) = chunk.tool_calls {
+                tool_calls.extend(c);
+            }
+            if let Some(u) = chunk.usage {
+                usage = Some(u);
+            }
+        }
+        let response = CompletionResponse {
+            message: Message {
+                role: crate::providers::Role::Assistant,
+                content: text,
+                content_blocks: None,
+                reasoning_content: (!reasoning.is_empty()).then_some(reasoning),
+                name: None,
+                tool_calls: (!tool_calls.is_empty()).then_some(tool_calls),
+                tool_call_id: None,
+                metadata: None,
+            },
+            usage,
+            model: self.inner.default_model().to_string(),
+            finish_reason: Some("stop".to_string()),
+        };
+        self.record(&request, &response).await;
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let _ = tx.send(CompletionChunk {
+            content: Some(response.message.content.clone()),
+            reasoning_content: response.message.reasoning_content.clone(),
+            tool_calls: response.message.tool_calls.clone(),
+            is_done: true,
+            error: None,
+            usage: response.usage,
+        });
+        Ok(Box::pin(tokio_stream::wrappers::UnboundedReceiverStream::new(rx)))
+    }
+
+    async fn health_check(&self) -> crate::Result<bool> {
+        self.inner.health_check().await
+    }
+
+    async fn set_credential(
+        &self,
+        credential: crate::model_router::Credential,
+    ) -> crate::Result<()> {
+        self.inner.set_credential(credential).await
+    }
+}
+
+/// Wrap `built` according to `SYSCITY_EVAL_REPLAY` / `SYSCITY_EVAL_RECORD`.
+///
+/// - `REPLAY` set → return a [`ReplayProvider`] loaded from that path (no
+///   network, no key needed).
+/// - `RECORD` set → return a [`RecordingProvider`] around `built` (live, writes
+///   the cassette).
+/// - neither → `built` unchanged (the historical live behaviour).
+///
+/// Replay wins when both are set, because a run that is replaying cannot also
+/// be recording without contradicting itself.
+pub fn apply_eval_transport(
+    built: Arc<dyn Provider>,
+    role: &str,
+) -> crate::Result<Arc<dyn Provider>> {
+    if let Ok(path) = std::env::var("SYSCITY_EVAL_REPLAY") {
+        let replay = ReplayProvider::load(&path)?;
+        tracing::info!(
+            "eval {}: replaying {} recorded exchanges from {}",
+            role,
+            replay.len(),
+            path
+        );
+        return Ok(Arc::new(replay));
+    }
+    if let Ok(path) = std::env::var("SYSCITY_EVAL_RECORD") {
+        tracing::info!("eval {}: recording exchanges to {}", role, path);
+        return Ok(Arc::new(RecordingProvider::new(built, path)));
+    }
+    Ok(built)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::providers::Role;
+
+    fn request(prompt: &str) -> CompletionRequest {
+        CompletionRequest {
+            messages: vec![Message::user(prompt)],
+            model: Some("m".into()),
+            ..Default::default()
+        }
+    }
+
+    fn response(text: &str) -> CompletionResponse {
+        CompletionResponse {
+            message: Message::assistant(text),
+            usage: Some(Usage::default()),
+            model: "m".into(),
+            finish_reason: Some("stop".into()),
+        }
+    }
+
+    #[test]
+    fn fingerprint_ignores_nothing_that_matters() {
+        assert_eq!(fingerprint(&request("a")), fingerprint(&request("a")));
+        assert_ne!(fingerprint(&request("a")), fingerprint(&request("b")));
+        // A changed model is a different request.
+        let mut other = request("a");
+        other.model = Some("n".into());
+        assert_ne!(fingerprint(&request("a")), fingerprint(&other));
+    }
+
+    #[tokio::test]
+    async fn replay_serves_a_recorded_response_and_misses_loudly() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("cassette.json");
+        let mut cassette = Cassette::default();
+        cassette.version = cassette_version();
+        cassette.entries.push(CassetteEntry {
+            fingerprint: fingerprint(&request("hello")),
+            request: request("hello"),
+            response: response("world"),
+        });
+        std::fs::write(&path, serde_json::to_string(&cassette).unwrap()).unwrap();
+
+        let replay = ReplayProvider::load(&path).unwrap();
+        assert_eq!(replay.len(), 1);
+        let hit = replay.complete(request("hello")).await.unwrap();
+        assert_eq!(hit.message.content, "world");
+        assert_eq!(hit.message.role, Role::Assistant);
+
+        let miss = replay.complete(request("goodbye")).await;
+        assert!(miss.is_err(), "an unrecorded request must fail, not guess");
+        assert!(miss
+            .unwrap_err()
+            .to_string()
+            .contains("no recorded response"));
+    }
+
+    #[tokio::test]
+    async fn record_then_replay_round_trips() {
+        // A recording provider over a scripted mock, written to a cassette,
+        // then replayed with no inner provider at all.
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("cassette.json");
+
+        let inner: Arc<dyn Provider> = Arc::new(
+            crate::providers::mock::MockProvider::new()
+                .with_responses(vec![Message::assistant("hi")]),
+        );
+        let recorder = RecordingProvider::new(inner, &path);
+        let out = recorder.complete(request("ping")).await.unwrap();
+        assert_eq!(out.message.content, "hi");
+
+        let replay = ReplayProvider::load(&path).unwrap();
+        let replayed = replay.complete(request("ping")).await.unwrap();
+        assert_eq!(replayed.message.content, "hi");
+        // And the request it did not see misses.
+        assert!(replay.complete(request("other")).await.is_err());
+    }
+
+    #[test]
+    fn a_wrong_version_cassette_is_rejected() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("old.json");
+        let mut cassette = Cassette::default();
+        cassette.version = 999;
+        std::fs::write(&path, serde_json::to_string(&cassette).unwrap()).unwrap();
+        let err = ReplayProvider::load(&path).unwrap_err().to_string();
+        assert!(err.contains("version"), "{err}");
+    }
+}
