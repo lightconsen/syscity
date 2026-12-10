@@ -734,6 +734,14 @@ impl ToolRegistry {
                 }
             }
         }
+        // Deterministic order. Both registries are `HashMap`s, so without this
+        // the advertised tool list — and the system prompt that lists tool
+        // names — shuffles between processes. That breaks two things worth
+        // more than the sort: provider prefix-cache reuse (a byte-stable
+        // prompt is the whole point) and the eval record/replay fingerprint
+        // (a replayed request must hash the same as the recorded one). Sorted
+        // by name is the one order every caller can reproduce.
+        result.sort_by(|a, b| a.0.cmp(&b.0));
         result
     }
 

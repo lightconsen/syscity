@@ -706,6 +706,7 @@ pub mod media;
 pub mod mock;
 pub mod openai;
 pub mod preset;
+pub mod replay;
 pub mod resolver;
 pub mod sdk;
 pub mod stream_wrappers;

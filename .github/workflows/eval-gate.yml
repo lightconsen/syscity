@@ -23,6 +23,17 @@ on:
       sampling_rate:
         description: 'Fraction of tasks to run, 0.0-1.0 (empty = all)'
         default: ''
+      mode:
+        description: >-
+          replay (default) serves a committed cassette with no network — the
+          release gate's answer to "did the prompt/tool/scoring change?". live
+          hits the real provider (needs a working key) and is the only mode that
+          measures quality drift.
+        default: 'replay'
+        type: choice
+        options:
+          - replay
+          - live
 
 permissions:
   contents: read
@@ -77,8 +88,24 @@ jobs:
           SUITE: ${{ inputs.suite }}
           TRIALS: ${{ inputs.trials }}
           SAMPLING: ${{ inputs.sampling_rate }}
+          MODE: ${{ inputs.mode }}
         run: |
           set -o pipefail
+          # replay mode: serve `evals/cassettes/<suite>.json` with no network.
+          # A missing cassette is a hard failure with the exact re-record
+          # command, never a silent pass — the gate exists to catch a changed
+          # prompt, and a cassette-less run would catch nothing.
+          if [ "$MODE" = "replay" ]; then
+            cassette="evals/cassettes/${SUITE}.json"
+            if [ ! -f "$cassette" ]; then
+              echo "::error::Replay mode has no cassette at ${cassette}."
+              echo "Record it once against a working provider, then commit it:"
+              echo "  SYSCITY_EVAL_RECORD=${cassette} ./target/debug/syscity eval run ${SUITE} --full --provider <preset> --api-key <key>"
+              echo "Or run this gate in 'live' mode (Actions → mode: live)."
+              exit 1
+            fi
+            export SYSCITY_EVAL_REPLAY="$cassette"
+          fi
           args=(eval run "$SUITE" --full --collect-badcases --provider "$EVAL_PROVIDER")
           [ -n "$EVAL_MODEL" ] && args+=(--model "$EVAL_MODEL")
           [ -n "$EVAL_JUDGE_MODEL" ] && args+=(--judge-model "$EVAL_JUDGE_MODEL")

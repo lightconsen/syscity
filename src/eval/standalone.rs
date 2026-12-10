@@ -262,6 +262,10 @@ pub async fn run_suite(
             )));
         }
     };
+    // Record/replay: `SYSCITY_EVAL_REPLAY` serves a committed cassette with no
+    // network (the release gate's default), `SYSCITY_EVAL_RECORD` wraps the
+    // live provider to write one. Neither set → the live provider, unchanged.
+    let provider = crate::providers::replay::apply_eval_transport(provider, "agent")?;
 
     info!(
         "Eval provider: {} (model: {})",
@@ -398,6 +402,10 @@ pub async fn run_suite(
                     jt, e
                 ))
             })?;
+            // Same record/replay transport as the agent: the judge's LLM call
+            // is the other half of the cassette. Without wrapping it here a
+            // replay run would still reach the network for every verdict.
+            let jp = crate::providers::replay::apply_eval_transport(jp, "judge")?;
             info!("Eval judge provider: {} (model: {})", jt, jm.as_deref().unwrap_or("default"));
             (jp, jm)
         } else {

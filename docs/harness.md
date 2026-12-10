@@ -341,6 +341,42 @@ and produces a release decision. Everything it decides on is measured by the
 run: there are only two outcomes because an online-experience tier (human
 takeover / complaint rate) has no signal source in this gateway.
 
+### 8.0 Record/replay: the CI gate does not need a live model
+
+The `gate` in `eval-gate.yml` runs the suite through a **record/replay
+provider** (`src/providers/replay.rs`), not a live endpoint. A `ReplayProvider`
+holds a *cassette* — `(request fingerprint → response)` pairs recorded once from
+a real run — and serves them back; the agent and the `Critic` reach it through
+the ordinary `Provider` trait, so prompts, the tool loop and scoring are
+unchanged. Only the network call becomes a lookup.
+
+This splits the two questions a release gate used to conflate:
+
+- **did the prompt / tool schema / scoring change?** — replay answers it. A
+  changed request hashes to a fingerprint that is not in the cassette and
+  **misses loudly** (`no recorded response …`), failing the gate. Record once,
+  commit `evals/cassettes/<suite>.json`, and the gate runs forever after with no
+  key, no balance, no drift.
+- **is the model answering well this week?** — needs a live endpoint
+  (`mode: live`). That is quality drift, not a per-tag regression, and does not
+  belong in the blocking gate.
+
+Two properties make replay trustworthy rather than a rubber stamp:
+
+- **Deterministic ordering.** `ToolRegistry::iter_tools` sorts by name, so the
+  advertised tool list — and the system prompt that lists tool names — is
+  byte-stable across processes. Without it the fingerprint shuffles between
+  runs (HashMaps), and a stable prompt also means provider prefix-cache reuse.
+- **The fingerprint is the whole request.** It hashes the serialised
+  `CompletionRequest` (tools normalised by name, messages kept in order), so a
+  one-character prompt edit is a miss, not a pass.
+
+`SYSCITY_EVAL_RECORD=<path>` wraps a live provider to write a cassette;
+`SYSCITY_EVAL_REPLAY=<path>` loads one. `--provider mock` records a
+**deterministic** cassette with no key at all — enough to exercise the
+deterministic conditions, not the quality dimensions, which is why the CI
+message for a missing cassette names the exact re-record command.
+
 - **Criteria** (`GateCriterion`): each yields a `CriterionResult`
   (criterion, passed, actual, threshold, detail). `check()` folds them into a
   `GateResult`.

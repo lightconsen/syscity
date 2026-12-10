@@ -87,6 +87,23 @@ pub struct MockProvider {
     state: Arc<Mutex<MockState>>,
 }
 
+/// The scripted answer set the `mock` eval preset serves.
+///
+/// Deliberately generic and deterministic: it exists so an eval cassette can be
+/// produced with **no API key** (`SYSCITY_EVAL_RECORD=<path> --provider mock`),
+/// proving the record→replay pipeline end to end in CI without spending a
+/// token. It is not a model and does not try to be — a cassette recorded from
+/// it only passes the *deterministic* conditions (tool-selected, no empty
+/// reply, schema), which is exactly the half of the gate that must not need a
+/// provider. Quality dimensions need a cassette recorded against a real model;
+/// the gate says so when one is missing.
+pub fn default_eval_responses() -> Vec<Message> {
+    vec![Message::assistant(
+        "This is the deterministic mock answer used to record an eval cassette \
+         without a live provider.",
+    )]
+}
+
 impl MockProvider {
     /// Create a new mock provider with no responses.
     pub fn new() -> Self {
