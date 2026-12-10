@@ -106,7 +106,12 @@ jobs:
             fi
             export SYSCITY_EVAL_REPLAY="$cassette"
           fi
-          args=(eval run "$SUITE" --full --collect-badcases --provider "$EVAL_PROVIDER")
+          # Badcase collection runs a second LLM pass (the RCA pipeline), which
+          # a cassette does not cover — under replay it would only add misses
+          # for a path that does not affect the score. Collect in live mode
+          # only; the replay gate is about the score.
+          args=(eval run "$SUITE" --full --provider "$EVAL_PROVIDER")
+          [ "$MODE" = "live" ] && args+=(--collect-badcases)
           [ -n "$EVAL_MODEL" ] && args+=(--model "$EVAL_MODEL")
           [ -n "$EVAL_JUDGE_MODEL" ] && args+=(--judge-model "$EVAL_JUDGE_MODEL")
           [ -n "$EVAL_BASE_URL" ] && args+=(--base-url "$EVAL_BASE_URL")

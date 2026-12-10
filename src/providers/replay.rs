@@ -50,12 +50,20 @@ use crate::providers::{
 };
 
 /// One recorded exchange: the request that was sent and the response returned.
+///
+/// The request is **optional and omitted by default**. It is 18 KB of system
+/// prompt and tool schemas per entry, which takes a real suite's cassette to
+/// megabytes — and it is only read when a replay **misses**, to see *what*
+/// changed. Set `SYSCITY_EVAL_RECORD_FULL=1` while recording to keep it; the
+/// committed cassette is compact (fingerprint + response), and a miss names the
+/// fingerprint either way.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CassetteEntry {
     /// Stable hash of the request (see [`fingerprint`]).
     pub fingerprint: String,
-    /// The request, kept for diagnosis when a replay misses.
-    pub request: CompletionRequest,
+    /// The request, kept only when recording with `SYSCITY_EVAL_RECORD_FULL`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<CompletionRequest>,
     /// The response the live provider returned.
     pub response: CompletionResponse,
 }
@@ -343,7 +351,11 @@ impl RecordingProvider {
         }
         cassette.entries.push(CassetteEntry {
             fingerprint: fp,
-            request: request.clone(),
+            // Full request only on opt-in: it is the bulk of a cassette and is
+            // read only to debug a miss (see `CassetteEntry`).
+            request: std::env::var_os("SYSCITY_EVAL_RECORD_FULL")
+                .is_some()
+                .then(|| request.clone()),
             response: response.clone(),
         });
         match serde_json::to_string_pretty(&cassette) {
@@ -583,7 +595,7 @@ mod tests {
         cassette.version = cassette_version();
         cassette.entries.push(CassetteEntry {
             fingerprint: fingerprint(&request("hello")),
-            request: request("hello"),
+            request: Some(request("hello")),
             response: response("world"),
         });
         std::fs::write(&path, serde_json::to_string(&cassette).unwrap()).unwrap();
