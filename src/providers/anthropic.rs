@@ -260,6 +260,26 @@ struct UsageAccum {
     cache_read_input_tokens: Option<u32>,
 }
 
+/// A tool block being streamed, accumulated across `content_block_delta`s.
+struct ToolAccum {
+    id: String,
+    name: String,
+    input: String,
+}
+
+/// Everything that must survive from one `parse_sse_chunk` to the next.
+///
+/// SSE state is *not* per-buffer: a tool block's start, its argument deltas and
+/// its stop arrive in separate TCP chunks. Keeping the open tool here (rather
+/// than as a local in `parse_sse_events`) is what lets the stop close a tool the
+/// start opened in an earlier call. Usage counters were already carried the same
+/// way; the tool was the one piece still reset each call.
+#[derive(Default)]
+struct SseAccum {
+    usage: UsageAccum,
+    tool: Option<ToolAccum>,
+}
+
 impl UsageAccum {
     fn merge(&mut self, u: &StreamUsage) {
         if let Some(v) = u.input_tokens {
@@ -564,21 +584,29 @@ impl AnthropicProvider {
     /// Parse Server-Sent Events (SSE) from a complete chunk of SSE data.
     ///
     /// Handles text deltas, tool_use start/delta/stop events, and message_stop.
-    fn parse_sse_events(text: &str, usage_accum: &mut UsageAccum) -> Vec<CompletionChunk> {
+    /// Tool-call accumulation is **stateful across calls**: a `tool_use` block's
+    /// `content_block_start`, its `input_json_delta`s, and its
+    /// `content_block_stop` routinely arrive in different TCP chunks, so the
+    /// open tool must live in [`SseAccum`] alongside the usage counters rather
+    /// than in a local. (It used to be a local: the start and stop landed in
+    /// different `parse_sse_chunk` calls, `current_tool_call` reset between
+    /// them, and every streamed tool call was silently dropped — the model
+    /// called `file_read` correctly and the agent saw an empty reply.)
+    fn parse_sse_events(text: &str, accum: &mut SseAccum) -> Vec<CompletionChunk> {
         let mut chunks = Vec::new();
-        // Tool call accumulation state across events within the same parse call
-        struct ToolAccum {
-            id: String,
-            name: String,
-            input: String,
-        }
-        let mut current_tool_call: Option<ToolAccum> = None;
+        let usage_accum = &mut accum.usage;
+        let mut current_tool_call = accum.tool.take();
 
         for line in text.lines() {
             let line = line.trim();
 
-            // SSE events start with "data: "
-            if let Some(data) = line.strip_prefix("data: ") {
+            // SSE data lines are `data: <json>` on Anthropic's own host, but
+            // relays that front the same protocol (Aliyun's token-plan one, for
+            // instance) emit `data:<json>` with no space. Accept both: strip a
+            // `data:` prefix and then any leading whitespace, rather than
+            // requiring the space and silently dropping every event from a
+            // conforming-but-space-less relay.
+            if let Some(data) = line.strip_prefix("data:").map(str::trim_start) {
                 // Handle completion
                 if data == "[DONE]" {
                     chunks.push(CompletionChunk {
@@ -698,6 +726,10 @@ impl AnthropicProvider {
             }
         }
 
+        // Carry a still-open tool block into the next call: its
+        // `content_block_stop` is in a later TCP chunk.
+        accum.tool = current_tool_call;
+
         chunks
     }
 
@@ -706,7 +738,7 @@ impl AnthropicProvider {
     fn parse_sse_chunk(
         incoming: &str,
         buffer: &mut String,
-        usage_accum: &mut UsageAccum,
+        accum: &mut SseAccum,
     ) -> Vec<CompletionChunk> {
         buffer.push_str(incoming);
 
@@ -726,7 +758,7 @@ impl AnthropicProvider {
             while let Some(newline_pos) = buffer.find('\n') {
                 let line = buffer[..newline_pos].to_string();
                 buffer.drain(..=newline_pos);
-                if line.starts_with("data: ") {
+                if line.starts_with("data:") {
                     ready.push_str(&line);
                     ready.push('\n');
                 }
@@ -737,7 +769,7 @@ impl AnthropicProvider {
         if complete.is_empty() {
             Vec::new()
         } else {
-            Self::parse_sse_events(&complete, usage_accum)
+            Self::parse_sse_events(&complete, accum)
         }
     }
 }
@@ -868,7 +900,7 @@ impl Provider for AnthropicProvider {
         let body_stream = response.bytes_stream();
         let stream = async_stream::stream! {
             let mut line_buffer = String::new();
-            let mut usage_accum = UsageAccum::default();
+            let mut usage_accum = SseAccum::default();
             for await chunk in body_stream {
                 match chunk {
                     Ok(bytes) => {
@@ -952,6 +984,49 @@ impl Provider for AnthropicProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A tool call whose start, argument deltas and stop arrive in *separate*
+    /// TCP chunks must still be assembled into one `tool_calls` chunk.
+    ///
+    /// This is the regression the `SseAccum` fix closes: the open tool used to
+    /// be a local in `parse_sse_events`, reset on every `parse_sse_chunk`, so
+    /// the `content_block_stop` in a later buffer found no open tool and every
+    /// streamed tool call was silently dropped — the model called `file_read`
+    /// correctly and the agent saw an empty reply. Relays that front the
+    /// Anthropic protocol deliver exactly this way.
+    #[test]
+    fn a_tool_call_split_across_chunks_is_still_emitted() {
+        let mut accum = SseAccum::default();
+        let mut buffer = String::new();
+        // buffer 1: the tool_use block opens
+        let c1 = AnthropicProvider::parse_sse_chunk(
+            "event:content_block_start\ndata:{\"type\": \"content_block_start\", \"index\": 1, \"content_block\": {\"type\": \"tool_use\", \"id\": \"toolu_1\", \"name\": \"file_read\", \"input\": {}}}\n\n",
+            &mut buffer,
+            &mut accum,
+        );
+        assert!(c1.is_empty(), "an opening block emits nothing yet");
+        // buffer 2: the arguments stream in
+        let c2 = AnthropicProvider::parse_sse_chunk(
+            "event:content_block_delta\ndata:{\"type\": \"content_block_delta\", \"index\": 1, \"delta\": {\"type\": \"input_json_delta\", \"partial_json\": \"{\\\"path\\\": \\\"/tmp/x\\\"}\"}}\n\n",
+            &mut buffer,
+            &mut accum,
+        );
+        assert!(c2.is_empty(), "argument deltas emit nothing yet");
+        // buffer 3: the block closes — now the tool call is emitted
+        let c3 = AnthropicProvider::parse_sse_chunk(
+            "event:content_block_stop\ndata:{\"type\": \"content_block_stop\", \"index\": 1}\n\n",
+            &mut buffer,
+            &mut accum,
+        );
+        let tools: Vec<_> = c3
+            .iter()
+            .filter_map(|c| c.tool_calls.clone())
+            .flatten()
+            .collect();
+        assert_eq!(tools.len(), 1, "the split tool call must be emitted at stop");
+        assert_eq!(tools[0].function.name, "file_read");
+        assert!(tools[0].function.arguments.contains("\"/tmp/x\""));
+    }
 
     #[test]
     fn test_anthropic_provider_creation() {
@@ -1166,7 +1241,7 @@ mod tests {
     #[test]
     fn test_parse_sse_text_delta() {
         let sse = "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"Hello\"}}\n\n";
-        let chunks = AnthropicProvider::parse_sse_events(sse, &mut UsageAccum::default());
+        let chunks = AnthropicProvider::parse_sse_events(sse, &mut SseAccum::default());
         assert_eq!(chunks.len(), 1);
         assert_eq!(chunks[0].content, Some("Hello".to_string()));
         assert!(!chunks[0].is_done);
@@ -1175,7 +1250,7 @@ mod tests {
     #[test]
     fn test_parse_sse_message_stop() {
         let sse = "data: {\"type\":\"message_stop\"}\n\n";
-        let chunks = AnthropicProvider::parse_sse_events(sse, &mut UsageAccum::default());
+        let chunks = AnthropicProvider::parse_sse_events(sse, &mut SseAccum::default());
         assert_eq!(chunks.len(), 1);
         assert!(chunks[0].is_done);
         assert!(chunks[0].content.is_none());
@@ -1184,7 +1259,7 @@ mod tests {
     #[test]
     fn test_parse_sse_done_signal() {
         let sse = "data: [DONE]\n\n";
-        let chunks = AnthropicProvider::parse_sse_events(sse, &mut UsageAccum::default());
+        let chunks = AnthropicProvider::parse_sse_events(sse, &mut SseAccum::default());
         assert_eq!(chunks.len(), 1);
         assert!(chunks[0].is_done);
     }
@@ -1192,14 +1267,14 @@ mod tests {
     #[test]
     fn test_parse_sse_unknown_event_ignored() {
         let sse = "data: {\"type\":\"ping\"}\n\n";
-        let chunks = AnthropicProvider::parse_sse_events(sse, &mut UsageAccum::default());
+        let chunks = AnthropicProvider::parse_sse_events(sse, &mut SseAccum::default());
         assert!(chunks.is_empty());
     }
 
     #[test]
     fn test_parse_sse_malformed_json_ignored() {
         let sse = "data: not-json\n\n";
-        let chunks = AnthropicProvider::parse_sse_events(sse, &mut UsageAccum::default());
+        let chunks = AnthropicProvider::parse_sse_events(sse, &mut SseAccum::default());
         assert!(chunks.is_empty());
     }
 
@@ -1211,7 +1286,7 @@ data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"input_json_delta\"
 data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"}\"}}\n\n
 data: {\"type\":\"content_block_stop\"}\n\n
 data: {\"type\":\"message_stop\"}\n\n";
-        let chunks = AnthropicProvider::parse_sse_events(sse, &mut UsageAccum::default());
+        let chunks = AnthropicProvider::parse_sse_events(sse, &mut SseAccum::default());
         // Content_block_stop yields a tool call chunk, message_stop yields a done chunk
         let tool_chunks: Vec<_> = chunks.iter().filter(|c| c.tool_calls.is_some()).collect();
         assert_eq!(tool_chunks.len(), 1);
@@ -1233,7 +1308,7 @@ data: {\"type\":\"message_stop\"}\n\n";
 data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"Hello \"}}\n\n
 data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"world\"}}\n\n
 data: {\"type\":\"message_stop\"}\n\n";
-        let chunks = AnthropicProvider::parse_sse_events(sse, &mut UsageAccum::default());
+        let chunks = AnthropicProvider::parse_sse_events(sse, &mut SseAccum::default());
         let text_chunks: Vec<_> = chunks.iter().filter_map(|c| c.content.clone()).collect();
         assert_eq!(text_chunks, vec!["Hello ".to_string(), "world".to_string()]);
     }
@@ -1241,7 +1316,7 @@ data: {\"type\":\"message_stop\"}\n\n";
     #[test]
     fn test_parse_sse_message_delta_ignored() {
         let sse = "data: {\"type\":\"message_delta\"}\n\n";
-        let chunks = AnthropicProvider::parse_sse_events(sse, &mut UsageAccum::default());
+        let chunks = AnthropicProvider::parse_sse_events(sse, &mut SseAccum::default());
         assert!(chunks.is_empty());
     }
 
@@ -1252,7 +1327,7 @@ data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":100,\
 data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"Hi\"}}\n\n
 data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":20}}\n\n
 data: {\"type\":\"message_stop\"}\n\n";
-        let mut accum = UsageAccum::default();
+        let mut accum = SseAccum::default();
         let chunks = AnthropicProvider::parse_sse_events(sse, &mut accum);
         let done = chunks.iter().find(|c| c.is_done).unwrap();
         let usage = done.usage.expect("message_stop should carry usage");
@@ -1268,7 +1343,7 @@ data: {\"type\":\"message_stop\"}\n\n";
     #[test]
     fn test_parse_sse_usage_split_across_calls() {
         // Usage accumulates across separate parse calls (TCP fragmentation).
-        let mut accum = UsageAccum::default();
+        let mut accum = SseAccum::default();
         AnthropicProvider::parse_sse_events(
             "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":42,\"cache_read_input_tokens\":42}}}\n\n",
             &mut accum,
