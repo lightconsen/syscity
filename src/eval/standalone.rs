@@ -245,27 +245,35 @@ pub async fn run_suite(
     });
 
     // ── Step 3: Create provider ─────────────────────────────────────────────
-    // (keys/URL are cloned so the judge fallback below can reuse them)
-    let provider = match resolve_provider(
-        &provider_type,
-        api_key.clone(),
-        base_url.clone(),
-        model.clone(),
-        None,
-    ) {
-        Ok(p) => p,
-        Err(e) => {
-            return Err(crate::error::SyscityError::Validation(format!(
-                "Failed to create provider '{}': {}\n\
-                 Set ANTHROPIC_API_KEY or OPENAI_API_KEY env var, or provide --api-key",
-                provider_type, e
-            )));
+    // Replay first: a replay run answers from a committed cassette and must
+    // need no API key, base URL or model name at all — so it does not build a
+    // live provider. This is checked before `resolve_provider` for exactly
+    // that reason (the old order resolved a real provider, which is why the CI
+    // gate consumed the model env even when replaying).
+    let replayed = crate::providers::replay::replay_if_requested("agent")?;
+    let provider = match replayed {
+        Some(p) => p,
+        None => {
+            // (keys/URL are cloned so the judge fallback below can reuse them)
+            let built = resolve_provider(
+                &provider_type,
+                api_key.clone(),
+                base_url.clone(),
+                model.clone(),
+                None,
+            )
+            .map_err(|e| {
+                crate::error::SyscityError::Validation(format!(
+                    "Failed to create provider '{}': {}\n\
+                     Set ANTHROPIC_API_KEY or OPENAI_API_KEY env var, or provide --api-key",
+                    provider_type, e
+                ))
+            })?;
+            // Recording wraps the live provider; neither set → the live
+            // provider, unchanged.
+            crate::providers::replay::apply_eval_transport(built, "agent")?
         }
     };
-    // Record/replay: `SYSCITY_EVAL_REPLAY` serves a committed cassette with no
-    // network (the release gate's default), `SYSCITY_EVAL_RECORD` wraps the
-    // live provider to write one. Neither set → the live provider, unchanged.
-    let provider = crate::providers::replay::apply_eval_transport(provider, "agent")?;
 
     info!(
         "Eval provider: {} (model: {})",
@@ -396,16 +404,23 @@ pub async fn run_suite(
                 .clone()
                 .or_else(|| if same { base_url.clone() } else { None });
             let jm = judge.model.clone();
-            let jp = resolve_provider(&jt, jkey, jbase, jm.clone(), None).map_err(|e| {
-                crate::error::SyscityError::Validation(format!(
-                    "Failed to create judge provider '{}': {}",
-                    jt, e
-                ))
-            })?;
-            // Same record/replay transport as the agent: the judge's LLM call
-            // is the other half of the cassette. Without wrapping it here a
-            // replay run would still reach the network for every verdict.
-            let jp = crate::providers::replay::apply_eval_transport(jp, "judge")?;
+            let jp = match crate::providers::replay::replay_if_requested("judge")? {
+                Some(p) => p,
+                None => {
+                    let built =
+                        resolve_provider(&jt, jkey, jbase, jm.clone(), None).map_err(|e| {
+                            crate::error::SyscityError::Validation(format!(
+                                "Failed to create judge provider '{}': {}",
+                                jt, e
+                            ))
+                        })?;
+                    // Same record/replay transport as the agent: the judge's LLM
+                    // call is the other half of the cassette. Without wrapping it
+                    // here a replay run would still reach the network for every
+                    // verdict.
+                    crate::providers::replay::apply_eval_transport(built, "judge")?
+                }
+            };
             info!("Eval judge provider: {} (model: {})", jt, jm.as_deref().unwrap_or("default"));
             (jp, jm)
         } else {

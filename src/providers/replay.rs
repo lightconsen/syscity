@@ -81,7 +81,11 @@ pub struct Cassette {
 }
 
 fn cassette_version() -> u32 {
-    1
+    // 2: the fingerprint stopped including the request `model` (routing is not
+    // the contract), so a v1 cassette's fingerprints no longer match and must
+    // be re-recorded. Bumping the version makes that a loud, named error
+    // instead of a silent miss.
+    2
 }
 
 impl Cassette {
@@ -115,13 +119,21 @@ impl Cassette {
 
 /// A stable fingerprint of a request.
 ///
-/// Every field that reaches the wire matters — the model, the system prompt,
+/// What reaches the wire that a regression would change — the system prompt,
 /// the history, the tools (**the contract**), and the sampling parameters. The
 /// request is serialised and hashed, so a changed prompt, a changed tool schema
 /// or a changed sampling call produces a different fingerprint and a replay
 /// *miss* rather than a silent pass.
 ///
-/// Two fields are normalised, and only these:
+/// Three fields are normalised, and only these:
+///
+/// - **`model`** — which model id answered is a *routing* choice, not the
+///   prompt or the contract. Including it would tie a cassette to the machine
+///   that recorded it (recorded with `qwen4-max`, replayed where CI routes to
+///   `deepseek-v4-pro` → every request a false miss for a reason no regression
+///   produced). Replay checks *what we send*, not *which model takes it*; the
+///   model's quality is exactly the question replay cannot answer, and the one
+///   `mode: live` exists for.
 ///
 /// - **`tools` order** — `ToolRegistry::iter_tools` already sorts at the
 ///   source, but a request assembled elsewhere may carry them in map order;
@@ -135,9 +147,19 @@ impl Cassette {
 ///   hash — those are the contract — and a Tool message still contributes its
 ///   role and presence, so adding or dropping a tool result is still a change;
 ///   only its bytes are ignored.
+/// - **`state_snapshot` message content** — the per-request date line. It is
+///   appended per call (not in the system prompt, for cache stability), and a
+///   cassette recorded one day must replay the next. The message's presence and
+///   name stay in the hash; only the date is blanked.
+/// - **`compaction_summary` message content** — a summary *derived from tool
+///   results* (the heuristic path previews each result's first 200 chars), so
+///   it varies for the same reason the results do. The message's position and
+///   name stay in the hash; only the text is blanked.
 pub fn fingerprint(request: &CompletionRequest) -> String {
     use sha2::{Digest, Sha256};
     let mut normalised = request.clone();
+    // Routing, not contract — see the doc comment above.
+    normalised.model = None;
     if let Some(tools) = normalised.tools.as_mut() {
         tools.sort_by(|a, b| a.function.name.cmp(&b.function.name));
     }
@@ -145,6 +167,23 @@ pub fn fingerprint(request: &CompletionRequest) -> String {
         if msg.role == crate::providers::Role::Tool {
             msg.content = "<tool-result>".to_string();
             msg.content_blocks = None;
+        }
+        // The per-request `[state snapshot]` carries today's date. It is
+        // deliberately out of the system prompt (cache stability) and appended
+        // per call instead — but it must not expire the cassette: a run
+        // recorded on the 10th must replay on the 11th. Keep the message (its
+        // presence and name are part of the request shape) and blank only the
+        // date inside it.
+        if msg.name.as_deref() == Some("state_snapshot") {
+            msg.content = "<state-snapshot>".to_string();
+        }
+        // A compaction summary is *derived from tool results* (the heuristic
+        // path takes the first 200 chars of each). Tool results are live, so
+        // the summary differs run to run for the same reason they do, and the
+        // post-compaction request would miss. Its attachment point is still in
+        // the hash (index, role, name).
+        if msg.name.as_deref() == Some("compaction_summary") {
+            msg.content = "<compaction-summary>".to_string();
         }
     }
     let canonical =
@@ -463,10 +502,31 @@ impl Provider for RecordingProvider {
     }
 }
 
+/// If `SYSCITY_EVAL_REPLAY` is set, build and return the replay provider.
+///
+/// Called **before** the standalone eval resolves a real provider, so a replay
+/// run needs no API key, no base URL and no model name — it does not construct
+/// a live provider at all. Returns `Ok(None)` when not replaying, and the caller
+/// then builds the live provider as usual.
+pub fn replay_if_requested(role: &str) -> crate::Result<Option<Arc<dyn Provider>>> {
+    let Ok(path) = std::env::var("SYSCITY_EVAL_REPLAY") else {
+        return Ok(None);
+    };
+    let replay = ReplayProvider::load(&path)?;
+    tracing::info!(
+        "eval {}: replaying {} recorded exchanges from {} (no provider, no key)",
+        role,
+        replay.len(),
+        path
+    );
+    Ok(Some(Arc::new(replay)))
+}
+
 /// Wrap `built` according to `SYSCITY_EVAL_REPLAY` / `SYSCITY_EVAL_RECORD`.
 ///
 /// - `REPLAY` set → return a [`ReplayProvider`] loaded from that path (no
-///   network, no key needed).
+///   network, no key needed). Callers that can short-circuit before building a
+///   live provider should prefer [`replay_if_requested`].
 /// - `RECORD` set → return a [`RecordingProvider`] around `built` (live, writes
 ///   the cassette).
 /// - neither → `built` unchanged (the historical live behaviour).
@@ -477,15 +537,8 @@ pub fn apply_eval_transport(
     built: Arc<dyn Provider>,
     role: &str,
 ) -> crate::Result<Arc<dyn Provider>> {
-    if let Ok(path) = std::env::var("SYSCITY_EVAL_REPLAY") {
-        let replay = ReplayProvider::load(&path)?;
-        tracing::info!(
-            "eval {}: replaying {} recorded exchanges from {}",
-            role,
-            replay.len(),
-            path
-        );
-        return Ok(Arc::new(replay));
+    if let Some(replay) = replay_if_requested(role)? {
+        return Ok(replay);
     }
     if let Ok(path) = std::env::var("SYSCITY_EVAL_RECORD") {
         tracing::info!("eval {}: recording exchanges to {}", role, path);
@@ -520,10 +573,12 @@ mod tests {
     fn fingerprint_ignores_nothing_that_matters() {
         assert_eq!(fingerprint(&request("a")), fingerprint(&request("a")));
         assert_ne!(fingerprint(&request("a")), fingerprint(&request("b")));
-        // A changed model is a different request.
+        // A different model is the SAME request: routing is not the contract.
+        // This is what lets a cassette recorded on one model replay against a
+        // config that routes to another (CI's `EVAL_MODEL`).
         let mut other = request("a");
         other.model = Some("n".into());
-        assert_ne!(fingerprint(&request("a")), fingerprint(&other));
+        assert_eq!(fingerprint(&request("a")), fingerprint(&other));
     }
 
     /// A tool *result* is re-executed live during replay and may differ (a new
