@@ -705,12 +705,18 @@ jobs:
           exit 1
 
       - name: Install Tauri CLI
-        # Pinned, not `^2.0.0`: tauri-cli 2.13.0 was published against a stale
-        # `minisign` and fails to compile (`generate_encrypted_keypair` gained
-        # an `alg` argument). A floating `^2.0.0` resolves to 2.13.0 and breaks
-        # the Android/desktop builds for reasons outside this repo. 2.12.6 is
-        # the last tauri-cli that matches our `tauri` 2.12.7; bump both together.
-        run: cargo install tauri-cli --version "=2.12.6"
+        # Prebuilt npm CLI, not `cargo install tauri-cli`. `cargo install`
+        # compiles `tauri-utils` → `minisign ^0.10`, and minisign 0.10.1 (a
+        # 2026-12-11 publish) changed `generate_encrypted_keypair` to take an
+        # `alg` argument that tauri-utils does not pass — so *every* cargo-install
+        # of tauri-cli 2.12.x or 2.13.0 fails to compile, regardless of the
+        # tauri-cli version pinned. The npm package ships a prebuilt binary with
+        # no such dependency. `cargo-tauri` is symlinked so the `cargo tauri …`
+        # invocations below resolve. Bump the version alongside `tauri`.
+        run: |
+          npm install -g @tauri-apps/cli@2.12.6
+          tauri_bin="$(command -v tauri)"
+          ln -sf "$tauri_bin" "$(dirname "$tauri_bin")/cargo-tauri"
 
       - name: Build the APK
         working-directory: desktop
@@ -800,12 +806,18 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Install Tauri CLI
-        # Pinned, not `^2.0.0`: tauri-cli 2.13.0 was published against a stale
-        # `minisign` and fails to compile (`generate_encrypted_keypair` gained
-        # an `alg` argument). A floating `^2.0.0` resolves to 2.13.0 and breaks
-        # the Android/desktop builds for reasons outside this repo. 2.12.6 is
-        # the last tauri-cli that matches our `tauri` 2.12.7; bump both together.
-        run: cargo install tauri-cli --version "=2.12.6"
+        # Prebuilt npm CLI, not `cargo install tauri-cli`. `cargo install`
+        # compiles `tauri-utils` → `minisign ^0.10`, and minisign 0.10.1 (a
+        # 2026-12-11 publish) changed `generate_encrypted_keypair` to take an
+        # `alg` argument that tauri-utils does not pass — so *every* cargo-install
+        # of tauri-cli 2.12.x or 2.13.0 fails to compile, regardless of the
+        # tauri-cli version pinned. The npm package ships a prebuilt binary with
+        # no such dependency. `cargo-tauri` is symlinked so the `cargo tauri …`
+        # invocations below resolve. Bump the version alongside `tauri`.
+        run: |
+          npm install -g @tauri-apps/cli@2.12.6
+          tauri_bin="$(command -v tauri)"
+          ln -sf "$tauri_bin" "$(dirname "$tauri_bin")/cargo-tauri"
 
       # Only the dependencies, as in the `android` job: `beforeBuildCommand`
       # ("cd web && npm run build") runs the SPA build as part of the Tauri
