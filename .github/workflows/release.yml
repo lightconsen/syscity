@@ -310,15 +310,9 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Install Tauri CLI
-        # Prebuilt npm CLI, not `cargo install tauri-cli`: `cargo install`
-        # compiles minisign 0.10.1 (2026-12-11) whose `generate_encrypted_keypair`
-        # gained an `alg` argument tauri-utils does not pass, so every
-        # cargo-install of tauri-cli 2.12.x/2.13.0 fails to compile. The npm
-        # package is prebuilt, with no such dependency.
-        run: |
-          npm install -g @tauri-apps/cli@2.12.6
-          # `tauri …` directly, not `cargo tauri …` — see ci.yml's note.
-          tauri --version
+        # `--locked` pins minisign 0.10.0 (compiles); without it cargo resolves
+        # minisign 0.10.1, which does not compile against tauri-utils. See ci.yml.
+        run: cargo install tauri-cli --version "=2.12.6" --locked
 
       # The App Store Connect API key is the only piece Tauri cannot read from
       # a secret directly: APPLE_API_KEY_PATH must point at a real .p8 file.
@@ -338,7 +332,7 @@ jobs:
 
       - name: Build Tauri App
         working-directory: desktop
-        run: tauri build --target ${{ matrix.target }}
+        run: cargo tauri build --target ${{ matrix.target }}
         env:
           # minisign signing key — set once in the repo secrets (see plan).
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}

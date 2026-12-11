@@ -705,26 +705,13 @@ jobs:
           exit 1
 
       - name: Install Tauri CLI
-        # Prebuilt npm CLI, not `cargo install tauri-cli`. `cargo install`
-        # compiles `tauri-utils` → `minisign ^0.10`, and minisign 0.10.1 (a
-        # 2026-12-11 publish) changed `generate_encrypted_keypair` to take an
-        # `alg` argument that tauri-utils does not pass — so *every* cargo-install
-        # of tauri-cli 2.12.x or 2.13.0 fails to compile, regardless of the
-        # tauri-cli version pinned. The npm package ships a prebuilt binary with
-        # no such dependency. Build steps call `tauri …` directly (the npm
-        # package provides no `cargo-tauri` shim). Bump the version with `tauri`.
-        run: |
-          npm install -g @tauri-apps/cli@2.12.6
-          # Tauri's *Gradle* project (`rustBuildArm64Debug`) shells out to
-          # `cargo tauri` internally, so a `cargo-tauri` on PATH is required even
-          # though we invoke `tauri …` for the top-level build. The npm package
-          # provides no such shim; write a portable wrapper (a POSIX shell script
-          # execing the resolved native binary — no `readlink -f`, which is
-          # GNU-only) into ~/.cargo/bin, always on PATH.
-          tauri_bin="$(command -v tauri)"
-          printf '#!/bin/sh\nexec "%s" "$@"\n' "$tauri_bin" > "$HOME/.cargo/bin/cargo-tauri"
-          chmod +x "$HOME/.cargo/bin/cargo-tauri"
-          cargo tauri --version
+        # `--locked` is load-bearing: tauri-cli's published Cargo.lock pins
+        # minisign 0.10.0 (compiles). Without it cargo resolves minisign 0.10.1
+        # (2026-12-11), whose `generate_encrypted_keypair` takes an `alg`
+        # argument tauri-utils does not pass — a break outside this repo. The
+        # npm CLI cannot substitute: it is a Node addon, not a `cargo-tauri`
+        # the Gradle/Xcode phases can exec.
+        run: cargo install tauri-cli --version "=2.12.6" --locked
 
       - name: Build the APK
         working-directory: desktop
@@ -814,29 +801,9 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Install Tauri CLI
-        # Prebuilt npm CLI, not `cargo install tauri-cli`. `cargo install`
-        # compiles `tauri-utils` → `minisign ^0.10`, and minisign 0.10.1 (a
-        # 2026-12-11 publish) changed `generate_encrypted_keypair` to take an
-        # `alg` argument that tauri-utils does not pass — so *every* cargo-install
-        # of tauri-cli 2.12.x or 2.13.0 fails to compile, regardless of the
-        # tauri-cli version pinned. The npm package ships a prebuilt binary with
-        # no such dependency. Build steps call `tauri …` directly (the npm
-        # package provides no `cargo-tauri` shim). Bump the version with `tauri`.
-        run: |
-          npm install -g @tauri-apps/cli@2.12.6
-          # Tauri's Xcode build phase shells `cargo tauri`; see the android job's
-          # note. A portable wrapper in ~/.cargo/bin gives `cargo tauri`.
-          tauri_bin="$(command -v tauri)"
-          printf '#!/bin/sh\nexec "%s" "$@"\n' "$tauri_bin" > "$HOME/.cargo/bin/cargo-tauri"
-          chmod +x "$HOME/.cargo/bin/cargo-tauri"
-          cargo tauri --version
+        # See the android job's note: `--locked` pins minisign 0.10.0.
+        run: cargo install tauri-cli --version "=2.12.6" --locked
 
-      # Only the dependencies, as in the `android` job: `beforeBuildCommand`
-      # ("cd web && npm run build") runs the SPA build as part of the Tauri
-      # build, and `mobile` embeds `dist/` at compile time. That command is
-      # resolved from the Tauri project directory (`desktop/`), so `web/` is
-      # two levels up and inside tauri-cli's three-level walk — the same
-      # arrangement the android job exercises.
       - name: Build the unsigned IPA
         working-directory: desktop
         run: cargo tauri ios build --no-sign --ci --target aarch64
