@@ -367,6 +367,12 @@ impl ToolRegistry {
     /// a tool that has just become available again and fails once more is
     /// hidden for another full cooldown.
     pub fn record_failure(&self, name: &str) {
+        // A cassette miss during eval replay is not a health signal — see
+        // `tools::replay::is_replaying`. Letting it trip the breaker would drop
+        // the tool from the advertised list and desync every later request.
+        if super::replay::is_replaying() {
+            return;
+        }
         if let Ok(mut counts) = self.failure_counts.write() {
             let entry = counts.entry(name.to_string()).or_default();
             entry.failures += 1;
@@ -2280,6 +2286,72 @@ impl ToolRegistry {
         call: &FunctionCall,
         context: &ToolContext,
     ) -> crate::Result<ToolExecutionResult> {
+        // The eval gate's tool half. Recording appends the real outcome to a
+        // sidecar; replay serves it and never touches the network or the disk.
+        // Keyed by (name, path-normalised args) so the same logical call keys
+        // the same across runs — see `tools::replay`.
+        let args_for_key = self
+            .parse_tool_args(&call.arguments, &call.name)
+            .unwrap_or(serde_json::Value::Null);
+        if let Some(recorded) = super::replay::replay_lookup(&call.name, &args_for_key) {
+            let recorded = recorded?;
+            // A recorded *failure* replays as the same `Err` the live dispatch
+            // returned, so `run_buffered_call` builds the identical
+            // `ToolResult::error("Tool execution failed: …")` the model saw
+            // when this was recorded — not a differently-shaped `Ok(error)`.
+            if !recorded.success {
+                if let Some(err) = recorded.error {
+                    return Err(crate::error::SyscityError::ExternalService {
+                        source: err,
+                        cause: None,
+                    });
+                }
+            }
+            let mut r = if recorded.success {
+                ToolExecutionResult::success(recorded.output)
+            } else {
+                ToolExecutionResult::error(recorded.error.unwrap_or_default())
+            };
+            r.data = recorded.data;
+            return Ok(r);
+        }
+        let result = self.execute_call_live(call, context).await;
+        match &result {
+            Ok(exec) => super::replay::record_result(
+                &call.name,
+                &args_for_key,
+                &super::replay::RecordedToolResult {
+                    success: exec.success,
+                    output: exec.output.clone(),
+                    error: exec.error.clone(),
+                    data: exec.data.clone(),
+                },
+            ),
+            // Record failures too. A tool that fails this run (a `browser` that
+            // cannot reach the network, a `web_search` that times out) is
+            // exactly the one whose outcome a replay cannot reproduce — so the
+            // failure is the thing to freeze. Stored as a failed result, it
+            // replays deterministically instead of running live and diverging.
+            Err(e) => super::replay::record_result(
+                &call.name,
+                &args_for_key,
+                &super::replay::RecordedToolResult {
+                    success: false,
+                    output: String::new(),
+                    error: Some(e.to_string()),
+                    data: None,
+                },
+            ),
+        }
+        result
+    }
+
+    /// The real dispatch. [`execute_call`] wraps this with eval record/replay.
+    async fn execute_call_live(
+        &self,
+        call: &FunctionCall,
+        context: &ToolContext,
+    ) -> crate::Result<ToolExecutionResult> {
         let args: Value = self.parse_tool_args(&call.arguments, &call.name)?;
         let tool_name = call.name.clone();
         self.validate_entry_args(&tool_name, &args)?;
@@ -2693,13 +2765,6 @@ mod tests {
 
     // ── permission gate tests ─────────────────────────────────────────────
 
-    fn shell_call(command: &str) -> FunctionCall {
-        FunctionCall {
-            name: "spy".to_string(),
-            arguments: serde_json::json!({ "command": command }).to_string(),
-        }
-    }
-
     fn perms(mode: PermissionMode, allow_bypass: bool) -> Arc<PermissionsRuntime> {
         Arc::new(PermissionsRuntime::from_config(&PermissionsConfig {
             mode,
@@ -2957,7 +3022,7 @@ mod tests {
 
     #[tokio::test]
     async fn accept_edits_pre_approves_write_category_tools() {
-        let ran = Arc::new(AtomicBool::new(false));
+        let _ran = Arc::new(AtomicBool::new(false));
         let approval_queue = Arc::new(ApprovalQueue::new());
         let mut registry = ToolRegistry::new()
             .with_approval_queue(approval_queue.clone())

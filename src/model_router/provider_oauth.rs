@@ -648,7 +648,7 @@ mod tests {
         }
     }
 
-    fn token_endpoint(server: &MockServer, body: serde_json::Value) -> Mock {
+    fn token_endpoint(_server: &MockServer, body: serde_json::Value) -> Mock {
         Mock::given(method("POST"))
             .and(path("/token"))
             .and(body_string_contains("grant_type=authorization_code"))
@@ -664,7 +664,7 @@ mod tests {
         }
     }
 
-    fn device_endpoint(server: &MockServer) -> Mock {
+    fn device_endpoint(_server: &MockServer) -> Mock {
         Mock::given(method("POST"))
             .and(path("/device"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -678,7 +678,7 @@ mod tests {
 
     /// The device token endpoint, answering with a token-endpoint *error body*
     /// (`authorization_pending` and friends are answers, not HTTP failures).
-    fn device_poll(server: &MockServer, error: &str) -> Mock {
+    fn device_poll(_server: &MockServer, error: &str) -> Mock {
         // The form body is URL-encoded, so the grant type arrives with %3A for
         // its colons and is matched on the parameter that survives that.
         Mock::given(method("POST"))

@@ -1366,7 +1366,7 @@ mod tests {
         use crate::providers::mock::MockProvider;
         use crate::providers::{FunctionCall, Message as ProviderMessage, Role, ToolCall};
 
-        let mut state = make_test_state(GatewayConfig::default()).await;
+        let state = make_test_state(GatewayConfig::default()).await;
         // The state's own model router decides the provider; a mock that asks
         // for one shell command answers the "did the agent act" question the
         // assertion below scores.

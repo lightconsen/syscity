@@ -302,6 +302,7 @@ mod tests {
     use super::*;
     use std::time::Instant;
 
+    #[allow(dead_code)]
     fn frame(w: u32, h: u32, fill: u8) -> VideoFrame {
         VideoFrame {
             timestamp: Instant::now(),

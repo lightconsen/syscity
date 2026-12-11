@@ -20,7 +20,7 @@ use crate::secrets::{SecretId, SecretStoreHandle};
 /// Secret-store entity for the device token.
 pub const ENTITY_DEVICE_TOKEN: &str = "device_token";
 
-/// Test hook: redirect the device-id file so tests stay hermetic.
+// Test hook: redirect the device-id file so tests stay hermetic.
 #[cfg(test)]
 thread_local! {
     static DEVICE_ID_PATH_OVERRIDE: RefCell<Option<PathBuf>> = const { RefCell::new(None) };

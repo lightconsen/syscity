@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
+// `warn!` is only reached in the `#[cfg(not(test))]` arm of `new_at_root`.
+#[cfg_attr(test, allow(unused_imports))]
 use tracing::warn;
 use zeroize::Zeroize;
 
@@ -212,13 +214,18 @@ impl SecretStore for FallbackStore {
 }
 
 /// Whether the OS keyring backend is enabled and probed available.
+///
+/// Read only from `new_at_root`'s `#[cfg(not(test))]` arm, so it is dead in a
+/// test build — hence the allowance; production uses it.
 #[cfg(feature = "keyring")]
+#[allow(dead_code)]
 fn keyring_available() -> bool {
     probe_keyring()
 }
 
 /// Without the `keyring` feature the keychain is never touched.
 #[cfg(not(feature = "keyring"))]
+#[allow(dead_code)]
 fn keyring_available() -> bool {
     false
 }

@@ -245,27 +245,42 @@ pub async fn run_suite(
     });
 
     // ── Step 3: Create provider ─────────────────────────────────────────────
-    // (keys/URL are cloned so the judge fallback below can reuse them)
-    let provider = match resolve_provider(
-        &provider_type,
-        api_key.clone(),
-        base_url.clone(),
-        model.clone(),
-        None,
-    ) {
-        Ok(p) => p,
-        Err(e) => {
-            return Err(crate::error::SyscityError::Validation(format!(
-                "Failed to create provider '{}': {}\n\
-                 Set ANTHROPIC_API_KEY or OPENAI_API_KEY env var, or provide --api-key",
-                provider_type, e
-            )));
+    // Replay first: a replay run answers from a committed cassette and must
+    // need no API key, base URL or model name at all — so it does not build a
+    // live provider. This is checked before `resolve_provider` for exactly
+    // that reason (the old order resolved a real provider, which is why the CI
+    // gate consumed the model env even when replaying).
+    // Install tool record/replay alongside the LLM one, so tool outputs are
+    // deterministic too (the judge grades a trajectory of tool results).
+    if let Ok(path) = std::env::var("SYSCITY_EVAL_REPLAY") {
+        crate::tools::replay::install_replay(std::path::Path::new(&path))?;
+    } else if let Ok(path) = std::env::var("SYSCITY_EVAL_RECORD") {
+        crate::tools::replay::install_record(std::path::Path::new(&path));
+    }
+    let replayed = crate::providers::replay::replay_if_requested("agent")?;
+    let provider = match replayed {
+        Some(p) => p,
+        None => {
+            // (keys/URL are cloned so the judge fallback below can reuse them)
+            let built = resolve_provider(
+                &provider_type,
+                api_key.clone(),
+                base_url.clone(),
+                model.clone(),
+                None,
+            )
+            .map_err(|e| {
+                crate::error::SyscityError::Validation(format!(
+                    "Failed to create provider '{}': {}\n\
+                     Set ANTHROPIC_API_KEY or OPENAI_API_KEY env var, or provide --api-key",
+                    provider_type, e
+                ))
+            })?;
+            // Recording wraps the live provider; neither set → the live
+            // provider, unchanged.
+            crate::providers::replay::apply_eval_transport(built, "agent")?
         }
     };
-    // Record/replay: `SYSCITY_EVAL_REPLAY` serves a committed cassette with no
-    // network (the release gate's default), `SYSCITY_EVAL_RECORD` wraps the
-    // live provider to write one. Neither set → the live provider, unchanged.
-    let provider = crate::providers::replay::apply_eval_transport(provider, "agent")?;
 
     info!(
         "Eval provider: {} (model: {})",
@@ -355,7 +370,12 @@ pub async fn run_suite(
     let agent = Arc::new(Agent::new(agent_config, provider.clone(), tool_registry.clone()));
 
     // ── Step 6: Create Critic (only if at least one task has criteria) ──────
-    let has_criteria = suite.tasks.iter().any(|t| t.criteria.is_some());
+    // Under replay the LLM-judge is not run at all: its prompt is a trajectory
+    // of *this run's* latency and tool output, which replay cannot reproduce.
+    // The deterministic conditions on each task still decide pass/fail, so a
+    // task with both conditions and criteria is graded by its conditions alone.
+    let has_criteria = suite.tasks.iter().any(|t| t.criteria.is_some())
+        && std::env::var("SYSCITY_EVAL_REPLAY").is_err();
     // Ledger labels: executor and judge identities for the eval ledger row.
     let executor_label = format!("{}/{}", provider_type, model.as_deref().unwrap_or("default"));
     let judge_label = if has_criteria {
@@ -396,16 +416,23 @@ pub async fn run_suite(
                 .clone()
                 .or_else(|| if same { base_url.clone() } else { None });
             let jm = judge.model.clone();
-            let jp = resolve_provider(&jt, jkey, jbase, jm.clone(), None).map_err(|e| {
-                crate::error::SyscityError::Validation(format!(
-                    "Failed to create judge provider '{}': {}",
-                    jt, e
-                ))
-            })?;
-            // Same record/replay transport as the agent: the judge's LLM call
-            // is the other half of the cassette. Without wrapping it here a
-            // replay run would still reach the network for every verdict.
-            let jp = crate::providers::replay::apply_eval_transport(jp, "judge")?;
+            let jp = match crate::providers::replay::replay_if_requested("judge")? {
+                Some(p) => p,
+                None => {
+                    let built =
+                        resolve_provider(&jt, jkey, jbase, jm.clone(), None).map_err(|e| {
+                            crate::error::SyscityError::Validation(format!(
+                                "Failed to create judge provider '{}': {}",
+                                jt, e
+                            ))
+                        })?;
+                    // Same record/replay transport as the agent: the judge's LLM
+                    // call is the other half of the cassette. Without wrapping it
+                    // here a replay run would still reach the network for every
+                    // verdict.
+                    crate::providers::replay::apply_eval_transport(built, "judge")?
+                }
+            };
             info!("Eval judge provider: {} (model: {})", jt, jm.as_deref().unwrap_or("default"));
             (jp, jm)
         } else {
@@ -484,6 +511,42 @@ pub async fn run_suite(
             suite.tasks.len(),
             effective_sampling_rate * 100.0,
         );
+    }
+
+    // ── Replay scope: deterministic tasks only ──────────────────────────────
+    // Replay reproduces what we *send* the model (prompt, tool contract,
+    // sampling) — which is exactly a regression question. It cannot reproduce
+    // what the model *produced this run*: the LLM-judge grades a trajectory
+    // that embeds live per-call latency and live tool output ("web_search …
+    // in 20004ms", a timed-out provider's error text), so a judge-only task's
+    // verdict cannot be replayed. Those tasks are skipped under replay and
+    // reported, not scored as failures — the deterministic half (conditions:
+    // tool-called, no-forbidden-action, exit-code, …) is what the offline gate
+    // checks; model quality is a `mode: live` question.
+    let tasks_to_run: Vec<EvalTask> = if std::env::var("SYSCITY_EVAL_REPLAY").is_ok() {
+        let before = tasks_to_run.len();
+        let deterministic: Vec<EvalTask> = tasks_to_run
+            .into_iter()
+            .filter(|t| !t.conditions.is_empty())
+            .collect();
+        let skipped = before - deterministic.len();
+        if skipped > 0 {
+            println!(
+                "  Replay: {}/{} tasks carry deterministic conditions; {skipped} judge-only \
+                 task(s) skipped (they grade a live trajectory and need `mode: live`)",
+                deterministic.len(),
+                before,
+            );
+        }
+        deterministic
+    } else {
+        tasks_to_run
+    };
+    if tasks_to_run.is_empty() {
+        return Err(crate::error::SyscityError::Validation(
+            "replay: no deterministic tasks in this suite; nothing an offline gate can check"
+                .into(),
+        ));
     }
 
     // ── Step 9: Run each task ───────────────────────────────────────────────

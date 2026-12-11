@@ -868,6 +868,7 @@ fn googlechat_token(private_key_pem: &str, issuer: &str, audience: &str, email: 
 
 /// The credentials a Google Chat channel needs, pointed at a mock key set.
 #[cfg(feature = "googlechat")]
+#[allow(dead_code)]
 struct GoogleChatFixture {
     issuer: String,
     audience: String,

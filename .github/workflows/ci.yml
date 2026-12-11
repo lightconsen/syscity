@@ -705,7 +705,13 @@ jobs:
           exit 1
 
       - name: Install Tauri CLI
-        run: cargo install tauri-cli --version "^2.0.0"
+        # `--locked` is load-bearing: tauri-cli's published Cargo.lock pins
+        # minisign 0.10.0 (compiles). Without it cargo resolves minisign 0.10.1
+        # (2026-12-11), whose `generate_encrypted_keypair` takes an `alg`
+        # argument tauri-utils does not pass — a break outside this repo. The
+        # npm CLI cannot substitute: it is a Node addon, not a `cargo-tauri`
+        # the Gradle/Xcode phases can exec.
+        run: cargo install tauri-cli --version "=2.12.6" --locked
 
       - name: Build the APK
         working-directory: desktop
@@ -795,14 +801,9 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Install Tauri CLI
-        run: cargo install tauri-cli --version "^2.0.0"
+        # See the android job's note: `--locked` pins minisign 0.10.0.
+        run: cargo install tauri-cli --version "=2.12.6" --locked
 
-      # Only the dependencies, as in the `android` job: `beforeBuildCommand`
-      # ("cd web && npm run build") runs the SPA build as part of the Tauri
-      # build, and `mobile` embeds `dist/` at compile time. That command is
-      # resolved from the Tauri project directory (`desktop/`), so `web/` is
-      # two levels up and inside tauri-cli's three-level walk — the same
-      # arrangement the android job exercises.
       - name: Build the unsigned IPA
         working-directory: desktop
         run: cargo tauri ios build --no-sign --ci --target aarch64
