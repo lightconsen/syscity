@@ -705,7 +705,12 @@ jobs:
           exit 1
 
       - name: Install Tauri CLI
-        run: cargo install tauri-cli --version "^2.0.0"
+        # Pinned, not `^2.0.0`: tauri-cli 2.13.0 was published against a stale
+        # `minisign` and fails to compile (`generate_encrypted_keypair` gained
+        # an `alg` argument). A floating `^2.0.0` resolves to 2.13.0 and breaks
+        # the Android/desktop builds for reasons outside this repo. 2.12.6 is
+        # the last tauri-cli that matches our `tauri` 2.12.7; bump both together.
+        run: cargo install tauri-cli --version "=2.12.6"
 
       - name: Build the APK
         working-directory: desktop
@@ -795,7 +800,12 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Install Tauri CLI
-        run: cargo install tauri-cli --version "^2.0.0"
+        # Pinned, not `^2.0.0`: tauri-cli 2.13.0 was published against a stale
+        # `minisign` and fails to compile (`generate_encrypted_keypair` gained
+        # an `alg` argument). A floating `^2.0.0` resolves to 2.13.0 and breaks
+        # the Android/desktop builds for reasons outside this repo. 2.12.6 is
+        # the last tauri-cli that matches our `tauri` 2.12.7; bump both together.
+        run: cargo install tauri-cli --version "=2.12.6"
 
       # Only the dependencies, as in the `android` job: `beforeBuildCommand`
       # ("cd web && npm run build") runs the SPA build as part of the Tauri
