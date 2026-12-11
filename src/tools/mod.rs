@@ -80,6 +80,7 @@ pub mod pdf;
 pub mod planner;
 pub mod process;
 pub mod process_runner;
+pub mod replay;
 pub mod report;
 pub mod sandbox;
 pub mod sandbox_interceptor;
