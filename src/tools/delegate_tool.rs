@@ -1633,8 +1633,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_spawn_uses_registry_for_routing_limits() {
-        use std::time::Duration;
-
         let tool = DelegateTool::new(0);
         let registry = Arc::clone(tool.registry());
         let context = ToolContext::new("user", "parent-session");

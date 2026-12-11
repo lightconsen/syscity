@@ -2765,13 +2765,6 @@ mod tests {
 
     // ── permission gate tests ─────────────────────────────────────────────
 
-    fn shell_call(command: &str) -> FunctionCall {
-        FunctionCall {
-            name: "spy".to_string(),
-            arguments: serde_json::json!({ "command": command }).to_string(),
-        }
-    }
-
     fn perms(mode: PermissionMode, allow_bypass: bool) -> Arc<PermissionsRuntime> {
         Arc::new(PermissionsRuntime::from_config(&PermissionsConfig {
             mode,
@@ -3029,7 +3022,7 @@ mod tests {
 
     #[tokio::test]
     async fn accept_edits_pre_approves_write_category_tools() {
-        let ran = Arc::new(AtomicBool::new(false));
+        let _ran = Arc::new(AtomicBool::new(false));
         let approval_queue = Arc::new(ApprovalQueue::new());
         let mut registry = ToolRegistry::new()
             .with_approval_queue(approval_queue.clone())

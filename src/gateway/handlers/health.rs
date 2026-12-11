@@ -667,7 +667,6 @@ mod tests {
 
     /// A turn record whose single round carries known cache numbers.
     fn record_with_cache(prompt: u32, read: u32, provider: &str, model: &str) -> serde_json::Value {
-        use crate::observe::record::ObservedUsage;
         serde_json::json!({
             "schema_version": 1,
             "turn_id": "t-1",

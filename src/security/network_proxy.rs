@@ -308,6 +308,9 @@ mod tests {
     #[derive(Debug, Clone)]
     struct Captured {
         event_type: AuditEventType,
+        // Recorded so a capture matches the audit event's real shape; the
+        // tests assert on `event_type`/`allowed`, not the host.
+        #[allow(dead_code)]
         target: String,
         allowed: bool,
     }

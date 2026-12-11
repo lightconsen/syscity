@@ -328,12 +328,6 @@ mod tests {
         })
     }
 
-    fn manifest_with_triggers(id: &str, triggers: Vec<PluginTrigger>) -> serde_json::Value {
-        let mut json = create_minimal_manifest(id, id);
-        json["triggers"] = serde_json::to_value(&triggers).unwrap();
-        json
-    }
-
     fn manifest_with_deps(id: &str, deps: HashMap<String, String>) -> serde_json::Value {
         let mut json = create_minimal_manifest(id, id);
         json["dependencies"] = serde_json::to_value(&deps).unwrap();

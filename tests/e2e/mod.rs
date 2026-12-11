@@ -131,6 +131,7 @@ pub fn pick_test_provider() -> Option<LocalProviderConfig> {
     discover_local_providers().into_iter().next()
 }
 
+#[allow(dead_code)]
 pub fn skip_if_no_provider() -> Option<LocalProviderConfig> {
     let provider = pick_test_provider();
     if provider.is_none() {
@@ -899,6 +900,7 @@ impl FrontendSimulator {
         result.unwrap_or(None)
     }
 
+    #[allow(dead_code)]
     pub async fn collect_events(
         &mut self,
         event_name: &str,

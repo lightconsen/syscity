@@ -272,7 +272,6 @@ impl TokenSource {
 mod tests {
     use super::*;
     use rsa::pkcs8::EncodePrivateKey as _;
-    use rsa::traits::PublicKeyParts as _;
     use wiremock::matchers::{body_string_contains, method, path};
     use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
