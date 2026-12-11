@@ -711,16 +711,19 @@ jobs:
         # `alg` argument that tauri-utils does not pass — so *every* cargo-install
         # of tauri-cli 2.12.x or 2.13.0 fails to compile, regardless of the
         # tauri-cli version pinned. The npm package ships a prebuilt binary with
-        # no such dependency. `cargo-tauri` is symlinked so the `cargo tauri …`
-        # invocations below resolve. Bump the version alongside `tauri`.
+        # no such dependency. Build steps call `tauri …` directly (the npm
+        # package provides no `cargo-tauri` shim). Bump the version with `tauri`.
         run: |
           npm install -g @tauri-apps/cli@2.12.6
-          tauri_bin="$(command -v tauri)"
-          ln -sf "$tauri_bin" "$(dirname "$tauri_bin")/cargo-tauri"
+          # Invoked as `tauri …`, not `cargo tauri …`: the npm package installs a
+          # `tauri` on PATH but not a `cargo-tauri` shim, and shimming one is not
+          # portable across the macOS/Windows/Linux runners. So the build steps
+          # below call `tauri` directly.
+          tauri --version
 
       - name: Build the APK
         working-directory: desktop
-        run: cargo tauri android build --apk --debug --ci --target aarch64
+        run: tauri android build --apk --debug --ci --target aarch64
 
       - name: Upload the APK
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -812,12 +815,15 @@ jobs:
         # `alg` argument that tauri-utils does not pass — so *every* cargo-install
         # of tauri-cli 2.12.x or 2.13.0 fails to compile, regardless of the
         # tauri-cli version pinned. The npm package ships a prebuilt binary with
-        # no such dependency. `cargo-tauri` is symlinked so the `cargo tauri …`
-        # invocations below resolve. Bump the version alongside `tauri`.
+        # no such dependency. Build steps call `tauri …` directly (the npm
+        # package provides no `cargo-tauri` shim). Bump the version with `tauri`.
         run: |
           npm install -g @tauri-apps/cli@2.12.6
-          tauri_bin="$(command -v tauri)"
-          ln -sf "$tauri_bin" "$(dirname "$tauri_bin")/cargo-tauri"
+          # Invoked as `tauri …`, not `cargo tauri …`: the npm package installs a
+          # `tauri` on PATH but not a `cargo-tauri` shim, and shimming one is not
+          # portable across the macOS/Windows/Linux runners. So the build steps
+          # below call `tauri` directly.
+          tauri --version
 
       # Only the dependencies, as in the `android` job: `beforeBuildCommand`
       # ("cd web && npm run build") runs the SPA build as part of the Tauri
@@ -827,7 +833,7 @@ jobs:
       # arrangement the android job exercises.
       - name: Build the unsigned IPA
         working-directory: desktop
-        run: cargo tauri ios build --no-sign --ci --target aarch64
+        run: tauri ios build --no-sign --ci --target aarch64
 
       - name: Upload the IPA
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7

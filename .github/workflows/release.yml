@@ -317,8 +317,8 @@ jobs:
         # package is prebuilt, with no such dependency.
         run: |
           npm install -g @tauri-apps/cli@2.12.6
-          tauri_bin="$(command -v tauri)"
-          ln -sf "$tauri_bin" "$(dirname "$tauri_bin")/cargo-tauri"
+          # `tauri …` directly, not `cargo tauri …` — see ci.yml's note.
+          tauri --version
 
       # The App Store Connect API key is the only piece Tauri cannot read from
       # a secret directly: APPLE_API_KEY_PATH must point at a real .p8 file.
@@ -338,7 +338,7 @@ jobs:
 
       - name: Build Tauri App
         working-directory: desktop
-        run: cargo tauri build --target ${{ matrix.target }}
+        run: tauri build --target ${{ matrix.target }}
         env:
           # minisign signing key — set once in the repo secrets (see plan).
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
