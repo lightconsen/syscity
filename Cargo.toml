@@ -220,7 +220,7 @@ zeroize = { version = "1.9", features = ["derive"] }
 keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service"], optional = true }
 
 # Encrypted file-store fallback (AES-256-GCM)
-aes-gcm = "0.10"
+aes-gcm = "0.11"
 flate2 = "1.1.9"
 zip = "9"
 tar = "0.4"
