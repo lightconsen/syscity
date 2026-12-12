@@ -125,7 +125,7 @@ schemars = "1.2.3"
 
 # Utilities
 chrono = { version = "0.4", features = ["serde"] }
-notify = "8.2"
+notify = "9.0"
 uuid = { version = "1.6", features = ["v4", "serde"] }
 dirs = "7.0"
 
