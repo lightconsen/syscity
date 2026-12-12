@@ -127,7 +127,7 @@ schemars = "1.2.3"
 chrono = { version = "0.4", features = ["serde"] }
 notify = "8.2"
 uuid = { version = "1.6", features = ["v4", "serde"] }
-dirs = "6.0"
+dirs = "7.0"
 
 # YAML support
 serde_norway = "0.9"
@@ -179,7 +179,7 @@ sourcemap = { version = "9", optional = true }
 shellexpand = "3.1"
 
 # LRU cache for session caching
-lru = "0.18"
+lru = "0.19"
 
 # Concurrent hashmap for rate limiter
 dashmap = "6.0"
@@ -280,7 +280,7 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 ndarray = { version = "0.17", optional = true }
 
 # QR code generation for device pairing
-qrcode = "0.14"
+qrcode = "0.15"
 
 # Terminal UI (the `tui` client). Not optional: `src/tui` is always compiled.
 # `scrolling-regions`: without it, `insert_before` falls back to a cell-dump
