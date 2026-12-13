@@ -25,7 +25,7 @@ use base64::Engine as _;
 use rand::Rng as _;
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroize;
 
 use crate::error::SyscityError;
 #[cfg(all(not(test), feature = "keyring"))]
@@ -285,14 +285,17 @@ impl MasterKey {
     /// Encrypt `plaintext` → `base64(nonce[12] || ciphertext)` with a fresh
     /// random nonce (AES-256-GCM).
     pub fn encrypt(&self, plaintext: &str) -> crate::Result<String> {
-        // `Key::from([u8; 32])` copies the material; wrap it so the copy is
-        // zeroized on drop, matching the `MasterKey` it came from.
-        let key = Zeroizing::new(Key::<Aes256Gcm>::from(self.0));
+        // `Key::from([u8; 32])` makes a copy, unlike the borrowed `from_slice`
+        // 0.10. The `Array` is not `ZeroizeOnDrop`, so clear it before every
+        // early return to keep the copy from lingering in memory.
+        let mut key = Key::<Aes256Gcm>::from(self.0);
         let cipher = Aes256Gcm::new(&key);
         let nonce = Nonce::<NonceSize>::generate();
-        let ciphertext = cipher
+        let result = cipher
             .encrypt(&nonce, plaintext.as_bytes())
-            .map_err(|e| SyscityError::Internal(format!("AES-GCM encryption failed: {e}")))?;
+            .map_err(|e| SyscityError::Internal(format!("AES-GCM encryption failed: {e}")));
+        key.zeroize();
+        let ciphertext = result?;
         let mut out = Vec::with_capacity(nonce.len() + ciphertext.len());
         out.extend_from_slice(&nonce);
         out.extend_from_slice(&ciphertext);
@@ -317,11 +320,13 @@ impl MasterKey {
         let nonce = Nonce::<NonceSize>::try_from(nonce_bytes).map_err(|_| {
             SyscityError::Internal("encrypted secret has a malformed nonce".to_string())
         })?;
-        let key = Zeroizing::new(Key::<Aes256Gcm>::from(self.0));
+        let mut key = Key::<Aes256Gcm>::from(self.0);
         let cipher = Aes256Gcm::new(&key);
         let plain = cipher
             .decrypt(&nonce, ciphertext)
-            .map_err(|e| SyscityError::Internal(format!("AES-GCM decryption failed: {e}")))?;
+            .map_err(|e| SyscityError::Internal(format!("AES-GCM decryption failed: {e}")));
+        key.zeroize();
+        let plain = plain?;
         String::from_utf8(plain)
             .map_err(|e| SyscityError::Internal(format!("decrypted secret is not UTF-8: {e}")))
     }
