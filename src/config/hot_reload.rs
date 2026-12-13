@@ -381,3 +381,47 @@ impl Default for HotReloadBuilder {
         Self::new()
     }
 }
+
+#[cfg(all(test, feature = "hot-reload"))]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// A real write to a watched file must surface an event on the change
+    /// channel. This exercises the notify 9 + notify-debouncer-full 0.8 stack
+    /// end to end (the event type moved to `notify-types` and the cache type
+    /// changed to `FileIdMap` on macOS), which the in-process handler tests
+    /// bypass entirely.
+    #[tokio::test]
+    async fn test_watch_delivers_change_event() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "a = 1\n").expect("seed file");
+
+        let manager = HotReloadManager::new().expect("manager");
+        manager.start().await.expect("start watcher");
+        manager
+            .watch_file(&path, ConfigFileType::Gateway)
+            .await
+            .expect("watch file");
+
+        // Give the backend a moment to register the watch before mutating.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        // Rewrite in place rather than replacing the inode: on inotify a watch
+        // follows the inode, so an atomic rename would stop delivering events.
+        std::fs::write(&path, "a = 2\n").expect("modify file");
+
+        let mut rx = manager.change_rx.write().await;
+        let received = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("a write to a watched config file must produce an event");
+
+        let event = received.expect("channel open");
+        assert_eq!(
+            event.path.canonicalize().unwrap_or(event.path.clone()),
+            path.canonicalize().unwrap_or(path.clone())
+        );
+        assert_eq!(event.config_type, ConfigFileType::Gateway);
+    }
+}
