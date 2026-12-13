@@ -25,7 +25,7 @@ use base64::Engine as _;
 use rand::Rng as _;
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::SyscityError;
 #[cfg(all(not(test), feature = "keyring"))]
@@ -285,7 +285,9 @@ impl MasterKey {
     /// Encrypt `plaintext` → `base64(nonce[12] || ciphertext)` with a fresh
     /// random nonce (AES-256-GCM).
     pub fn encrypt(&self, plaintext: &str) -> crate::Result<String> {
-        let key = Key::<Aes256Gcm>::from(self.0);
+        // `Key::from([u8; 32])` copies the material; wrap it so the copy is
+        // zeroized on drop, matching the `MasterKey` it came from.
+        let key = Zeroizing::new(Key::<Aes256Gcm>::from(self.0));
         let cipher = Aes256Gcm::new(&key);
         let nonce = Nonce::<NonceSize>::generate();
         let ciphertext = cipher
@@ -315,7 +317,7 @@ impl MasterKey {
         let nonce = Nonce::<NonceSize>::try_from(nonce_bytes).map_err(|_| {
             SyscityError::Internal("encrypted secret has a malformed nonce".to_string())
         })?;
-        let key = Key::<Aes256Gcm>::from(self.0);
+        let key = Zeroizing::new(Key::<Aes256Gcm>::from(self.0));
         let cipher = Aes256Gcm::new(&key);
         let plain = cipher
             .decrypt(&nonce, ciphertext)
