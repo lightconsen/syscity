@@ -19,7 +19,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use aes_gcm::aead::{Aead, AeadCore, OsRng};
+use aes_gcm::aead::{Aead, Generate};
 use aes_gcm::{Aes256Gcm, Key, KeyInit, Nonce};
 use base64::Engine as _;
 use rand::Rng as _;
@@ -285,11 +285,17 @@ impl MasterKey {
     /// Encrypt `plaintext` → `base64(nonce[12] || ciphertext)` with a fresh
     /// random nonce (AES-256-GCM).
     pub fn encrypt(&self, plaintext: &str) -> crate::Result<String> {
-        let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&self.0));
-        let nonce = Aes256Gcm::generate_nonce(&mut OsRng);
-        let ciphertext = cipher
+        // `Key::from([u8; 32])` makes a copy, unlike the borrowed `from_slice`
+        // 0.10. The `Array` is not `ZeroizeOnDrop`, so clear it before every
+        // early return to keep the copy from lingering in memory.
+        let mut key = Key::<Aes256Gcm>::from(self.0);
+        let cipher = Aes256Gcm::new(&key);
+        let nonce = Nonce::<NonceSize>::generate();
+        let result = cipher
             .encrypt(&nonce, plaintext.as_bytes())
-            .map_err(|e| SyscityError::Internal(format!("AES-GCM encryption failed: {e}")))?;
+            .map_err(|e| SyscityError::Internal(format!("AES-GCM encryption failed: {e}")));
+        key.zeroize();
+        let ciphertext = result?;
         let mut out = Vec::with_capacity(nonce.len() + ciphertext.len());
         out.extend_from_slice(&nonce);
         out.extend_from_slice(&ciphertext);
@@ -309,11 +315,18 @@ impl MasterKey {
             ));
         }
         let (nonce_bytes, ciphertext) = raw.split_at(NONCE_LEN);
-        let nonce = Nonce::from_slice(nonce_bytes);
-        let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&self.0));
+        // `NONCE_LEN` is 12, so this conversion cannot fail; the fallback keeps
+        // the site panic-free rather than `expect`ing on a compile-time constant.
+        let nonce = Nonce::<NonceSize>::try_from(nonce_bytes).map_err(|_| {
+            SyscityError::Internal("encrypted secret has a malformed nonce".to_string())
+        })?;
+        let mut key = Key::<Aes256Gcm>::from(self.0);
+        let cipher = Aes256Gcm::new(&key);
         let plain = cipher
-            .decrypt(nonce, ciphertext)
-            .map_err(|e| SyscityError::Internal(format!("AES-GCM decryption failed: {e}")))?;
+            .decrypt(&nonce, ciphertext)
+            .map_err(|e| SyscityError::Internal(format!("AES-GCM decryption failed: {e}")));
+        key.zeroize();
+        let plain = plain?;
         String::from_utf8(plain)
             .map_err(|e| SyscityError::Internal(format!("decrypted secret is not UTF-8: {e}")))
     }
@@ -340,6 +353,10 @@ impl Drop for MasterKey {
 
 /// AES-GCM nonce length in bytes.
 const NONCE_LEN: usize = 12;
+
+/// The 96-bit nonce type `Aes256Gcm` uses. Spelled out here so the nonce can be
+/// generated and parsed without importing the `aes`/`cipher` type universe.
+type NonceSize = aes_gcm::aead::consts::U12;
 
 /// The file-store master key for a given storage root.
 ///
@@ -796,6 +813,19 @@ mod tests {
         let key = MasterKey::random();
         let enc = key.encrypt("中文密钥 123").unwrap();
         assert_eq!(key.decrypt(&enc).unwrap(), "中文密钥 123");
+    }
+
+    #[test]
+    fn test_master_key_decrypt_rejects_short_input() {
+        let key = MasterKey::random();
+        // Fewer bytes than a nonce: rejected before any AEAD call.
+        let short = base64::engine::general_purpose::STANDARD.encode([0u8; NONCE_LEN - 1]);
+        assert!(key.decrypt(&short).is_err());
+
+        // Exactly a nonce and nothing else: the AEAD tag is missing, so
+        // decryption fails rather than returning an empty plaintext.
+        let nonce_only = base64::engine::general_purpose::STANDARD.encode([0u8; NONCE_LEN]);
+        assert!(key.decrypt(&nonce_only).is_err());
     }
 
     #[test]
