@@ -30,10 +30,12 @@ if no section matches, the release falls back to auto-generated notes.
   "cross-platform" (`README.md`, `docs/overview.md`).
 - **Release gate runs fully offline.** `mode: replay` completes every turn
   from cassettes — no LLM call, no tool execution, no API key. Verified with a
-  dead base URL and a fake model name. Three replay leaks were closed: the
-  `model` field is normalised out of the fingerprint (routing, not the
-  contract), the per-request date line and the derived compaction summary are
-  blanked in the hash, and non-deterministic tool output is recorded.
+  dead base URL and a fake model name. Replay leaks closed: the `model` field
+  is normalised out of the fingerprint (routing, not the contract), the
+  per-request date line and the derived compaction summary are blanked in the
+  hash, the `## Host Environment` block (host OS/arch and available capability
+  sets) is blanked so a cassette recorded on macOS replays on the Linux CI
+  runner, and non-deterministic tool output is recorded.
 - **Dependency batch (December).** `clap` 4.6.10, `futures` 0.3.34,
   `landlock` 0.4.8, `uuid` 1.29.3, `thiserror` 2.0.21, `lru` 0.19.2,
   `dirs` 7.0.0, `qrcode` 0.15.0, `notify` 9.0.0 (+ `notify-debouncer-full`
