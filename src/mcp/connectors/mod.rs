@@ -1490,11 +1490,14 @@ mod tests {
         assert!(m.mcp.is_none());
     }
 
-    /// Without the cloud feature, a cloud connector has no local server and no
-    /// relay → `server_config_for` yields no MCP config.
-    #[cfg(not(feature = "cloud"))]
+    /// A `kind=cloud` connector with no `mcp` server block yields no MCP config
+    /// when there is no cloud relay to reach it: either the `cloud` feature is
+    /// off (the relay code is not compiled in) or it is on but
+    /// `cloud_api_base` is unset (the fixture's default — cloud mode off). The
+    /// assertion holds under both, so this runs in every feature build and
+    /// keeps the default-features CI matrix down to `cargo check`.
     #[tokio::test]
-    async fn cloud_connector_has_no_config_without_cloud_feature() {
+    async fn cloud_connector_has_no_config_without_a_relay() {
         let fx = fixture().await;
         let m = ConnectorManifest::parse(
             r#"{

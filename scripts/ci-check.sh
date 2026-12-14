@@ -3,8 +3,8 @@
 # CI Check — mirror the GitHub Actions CI pipeline locally.
 #
 # Replicates every job in .github/workflows/ci.yml (frontend, check, msrv,
-# test, test-local-embeddings, test-macos, build, security, coverage,
-# plugin-boundary) so a push that passes here is very likely to pass CI.
+# test, test-macos, build, security, coverage, plugin-boundary) so a push that
+# passes here is very likely to pass CI.
 #
 # Steps that need a tool/toolchain not installed locally are skipped with an
 # install hint rather than failing — but everything that CAN run, RUNS.
@@ -159,11 +159,6 @@ if $RUN_TESTS; then
         --skip browser_chat_tests \
         --test-threads=1
     check "tests (doc)" cargo test --doc --all-features
-fi
-
-# ── Job: test-local-embeddings (ci.yml `test-local-embeddings`) ─────────────
-if $RUN_TESTS; then
-    check "tests (local-embeddings)" cargo test --features local-embeddings -- --skip e2e::
 fi
 
 # ── Job: security (ci.yml `security`) ───────────────────────────────────────
