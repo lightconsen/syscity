@@ -8611,7 +8611,7 @@ dependencies = [
  "tauri-utils",
  "tokio",
  "tokio-rustls",
- "toml 0.8.2",
+ "toml 1.1.8+spec-1.1.0",
  "tracing",
  "tracing-subscriber",
 ]
