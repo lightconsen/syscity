@@ -185,6 +185,20 @@ pub fn fingerprint(request: &CompletionRequest) -> String {
         if msg.name.as_deref() == Some("compaction_summary") {
             msg.content = "<compaction-summary>".to_string();
         }
+        // The `## Host Environment` section names the machine the run is on —
+        // `Host: macos (aarch64)` and which capability sets are available,
+        // appended to the system prompt last. That is the *environment*, not
+        // the prompt contract: a cassette recorded on a developer's macOS must
+        // replay on the Linux CI runner, or every task whose system prompt
+        // carries the section is a false miss for a difference no regression
+        // produced. Blank the section but keep its presence, like the others.
+        if msg.role == crate::providers::Role::System {
+            if let Some(head) = msg.content.split("## Host Environment").next() {
+                if head.len() != msg.content.len() {
+                    msg.content = format!("{head}## Host Environment\n<host-environment>");
+                }
+            }
+        }
     }
     let canonical =
         serde_json::to_string(&normalised).unwrap_or_else(|_| String::from("<unserialisable>"));
@@ -579,6 +593,54 @@ mod tests {
         let mut other = request("a");
         other.model = Some("n".into());
         assert_eq!(fingerprint(&request("a")), fingerprint(&other));
+    }
+
+    /// The `## Host Environment` block names the machine the run is on
+    /// (`Host: macos (aarch64)` plus whichever capability sets are available).
+    /// A cassette recorded on a developer's macOS must replay on the Linux CI
+    /// runner, so that block is the environment, not the prompt contract: two
+    /// requests that differ only there must hash the same.
+    #[test]
+    fn host_environment_does_not_change_the_fingerprint() {
+        let with_system = |sys: &str| CompletionRequest {
+            messages: vec![Message::system(sys), Message::user("do the thing")],
+            ..Default::default()
+        };
+        let macos = "\
+# Syscity AI Assistant
+
+You are helpful.
+
+## Host Environment
+
+Host: macos (aarch64)
+Available capabilities:
+  - macOS Control (macos)
+  - iOS Device Bridge (ios)
+";
+        let linux = "\
+# Syscity AI Assistant
+
+You are helpful.
+
+## Host Environment
+
+Host: linux (x86_64)
+";
+        assert_eq!(
+            fingerprint(&with_system(macos)),
+            fingerprint(&with_system(linux)),
+            "the host block is the environment, not the request"
+        );
+
+        // But the rest of the system prompt still matters: drop a real line and
+        // the fingerprint must change.
+        let different_prompt = macos.replace("You are helpful.", "You are terse.");
+        assert_ne!(
+            fingerprint(&with_system(macos)),
+            fingerprint(&with_system(&different_prompt)),
+            "the prompt above the host block is still part of the contract"
+        );
     }
 
     /// A tool *result* is re-executed live during replay and may differ (a new
