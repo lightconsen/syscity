@@ -11,6 +11,56 @@ if no section matches, the release falls back to auto-generated notes.
 
 ## [Unreleased]
 
+## [0.3.28] - 2026-12-14
+
+### Added
+
+- **Record/replay transport for the eval gate.** A `ReplayProvider` serves
+  recorded `(request fingerprint → response)` cassettes through the ordinary
+  `Provider` trait, so the release gate no longer needs a live model endpoint.
+  The gate bound "may we publish" to a provider that was out of credit and
+  blocked the release; replay separates the deterministic regression check
+  (prompt / schema / scoring) from live quality drift.
+- **Three-beat demo highlight** on the site, replacing the phone screenshots
+  (`site/scripts/make-demo-highlight.sh`).
+
+### Changed
+
+- **Positioning:** the pitch leads on *private + bounded* rather than
+  "cross-platform" (`README.md`, `docs/overview.md`).
+- **Release gate runs fully offline.** `mode: replay` completes every turn
+  from cassettes — no LLM call, no tool execution, no API key. Verified with a
+  dead base URL and a fake model name. Three replay leaks were closed: the
+  `model` field is normalised out of the fingerprint (routing, not the
+  contract), the per-request date line and the derived compaction summary are
+  blanked in the hash, and non-deterministic tool output is recorded.
+- **Dependency batch (December).** `clap` 4.6.10, `futures` 0.3.34,
+  `landlock` 0.4.8, `uuid` 1.29.3, `thiserror` 2.0.21, `lru` 0.19.2,
+  `dirs` 7.0.0, `qrcode` 0.15.0, `notify` 9.0.0 (+ `notify-debouncer-full`
+  0.8.0), `aes-gcm` 0.11.1; `@tauri-apps/api` 2.13.0, `vite` 8.4.1,
+  `@vitejs/plugin-react` 6.3.1, `lucide-react` 1.87.0, and the rest of the
+  Dependabot batch.
+
+### Fixed
+
+- **Streamed tool calls across TCP chunks.** An Anthropic `tool_use` block
+  arrives as `content_block_start` / `input_json_delta` / `content_block_stop`
+  events that routinely span different chunks; the open-tool state was a local
+  in `parse_sse_events` and reset between chunks, so every streamed tool call
+  was silently dropped. Open-tool state now survives across chunks (`SseAccum`).
+- **CI: `tauri-cli` install.** Pinned `=2.12.6 --locked` so the release build
+  no longer resolves the non-compiling `minisign` 0.10.1.
+
+### Dependencies / Security
+
+- `serde_json` 1.0.157 across every lockfile (RUSTSEC-2026-0649/0650/0659) —
+  the stale-lockfile cause behind twenty red Dependabot PRs.
+- `aes-gcm` 0.11: migrated the file secret store to the new AEAD API
+  (`Generate` for nonces, `TryFrom` for key/nonce arrays) and zeroized the
+  copied key. The wire format is unchanged, so stored secrets still decrypt.
+- `notify` 9 / `notify-debouncer-full` 0.8 moved together; the hot-reload
+  watcher gained an end-to-end test.
+
 ## [0.3.27] - 2026-12-09
 
 ### Added
