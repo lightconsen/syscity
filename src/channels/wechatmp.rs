@@ -14,7 +14,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use aes::cipher::{block_padding::Pkcs7, BlockDecryptMut, BlockEncryptMut, KeyIvInit};
+use aes::cipher::{block_padding::Pkcs7, BlockModeDecrypt, BlockModeEncrypt, KeyIvInit};
 use async_trait::async_trait;
 use base64::Engine as _;
 use rand::Rng as _;
@@ -105,8 +105,9 @@ pub fn decrypt_message(key: &[u8; 32], ciphertext_b64: &str) -> crate::Result<Ve
         .decode(ciphertext_b64)
         .map_err(|e| SyscityError::Validation(format!("invalid Encrypt base64: {e}")))?;
     let mut buf = ciphertext.clone();
-    let decrypted = Aes256CbcDec::new(key.into(), key[..16].into())
-        .decrypt_padded_mut::<Pkcs7>(&mut buf)
+    let decrypted = Aes256CbcDec::new_from_slices(key, &key[..16])
+        .map_err(|_| SyscityError::Validation("invalid AES-256-CBC key/IV length".into()))?
+        .decrypt_padded::<Pkcs7>(&mut buf)
         .map_err(|_| SyscityError::Validation("AES decrypt failed (bad EncodingAESKey?)".into()))?
         .to_vec();
     Ok(decrypted)
@@ -146,8 +147,9 @@ pub fn encrypt_reply(key: &[u8; 32], reply_xml: &str, appid: &str) -> crate::Res
 
     // PKCS#7 pads to a block boundary; encrypt buffer-to-buffer.
     let mut buf = vec![0u8; plain.len() + 16];
-    let ciphertext = Aes256CbcEnc::new(key.into(), key[..16].into())
-        .encrypt_padded_b2b_mut::<Pkcs7>(&plain, &mut buf)
+    let ciphertext = Aes256CbcEnc::new_from_slices(key, &key[..16])
+        .map_err(|_| SyscityError::Validation("invalid AES-256-CBC key/IV length".to_string()))?
+        .encrypt_padded_b2b::<Pkcs7>(&plain, &mut buf)
         .map_err(|_| SyscityError::Validation("AES encrypt failed".to_string()))?;
     Ok(base64::engine::general_purpose::STANDARD.encode(ciphertext))
 }
