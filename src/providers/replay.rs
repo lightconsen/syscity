@@ -160,6 +160,13 @@ pub fn fingerprint(request: &CompletionRequest) -> String {
     let mut normalised = request.clone();
     // Routing, not contract — see the doc comment above.
     normalised.model = None;
+    // Transport, not contract: `stream: true` asks the same model the same
+    // question over a different wire format and produces the same answer. If
+    // it were hashed, turning streaming on would miss every cassette recorded
+    // with the non-streaming call (and vice versa) for a change no prompt
+    // regression produced. Pinned to the historical `false` so cassettes
+    // recorded before this normalisation keep matching.
+    normalised.stream = false;
     if let Some(tools) = normalised.tools.as_mut() {
         tools.sort_by(|a, b| a.function.name.cmp(&b.function.name));
     }
@@ -593,6 +600,26 @@ mod tests {
         let mut other = request("a");
         other.model = Some("n".into());
         assert_eq!(fingerprint(&request("a")), fingerprint(&other));
+    }
+
+    /// `stream` is a transport choice, not part of the prompt contract: the
+    /// same request asked over the streaming or non-streaming wire must hit
+    /// the same cassette entry, or turning streaming on would fail every
+    /// recorded eval for a reason no regression produced.
+    #[test]
+    fn fingerprint_ignores_stream_transport_and_still_catches_prompt_changes() {
+        let mut streamed = request("a");
+        streamed.stream = true;
+        assert_eq!(
+            fingerprint(&request("a")),
+            fingerprint(&streamed),
+            "streaming is transport, not contract"
+        );
+        // The normalisation must not blunt the hash: a real prompt change still
+        // moves it in both modes.
+        let mut changed = request("b");
+        changed.stream = true;
+        assert_ne!(fingerprint(&streamed), fingerprint(&changed));
     }
 
     /// The `## Host Environment` block names the machine the run is on

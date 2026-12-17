@@ -194,6 +194,8 @@ pub(crate) async fn spawn_agent_inner(
         crate::computer::LoopConfig {
             max_steps: cfg.computer.max_steps,
             settle_delay_ms: cfg.computer.settle_delay_ms,
+            stream_decisions: cfg.computer.stream_decisions,
+            perception: cfg.computer.perception,
             ..Default::default()
         }
     };

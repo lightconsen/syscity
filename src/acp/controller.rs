@@ -72,6 +72,27 @@ impl ExecutionController {
         }
     }
 
+    /// Resolve when the controller is cancelled.
+    ///
+    /// Unlike [`check_and_wait`](Self::check_and_wait) this does not count an
+    /// iteration and does not return while merely paused: it is the "stop now"
+    /// signal a long call (a streaming decision, a settle wait) can `select!`
+    /// against without consuming a step.
+    pub async fn wait_for_cancel(&self) {
+        loop {
+            if *self.state.read().await == RuntimeState::Cancelled {
+                return;
+            }
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if *self.state.read().await == RuntimeState::Cancelled {
+                return;
+            }
+            notified.await;
+        }
+    }
+
     /// Transition to `Paused`.
     /// Wait until this execution may continue, without counting an iteration.
     ///
@@ -336,5 +357,32 @@ mod tests {
         ctrl.note("about the step this turn finished");
         ctrl.reset().await;
         assert!(ctrl.drain_notices().is_empty());
+    }
+
+    #[tokio::test]
+    async fn wait_for_cancel_resolves_immediately_when_already_cancelled() {
+        let ctrl = ExecutionController::new();
+        ctrl.cancel().await;
+        tokio::time::timeout(std::time::Duration::from_secs(1), ctrl.wait_for_cancel())
+            .await
+            .expect("an already-cancelled controller resolves at once");
+    }
+
+    /// `wait_for_cancel` must not mistake a pause for a stop, and must resolve
+    /// once the cancel actually arrives.
+    #[tokio::test]
+    async fn wait_for_cancel_ignores_pause_and_resolves_on_cancel() {
+        let ctrl = ExecutionController::new();
+        ctrl.pause().await;
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(30), ctrl.wait_for_cancel())
+                .await
+                .is_err(),
+            "a paused controller is not cancelled"
+        );
+        ctrl.cancel().await;
+        tokio::time::timeout(std::time::Duration::from_secs(1), ctrl.wait_for_cancel())
+            .await
+            .expect("cancel resolves the waiter");
     }
 }

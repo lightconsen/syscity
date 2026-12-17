@@ -55,6 +55,25 @@ pub struct PinnedNote {
     pub step: usize,
 }
 
+/// Per-step latency telemetry.
+///
+/// Optional and defaulted to `None` so every construction site that does not
+/// measure a phase stays honest about not having measured it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StepTiming {
+    /// Time spent capturing the step's baseline (screenshot and, when a diff
+    /// will use it, the UI tree).
+    pub perceive_ms: Option<u64>,
+    /// Time spent in the pre-dispatch safety checks (sensitive-UI scan, target
+    /// probe, and any re-read of a stale tree).
+    pub safety_ms: Option<u64>,
+    /// Time spent dispatching the action itself.
+    pub dispatch_ms: Option<u64>,
+    /// Whether the post-action settle wait was driven by the perception hub
+    /// (event-driven) rather than the sleep-and-poll path.
+    pub event_driven_settle: bool,
+}
+
 /// What happened to one action.
 #[derive(Debug, Clone)]
 pub struct StepOutcome {
@@ -94,6 +113,10 @@ pub struct StepOutcome {
     /// can tell "the desktop was slow" from "the ceiling was tight" without
     /// guessing from wall-clock.
     pub budget: Option<serde_json::Value>,
+    /// Phase timings for this step (baseline capture, safety checks, dispatch,
+    /// and whether settling was event-driven). Defaulted to all-`None`; filled
+    /// in where the step measures each phase.
+    pub timing: StepTiming,
 }
 
 /// Whether a step may confirm a typed value by reading it back off the screen.

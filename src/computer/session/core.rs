@@ -15,7 +15,24 @@ impl ComputerSession {
             state: Mutex::new(SessionState::default()),
             snapshots: SnapshotCache::new(4),
             page: None,
+            perception: std::sync::RwLock::new(None),
         }
+    }
+
+    /// Attach a push-based perception hub for event-driven settling.
+    ///
+    /// A session without one settles the original way (sleep + screenshot
+    /// poll); attaching one switches `settle_and_capture` to wait on the
+    /// hub's frame stream instead.
+    pub fn attach_perception(&self, hub: Arc<crate::computer::perception::PerceptionHub>) {
+        if let Ok(mut guard) = self.perception.write() {
+            *guard = Some(hub);
+        }
+    }
+
+    /// The attached perception hub, if any.
+    pub fn perception_hub(&self) -> Option<Arc<crate::computer::perception::PerceptionHub>> {
+        self.perception.read().ok().and_then(|guard| guard.clone())
     }
 
     /// Give the ladder a page rung, acting on the browser page that belongs

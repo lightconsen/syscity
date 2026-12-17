@@ -68,7 +68,7 @@ pub(crate) use helpers::{typed_value_hint, EffectHint};
 pub use types::render_notes;
 #[cfg(feature = "vision")]
 pub use types::READ_BACK_TIMEOUT;
-pub use types::{PinnedNote, ReadBack, SessionConfig, SettleConfig, StepOutcome};
+pub use types::{PinnedNote, ReadBack, SessionConfig, SettleConfig, StepOutcome, StepTiming};
 
 // The shared free helpers are used from several submodules; one
 // re-export keeps each of them a plain `use super::*` away.
@@ -130,6 +130,10 @@ pub struct ComputerSession {
     snapshots: SnapshotCache,
     /// The page side of the ladder, when this session may land in a web page.
     page: Option<PageBinding>,
+    /// Push-based perception hub, when one is attached. `None` keeps the
+    /// original polling settle path; attached, `settle_and_capture` waits on
+    /// the frame stream instead.
+    perception: std::sync::RwLock<Option<Arc<crate::computer::perception::PerceptionHub>>>,
 }
 
 /// A page actor and the conversation whose tab it may act on.

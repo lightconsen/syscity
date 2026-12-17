@@ -287,6 +287,7 @@ async fn test_loop_verify_after_each_disabled_does_not_crash() {
             retry_delay_ms: 1,
             ..Default::default()
         },
+        ..Default::default()
     };
 
     let loop_ = ComputerUseLoop::new(adapter)

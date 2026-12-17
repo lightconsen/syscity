@@ -37,11 +37,78 @@ impl ComputerSession {
     ///
     /// The first capture is the one verification needs anyway, so a settled
     /// screen costs one screenshot instead of a fixed sleep plus one.
+    ///
+    /// With a [`PerceptionHub`](crate::computer::perception::PerceptionHub)
+    /// attached the wait is event-driven: the hub's frame stream is awaited
+    /// instead of sleeping and polling, and the settle rules (`stable_threshold`,
+    /// `min_window_ms`, the baseline-vs-previous reference switch) are
+    /// identical — see `PerceptionHub::wait_quiet`. Without a hub, or when the
+    /// hub produced no frame before its deadline, the original polling loop
+    /// runs unchanged.
     pub(super) async fn settle_and_capture(
         &self,
         before: Option<&Screenshot>,
         budget: &StepBudget,
     ) -> Option<ScreenState> {
+        let cfg = self.config.settle;
+        let floor = Duration::from_millis(cfg.min_window_ms);
+
+        let mut shot = None;
+        if let Some(hub) = self.perception_hub() {
+            let after_seq = hub.begin_action(before);
+            // A ceiling even without a step budget: an attached hub whose
+            // capture task died (no frames at all) must fall back to polling
+            // rather than wait forever. The ceiling mirrors the worst case of
+            // the polling loop's sleep schedule (and never undercuts the floor).
+            let ceiling = Duration::from_millis(
+                cfg.initial_delay_ms.saturating_add(
+                    cfg.poll_interval_ms
+                        .saturating_mul(cfg.max_rounds.max(1) as u64),
+                ),
+            )
+            .max(floor);
+            let mut deadline = tokio::time::Instant::now() + ceiling;
+            if let Some(left) = budget.remaining() {
+                deadline = deadline.min(tokio::time::Instant::now() + left);
+            }
+            shot = hub
+                .wait_quiet(after_seq, cfg.stable_threshold, floor, Some(deadline))
+                .await;
+            if shot.is_none() {
+                tracing::info!("perception hub produced no frame; falling back to polling");
+            }
+        }
+        let shot = match shot {
+            Some(shot) => shot,
+            None => self.poll_settle(before, budget).await?,
+        };
+
+        // The tree read is the other half of the post-action capture, and it
+        // is the half that walks a full accessibility tree. If it cannot
+        // finish in what is left, the screenshot alone still tells the
+        // verifier something; an empty tree tells it exactly as much as a
+        // timed-out one would.
+        let tree = crate::computer::budget::within(
+            budget,
+            "the post-action tree read",
+            self.adapter.read_ui_tree(None),
+        )
+        .await
+        .map(|result| result.unwrap_or_default())
+        .unwrap_or_else(|e| {
+            tracing::info!("post-action tree read skipped: {}", e);
+            Vec::new()
+        });
+        Some(ScreenState::from_parts(tree, shot))
+    }
+
+    /// The original sleep-and-poll settle loop, kept as the fallback for a
+    /// session with no perception hub (and for a hub that never published).
+    pub(super) async fn poll_settle(
+        &self,
+        before: Option<&Screenshot>,
+        budget: &StepBudget,
+    ) -> Option<Screenshot> {
         let cfg = self.config.settle;
         let mut previous = before.cloned();
         let mut settled_shot = None;
@@ -132,24 +199,7 @@ impl ComputerSession {
             }
         }
 
-        let shot = settled_shot?;
-        // The tree read is the other half of the post-action capture, and it
-        // is the half that walks a full accessibility tree. If it cannot
-        // finish in what is left, the screenshot alone still tells the
-        // verifier something; an empty tree tells it exactly as much as a
-        // timed-out one would.
-        let tree = crate::computer::budget::within(
-            budget,
-            "the post-action tree read",
-            self.adapter.read_ui_tree(None),
-        )
-        .await
-        .map(|result| result.unwrap_or_default())
-        .unwrap_or_else(|e| {
-            tracing::info!("post-action tree read skipped: {}", e);
-            Vec::new()
-        });
-        Some(ScreenState::from_parts(tree, shot))
+        settled_shot
     }
 
     /// Three-state verification for one step.

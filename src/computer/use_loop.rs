@@ -15,7 +15,9 @@
 //! ```
 
 use std::sync::Arc;
+use std::time::Duration;
 
+use crate::computer::perception::{PerceptionConfig, PerceptionHub};
 use crate::computer::session::{ComputerSession, SessionConfig};
 use crate::computer::{
     ActionResult, ComputerAdapter, DesktopAction, Result, Screenshot, VerificationConfig,
@@ -34,6 +36,14 @@ pub struct LoopConfig {
     pub verification: VerificationConfig,
     /// Region to screenshot each iteration (`None` = full screen).
     pub screenshot_region: Option<crate::computer::Rect>,
+    /// Ask the model provider to stream its decision and act on the first
+    /// complete decision, rather than waiting for the whole answer. Off by
+    /// default: an A/B switch until streaming is proven on the providers in
+    /// use. Transport-only — the replay fingerprint ignores this field.
+    pub stream_decisions: bool,
+    /// Run a push-based perception task for the loop and settle from its frame
+    /// stream instead of polling. `None` (the default) keeps the polling path.
+    pub perception: Option<PerceptionConfig>,
 }
 
 impl Default for LoopConfig {
@@ -44,6 +54,8 @@ impl Default for LoopConfig {
             verify_after_each: true,
             verification: VerificationConfig::default(),
             screenshot_region: None,
+            stream_decisions: false,
+            perception: None,
         }
     }
 }
@@ -147,6 +159,10 @@ pub struct LoopState {
     ///
     /// [`CoordinateSpace::for_region`]: crate::computer::display::CoordinateSpace::for_region
     pub capture_region: Option<crate::computer::Rect>,
+    /// Mid-run user instructions ("steer") drained from the execution
+    /// controller before this decision. Rendered into the decision prompt so
+    /// a person can redirect the run without cancelling it.
+    pub steers: Vec<String>,
 }
 
 /// What a verification established about an action.
@@ -234,6 +250,23 @@ pub struct ComputerUseLoop {
     session: Arc<ComputerSession>,
     /// Where a resumed run starts, when it is one.
     resume: Option<LoopResume>,
+    /// A perception hub supplied by a caller (tests, a shared capture task).
+    /// A loop with `LoopConfig::perception` starts its own when `run` begins.
+    perception_hub: Option<Arc<PerceptionHub>>,
+}
+
+/// Stops the background perception capture task when the loop ends, however
+/// it ends (a return, an error, a cancellation).
+struct CaptureGuard {
+    stop: tokio::sync::watch::Sender<bool>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for CaptureGuard {
+    fn drop(&mut self) {
+        self.stop.send_replace(true);
+        self.handle.abort();
+    }
 }
 
 impl ComputerUseLoop {
@@ -249,6 +282,7 @@ impl ComputerUseLoop {
             execution_controller: None,
             session,
             resume: None,
+            perception_hub: None,
         }
     }
 
@@ -259,7 +293,45 @@ impl ComputerUseLoop {
         if let Some(mgr) = self.rollback_manager.clone() {
             session = session.with_rollback_manager(mgr);
         }
+        if let Some(hub) = self.perception_hub.clone() {
+            session.attach_perception(hub);
+        }
         self.session = Arc::new(session);
+    }
+
+    /// Attach a perception hub this loop settles against.
+    ///
+    /// The hub's stream is the settle source; with none attached the loop
+    /// keeps the sleep-and-poll settle path.
+    pub fn with_perception_hub(mut self, hub: Arc<PerceptionHub>) -> Self {
+        self.perception_hub = Some(hub);
+        self.rebuild_session();
+        self
+    }
+
+    /// Start the loop's own perception capture task when `LoopConfig::perception`
+    /// is set. A caller-attached hub is left alone.
+    fn maybe_start_perception(&self) -> Option<CaptureGuard> {
+        if self.perception_hub.is_some() {
+            // A caller-supplied hub is already attached and being fed; do not
+            // replace it with a second one.
+            return None;
+        }
+        let cfg = self.config.perception?;
+        let hub = Arc::new(PerceptionHub::new(cfg));
+        self.session.attach_perception(hub.clone());
+        let adapter = self.adapter.clone();
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let handle = tokio::spawn(crate::computer::perception::capture_loop(adapter, hub, stop_rx));
+        Some(CaptureGuard { stop: stop_tx, handle })
+    }
+
+    /// Wait out a pause, or report a cancellation, without consuming a step.
+    async fn controller_gate(&self) -> std::result::Result<(), &'static str> {
+        match self.execution_controller.as_ref() {
+            Some(ctrl) => ctrl.wait_until_resumed().await,
+            None => Ok(()),
+        }
     }
 
     pub fn with_config(mut self, config: LoopConfig) -> Self {
@@ -376,6 +448,7 @@ impl ComputerUseLoop {
         F: FnMut(LoopState) -> Fut,
         Fut: std::future::Future<Output = Result<LoopDecision>>,
     {
+        let _perception_guard = self.maybe_start_perception();
         let resume = self.resume.clone().unwrap_or_default();
         let mut history = resume.history;
         let mut last_verified: Option<bool> = resume.last_verified;
@@ -446,15 +519,36 @@ impl ComputerUseLoop {
             //    this capture and is gone, so the next iteration captures the
             //    whole screen unless the model asks again.
             let capture_region = next_region.take();
-            let (screenshot, capture_error) = match self.adapter.screenshot(capture_region).await {
-                Ok(shot) => (shot, None),
-                Err(e) => {
-                    tracing::warn!("screen capture failed: {e}");
-                    (Screenshot::new(String::new(), 0, 0), Some(e.to_string()))
-                }
+            // A hub attached and still producing frames already holds a newer
+            // frame than a fresh capture would take; use it when it is fresh
+            // and the step wants the whole screen. A close-up or a quiet hub
+            // falls back to the adapter, exactly as before.
+            let hub_frame = match (capture_region, self.session.perception_hub()) {
+                (None, Some(hub)) => hub.latest_frame().filter(|frame| {
+                    let window = Duration::from_millis(
+                        hub.config().capture_interval_ms.max(1).saturating_mul(3),
+                    );
+                    frame.captured_at.elapsed() <= window
+                }),
+                _ => None,
+            };
+            let (screenshot, capture_error) = match hub_frame {
+                Some(frame) => (frame.screenshot, None),
+                None => match self.adapter.screenshot(capture_region).await {
+                    Ok(shot) => (shot, None),
+                    Err(e) => {
+                        tracing::warn!("screen capture failed: {e}");
+                        (Screenshot::new(String::new(), 0, 0), Some(e.to_string()))
+                    }
+                },
             };
 
             // 2. Plan — ask the decision maker what to do.
+            let steers = self
+                .execution_controller
+                .as_ref()
+                .map(|ctrl| ctrl.drain_steers())
+                .unwrap_or_default();
             let state = LoopState {
                 step,
                 goal: goal.to_string(),
@@ -465,9 +559,60 @@ impl ComputerUseLoop {
                 last_error: last_error.clone(),
                 consecutive_failures,
                 capture_region,
+                steers,
             };
 
-            let decision = decide(state).await?;
+            // The decision can be interrupted: cancel stops the loop without
+            // dispatching anything, and a real screen change while the model
+            // is deciding discards that answer and re-perceives rather than
+            // acting on a picture that is no longer there.
+            enum DecisionWait {
+                Ready(Result<LoopDecision>),
+                Cancelled,
+                Stale,
+            }
+            let hub = self.session.perception_hub();
+            let decision_seq = hub.as_ref().map(|h| h.current_seq());
+            let cancel = async {
+                match self.execution_controller.as_ref() {
+                    Some(ctrl) => ctrl.wait_for_cancel().await,
+                    None => std::future::pending::<()>().await,
+                }
+            };
+            let changed = async {
+                match (hub.as_ref(), decision_seq) {
+                    (Some(hub), Some(seq)) => {
+                        hub.changed_since(seq).await;
+                    }
+                    _ => std::future::pending::<()>().await,
+                }
+            };
+            let waited = {
+                let fut = decide(state);
+                tokio::pin!(fut);
+                tokio::select! {
+                    res = &mut fut => DecisionWait::Ready(res),
+                    _ = cancel => DecisionWait::Cancelled,
+                    _ = changed => DecisionWait::Stale,
+                }
+            };
+            let decision = match waited {
+                DecisionWait::Ready(res) => res?,
+                DecisionWait::Cancelled => {
+                    let final_screenshot = self.fallback_screenshot().await;
+                    return Ok(LoopResult {
+                        success: false,
+                        steps_taken: step,
+                        history,
+                        final_screenshot,
+                        message: "Execution cancelled by user".to_string(),
+                    });
+                }
+                DecisionWait::Stale => {
+                    // No step consumed: re-observe and ask again.
+                    continue;
+                }
+            };
 
             match decision {
                 LoopDecision::Done { message } => {
@@ -489,6 +634,16 @@ impl ComputerUseLoop {
                     });
                 }
                 LoopDecision::Action(action) => {
+                    if let Err(reason) = self.controller_gate().await {
+                        let final_screenshot = self.fallback_screenshot().await;
+                        return Ok(LoopResult {
+                            success: false,
+                            steps_taken: step,
+                            history,
+                            final_screenshot,
+                            message: reason.to_string(),
+                        });
+                    }
                     let ran = self
                         .run_actions(
                             &mut history,
@@ -520,6 +675,16 @@ impl ComputerUseLoop {
                     }
                 }
                 LoopDecision::Batch(actions) => {
+                    if let Err(reason) = self.controller_gate().await {
+                        let final_screenshot = self.fallback_screenshot().await;
+                        return Ok(LoopResult {
+                            success: false,
+                            steps_taken: step,
+                            history,
+                            final_screenshot,
+                            message: reason.to_string(),
+                        });
+                    }
                     let ran = self
                         .run_actions(
                             &mut history,
@@ -782,6 +947,7 @@ mod tests {
             last_error: None,
             consecutive_failures: 0,
             capture_region: None,
+            steers: Vec::new(),
         };
         assert_eq!(state.step, 0);
         assert!(state.history.is_empty());
@@ -1640,6 +1806,243 @@ mod tests {
             record.verification,
             StepVerification::Unverifiable,
             "a refusal is not a verification failure"
+        );
+    }
+
+    /// A minimal adapter that counts dispatches and captures, for tests about
+    /// what the loop does around the step rather than the step itself.
+    struct ProbeAdapter {
+        dispatched: std::sync::atomic::AtomicUsize,
+        captures: std::sync::atomic::AtomicUsize,
+    }
+
+    impl ProbeAdapter {
+        fn new() -> Self {
+            Self {
+                dispatched: std::sync::atomic::AtomicUsize::new(0),
+                captures: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::computer::ComputerAdapter for ProbeAdapter {
+        async fn screenshot(
+            &self,
+            _region: Option<crate::computer::Rect>,
+        ) -> crate::computer::Result<Screenshot> {
+            self.captures
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(Screenshot::new("AAAA".to_string(), 100, 100))
+        }
+
+        async fn read_ui_tree(
+            &self,
+            _app: Option<&str>,
+        ) -> crate::computer::Result<Vec<crate::computer::UiElement>> {
+            Ok(Vec::new())
+        }
+
+        async fn execute(&self, _action: DesktopAction) -> crate::computer::Result<ActionResult> {
+            self.dispatched
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(ActionResult::success("ok"))
+        }
+
+        async fn wait_for(
+            &self,
+            _condition: crate::computer::WaitCondition,
+            _timeout: std::time::Duration,
+        ) -> crate::computer::Result<bool> {
+            Ok(true)
+        }
+    }
+
+    /// A mid-run steer is drained before the next decision and handed to it.
+    #[tokio::test]
+    async fn a_steer_reaches_the_next_decision() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let adapter = Arc::new(ProbeAdapter::new());
+        let ctrl = crate::acp::ExecutionController::new();
+        let loop_ = ComputerUseLoop::new(adapter.clone()).with_execution_controller(ctrl.clone());
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<Vec<String>>::new()));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen_in = seen.clone();
+        let calls_in = calls.clone();
+        let ctrl_in = ctrl.clone();
+
+        let result = loop_
+            .run("do the thing", move |state| {
+                seen_in.lock().unwrap().push(state.steers.clone());
+                let n = calls_in.fetch_add(1, Ordering::SeqCst);
+                let ctrl = ctrl_in.clone();
+                async move {
+                    match n {
+                        0 => {
+                            ctrl.steer("use the export button");
+                            Ok(LoopDecision::Action(DesktopAction::Screenshot { region: None }))
+                        }
+                        _ => Ok(LoopDecision::Done { message: "done".to_string() }),
+                    }
+                }
+            })
+            .await
+            .expect("a run");
+
+        assert!(result.success);
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2, "the loop decided twice: {seen:?}");
+        assert!(seen[0].is_empty());
+        assert_eq!(seen[1], vec!["use the export button".to_string()]);
+        assert_eq!(
+            adapter.dispatched.load(Ordering::SeqCst),
+            0,
+            "a screenshot request is not dispatched"
+        );
+    }
+
+    /// A cancel that arrives while the decision is still being formed stops
+    /// the loop without dispatching the in-flight answer.
+    #[tokio::test]
+    async fn cancel_during_a_pending_decision_dispatches_nothing() {
+        use std::sync::atomic::Ordering;
+
+        let adapter = Arc::new(ProbeAdapter::new());
+        let ctrl = crate::acp::ExecutionController::new();
+        let loop_ = ComputerUseLoop::new(adapter.clone()).with_execution_controller(ctrl.clone());
+        let ctrl_in = ctrl.clone();
+
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            loop_.run("click something", move |_state| {
+                let ctrl = ctrl_in.clone();
+                async move {
+                    ctrl.cancel().await;
+                    std::future::pending::<Result<LoopDecision>>().await
+                }
+            }),
+        )
+        .await
+        .expect("cancel resolves the pending decision")
+        .expect("a result");
+
+        assert!(!result.success);
+        assert!(result.message.contains("cancelled"), "{}", result.message);
+        assert_eq!(adapter.dispatched.load(Ordering::SeqCst), 0);
+    }
+
+    /// A cancel that lands between the decision and dispatch still refuses
+    /// the dispatch: the gate checks again before every action.
+    #[tokio::test]
+    async fn a_cancel_before_dispatch_stops_the_action() {
+        use std::sync::atomic::Ordering;
+
+        let adapter = Arc::new(ProbeAdapter::new());
+        let ctrl = crate::acp::ExecutionController::new();
+        let loop_ = ComputerUseLoop::new(adapter.clone()).with_execution_controller(ctrl.clone());
+        let ctrl_in = ctrl.clone();
+
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            loop_.run("click something", move |_state| {
+                let ctrl = ctrl_in.clone();
+                async move {
+                    ctrl.cancel().await;
+                    Ok(LoopDecision::Action(DesktopAction::Click {
+                        target: crate::computer::ClickTarget::Coordinate(
+                            crate::computer::Point::new(5, 5),
+                        ),
+                        button: crate::computer::MouseButton::Left,
+                    }))
+                }
+            }),
+        )
+        .await
+        .expect("cancel is honoured")
+        .expect("a result");
+
+        assert!(!result.success);
+        assert!(result.message.contains("cancelled"), "{}", result.message);
+        assert_eq!(adapter.dispatched.load(Ordering::SeqCst), 0);
+    }
+
+    /// A real screen change while the model is deciding discards that answer
+    /// and asks again against the new frame; the old answer is never acted on.
+    #[tokio::test]
+    async fn a_changing_screen_discards_a_stale_decision() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let adapter = Arc::new(ProbeAdapter::new());
+        let hub = Arc::new(PerceptionHub::new(PerceptionConfig::default()));
+        let loop_ = ComputerUseLoop::new(adapter.clone()).with_perception_hub(hub.clone());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_in = calls.clone();
+        let hub_in = hub.clone();
+
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            loop_.run("click something", move |_state| {
+                let n = calls_in.fetch_add(1, Ordering::SeqCst);
+                let hub = hub_in.clone();
+                async move {
+                    if n == 0 {
+                        hub.publish_screenshot(Screenshot::new("AAAA".to_string(), 100, 100));
+                        hub.publish_screenshot(Screenshot::new("BBBB".to_string(), 100, 100));
+                        // Stay pending: the only way out is the screen-change
+                        // branch of the decision wait.
+                        std::future::pending::<Result<LoopDecision>>().await
+                    } else {
+                        Ok(LoopDecision::Done {
+                            message: "re-decided".to_string(),
+                        })
+                    }
+                }
+            }),
+        )
+        .await
+        .expect("the stale decision was discarded, not awaited forever")
+        .expect("a result");
+
+        assert!(result.success, "{}", result.message);
+        assert_eq!(result.message, "re-decided");
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "one discarded, one used");
+        assert_eq!(adapter.dispatched.load(Ordering::SeqCst), 0);
+    }
+
+    /// A fresh frame from the hub is the decision's picture: the loop does
+    /// not take a second capture when the stream already has one.
+    #[tokio::test]
+    async fn a_fresh_hub_frame_replaces_the_perceive_capture() {
+        use std::sync::atomic::Ordering;
+
+        let adapter = Arc::new(ProbeAdapter::new());
+        let hub = Arc::new(PerceptionHub::new(PerceptionConfig::default()));
+        hub.publish_screenshot(Screenshot::new("HUBFRAME".to_string(), 100, 100));
+        let loop_ = ComputerUseLoop::new(adapter.clone()).with_perception_hub(hub);
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        let seen_in = seen.clone();
+
+        let result = loop_
+            .run("look", move |state| {
+                if seen_in.lock().unwrap().is_none() {
+                    *seen_in.lock().unwrap() = Some(state.screenshot.base64.clone());
+                }
+                async { Ok(LoopDecision::Done { message: "done".to_string() }) }
+            })
+            .await
+            .expect("a run");
+
+        assert!(result.success);
+        assert_eq!(
+            adapter.captures.load(Ordering::SeqCst),
+            0,
+            "the fresh hub frame was used instead of a new capture"
+        );
+        assert_eq!(
+            seen.lock().unwrap().as_deref(),
+            Some("HUBFRAME"),
+            "the decision saw the hub's frame"
         );
     }
 }

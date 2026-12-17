@@ -59,6 +59,7 @@ impl ComputerSession {
             rolled_back,
             settle_ms: None,
             budget: Some(budget.summary()),
+            timing: StepTiming::default(),
         }
     }
 

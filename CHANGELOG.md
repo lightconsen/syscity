@@ -11,6 +11,33 @@ if no section matches, the release falls back to auto-generated notes.
 
 ## [Unreleased]
 
+### Added
+
+- **Low-latency streaming computer pipeline** (opt-in, off by default):
+  - `PerceptionHub` (`src/computer/perception.rs`) publishes fresh frames through
+    a latest-only `watch` channel with monotonic sequence numbers; sessions
+    attached to a hub settle from the frame stream (same `stable_threshold`,
+    `min_window_ms` and deadline semantics as the polling loop) and fall back
+    to the original polling path when no frame arrives.
+  - `[computer] perception = { ... }` starts a background capture task for a
+    run; `[computer] stream_decisions = true` asks the provider to stream and
+    acts on the first complete `LoopDecision` delivered by the configured
+    provider, falling back to the blocking call when the stream is empty or
+    unavailable. The replay fingerprint normalises `stream`, so recorded
+    cassettes keep matching.
+  - `use_loop` drains `ExecutionController::steer` into the next decision
+    prompt, `select!`s the decision against cancel and real screen changes
+    (a stale answer is discarded without consuming a step), and re-checks
+    cancel/pause immediately before dispatch.
+  - Safety gate binds the sensitive-UI scan to the tree's hub sequence: a tree
+    that changed after it was read is re-read once before dispatch, and refused
+    if it changes again.
+  - `StepOutcome::timing` (`perceive_ms`, `safety_ms`, `dispatch_ms`,
+    `event_driven_settle`) and `DecisionReport::{first_token_ms,total_ms}`
+    expose per-phase latency.
+  - `audio::forward_voice_steers` turns VAD-gated microphone segments into
+    execution-controller steers (silence never reaches transcription).
+
 ## [0.3.28] - 2026-12-14
 
 ### Added
