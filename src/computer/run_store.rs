@@ -179,6 +179,12 @@ pub struct Checkpoint {
     pub max_steps: usize,
     pub settle_delay_ms: u64,
     pub verify_after_each: bool,
+    /// Whether the model decision was streamed.
+    #[serde(default)]
+    pub stream_decisions: bool,
+    /// The perception settings the run started with, when it had a hub.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub perception: Option<crate::computer::PerceptionConfig>,
     /// Steps that already ran, in order.
     pub completed: Vec<CompletedStep>,
     /// Model calls already spent. Carried so a resume does not hand the run a
@@ -218,6 +224,8 @@ impl Checkpoint {
             max_steps: config.max_steps,
             settle_delay_ms: config.settle_delay_ms,
             verify_after_each: config.verify_after_each,
+            stream_decisions: config.stream_decisions,
+            perception: config.perception,
             completed: Vec::new(),
             model_calls: 0,
             images_attached: 0,
@@ -235,6 +243,8 @@ impl Checkpoint {
             max_steps: self.max_steps,
             settle_delay_ms: self.settle_delay_ms,
             verify_after_each: self.verify_after_each,
+            stream_decisions: self.stream_decisions,
+            perception: self.perception,
             ..Default::default()
         }
     }

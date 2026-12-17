@@ -970,3 +970,43 @@ Android 是例外：它在工具内部**按动作**门（`android/gate.rs`），
 这条上限是感知的，不是结构的：把图放宽、把裁切做细都还能继续推，但推到底仍然是
 "模型看见了多少"，而不是"平台报告了多少"。要越过它，得靠平台发布结构（树完整），
 或者靠应用自己的状态（不是像素），这两样都不由这套系统决定。
+
+
+---
+
+## 11. 流式管线（低延迟开关）
+
+把已有的零件串成"推送感知 + 流式决策 + 动作前安全 + 可抢占"的路径。**全部默认关**，
+开关在 `[computer]`：
+
+```toml
+[computer]
+# 让 provider 流式返回决策，首个完整 LoopDecision 即派发（默认 false）。
+stream_decisions = true
+# 运行期间启动后台抓帧任务，settle 改为等待帧流（默认无）。
+perception = { capture_interval_ms = 120, stable_threshold = 0.5, min_window_ms = 1200 }
+```
+
+- **PerceptionHub**（`src/computer/perception.rs`）：`watch` 只保留最新帧 + 单调 `seq`；
+  `wait_quiet(after_seq, stable_threshold, min_window, deadline)` 复刻轮询 settle 的全部
+  语义（基线/前帧参照切换、`min_window_ms` 下限、deadline 返回最后一帧）。无帧可用时
+  回退原轮询路径；`min_window_ms` 与"迟到重绘算变化"的规则不变。
+- **流式决策**（`driver.rs` / `use_loop.rs`）：`ModelDriver::with_streaming(true)` 使用
+  `Provider::stream`，增量解析首个完整 JSON 决策；流为空或打不开时自动回退
+  `complete()`。`fingerprint()` 归一化 `stream` 字段，cassette 不需要重录。
+- **抢占**：决策期间 `select!` 监听 `ExecutionController::wait_for_cancel()` 与
+  `PerceptionHub::changed_since(decision_seq)`——取消立即停止且不派发；屏幕真实变化
+  丢弃旧答案并重感知（不消耗步数）。派发前再次检查 cancel/pause。每轮决策前
+  `drain_steers()` 把用户中途指令写入 prompt 的 `User instructions`。
+- **安全门 seq 绑定**：读树后记录 hub seq；派发前若帧 seq 已变，重读树并重扫敏感 UI，
+  若再次变化则拒绝（`screen changed again before the action could be dispatched`），
+  不拿旧树派发。
+- **遥测**：`StepOutcome.timing` = `perceive_ms` / `safety_ms` / `dispatch_ms` /
+  `event_driven_settle`；`DecisionReport` = `first_token_ms` / `total_ms`。
+- **音频 steer**：`audio::forward_voice_steers(rx, controller, threshold_db,
+  max_utterance_ms, transcribe)` —— 低于阈值（默认 `-40 dBFS`）的片段不送转写；连续
+  语音帧合并为一句，在静音、达到上限或通道关闭时转写一次并 `steer`；无麦克风/无权限
+  时通道关闭，返回 0 条 steer，不报错。
+- **验证**：`cargo test --all-features --lib -- computer::perception computer::session::tests::settling
+  computer::session::tests::perception computer::use_loop computer::audio
+  providers::replay::tests::fingerprint`；`settings::computer` 默认保持旧行为。

@@ -759,6 +759,13 @@ async fn record_decision(
         }
     }
     b.record_tokens(report.tokens_in, report.tokens_out);
+    tracing::debug!(
+        first_token_ms = report.first_token_ms,
+        total_ms = report.total_ms,
+        tokens_in = report.tokens_in,
+        tokens_out = report.tokens_out,
+        "computer decision timing"
+    );
     let calls = b.model_calls();
     let images = b.images_attached();
     drop(b);

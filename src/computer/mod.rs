@@ -35,6 +35,7 @@ pub mod image_budget;
 pub mod log_aggregator;
 pub mod network;
 pub mod page;
+pub mod perception;
 pub mod recording;
 pub mod reflection;
 /// Clients for a desktop that lives on another machine — the benchmark
@@ -85,6 +86,7 @@ pub use log_aggregator::{
 };
 pub use network::{FirewallRule, NetworkInspector, PingResult, PortEntry, TcpConnectResult};
 pub use page::{PageAction, PageActor, PageTarget};
+pub use perception::{PerceptionConfig, PerceptionHub};
 pub use remote_control::{RemoteControlAdapter, RemoteControlConfig, RemoteProtocol};
 pub use rollback::{RollbackManager, Snapshot};
 pub use screen_recorder::{

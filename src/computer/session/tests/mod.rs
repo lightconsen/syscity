@@ -8,6 +8,7 @@ use crate::computer::ActionEvidence;
 mod delivery;
 mod fixtures;
 mod ladder;
+mod perception;
 mod settling;
 mod typed;
 mod verify;

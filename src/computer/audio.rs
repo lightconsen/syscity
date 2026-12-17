@@ -91,6 +91,95 @@ pub enum DetectedAudioEvent {
     Silence { duration_ms: u64 },
 }
 
+/// Default VAD threshold (dBFS) for [`forward_voice_steers`], matching the
+/// speech gate in [`AudioCapture::analyze_segment`].
+pub const DEFAULT_VAD_THRESHOLD_DB: f32 = -40.0;
+
+/// Accumulate voice-active segments into utterances and forward each
+/// transcribed utterance to an execution controller as a steer.
+///
+/// Silence costs nothing: a segment below `threshold_db` is never passed to
+/// `transcribe`, and a channel with no voice at all never calls it. A run of
+/// consecutive voice segments is one utterance (the capture task emits 100 ms
+/// frames, which are not sentences); it is flushed on the first silent segment
+/// after it, when its voiced duration reaches `max_utterance_ms`, or when the
+/// channel closes. Blank transcriptions do not steer.
+///
+/// Runs until `segments` closes (including immediately, when there is no
+/// microphone or capture permission — the capture thread logs the failure and
+/// drops the sender, and this returns zero steers rather than erroring).
+/// Returns the number of steers pushed.
+pub async fn forward_voice_steers<F, Fut>(
+    mut segments: mpsc::Receiver<AudioSegment>,
+    controller: Arc<crate::acp::ExecutionController>,
+    threshold_db: f32,
+    max_utterance_ms: u64,
+    mut transcribe: F,
+) -> usize
+where
+    F: FnMut(AudioSegment) -> Fut,
+    Fut: std::future::Future<Output = Option<String>>,
+{
+    let mut utterance: Vec<AudioSegment> = Vec::new();
+    let mut voiced_ms = 0u64;
+    let mut steers = 0usize;
+
+    while let Some(segment) = segments.recv().await {
+        if segment.has_voice_activity(threshold_db) {
+            voiced_ms = voiced_ms.saturating_add(segment.duration_ms);
+            utterance.push(segment);
+            if voiced_ms >= max_utterance_ms
+                && flush_utterance(&mut utterance, &mut voiced_ms, &controller, &mut transcribe)
+                    .await
+            {
+                steers += 1;
+            }
+        } else if flush_utterance(&mut utterance, &mut voiced_ms, &controller, &mut transcribe)
+            .await
+        {
+            steers += 1;
+        }
+    }
+
+    if flush_utterance(&mut utterance, &mut voiced_ms, &controller, &mut transcribe).await {
+        steers += 1;
+    }
+    steers
+}
+
+/// Join one utterance into a single segment, transcribe it, and steer with a
+/// non-empty result. Returns whether a steer was pushed.
+async fn flush_utterance<F, Fut>(
+    utterance: &mut Vec<AudioSegment>,
+    voiced_ms: &mut u64,
+    controller: &crate::acp::ExecutionController,
+    transcribe: &mut F,
+) -> bool
+where
+    F: FnMut(AudioSegment) -> Fut,
+    Fut: std::future::Future<Output = Option<String>>,
+{
+    let Some(first) = utterance.first().cloned() else {
+        return false;
+    };
+    let samples: Vec<f32> = utterance.drain(..).flat_map(|s| s.samples).collect();
+    let duration_ms = std::mem::take(voiced_ms);
+    let segment = AudioSegment {
+        timestamp: first.timestamp,
+        samples,
+        duration_ms,
+        source: first.source,
+    };
+    if let Some(text) = transcribe(segment).await {
+        let text = text.trim();
+        if !text.is_empty() {
+            controller.steer(text.to_string());
+            return true;
+        }
+    }
+    false
+}
+
 /// Cross-platform audio capture using cpal.
 pub struct AudioCapture {
     sample_rate: u32,
@@ -450,5 +539,122 @@ mod tests {
         };
         let events = capture.analyze_segment(&seg);
         assert!(events.contains(&DetectedAudioEvent::Speech));
+    }
+
+    fn speech_segment(duration_ms: u64) -> AudioSegment {
+        let count = (16_000 * duration_ms / 1000) as usize;
+        let samples: Vec<f32> = (0..count)
+            .map(|i| 0.3 * (i as f32 / 100.0 * std::f32::consts::TAU).sin())
+            .collect();
+        AudioSegment {
+            timestamp: Instant::now(),
+            samples,
+            duration_ms,
+            source: AudioSource::Microphone,
+        }
+    }
+
+    fn silence_segment(duration_ms: u64) -> AudioSegment {
+        AudioSegment {
+            timestamp: Instant::now(),
+            samples: vec![0.0; (16_000 * duration_ms / 1000) as usize],
+            duration_ms,
+            source: AudioSource::Microphone,
+        }
+    }
+
+    /// Silence never reaches the transcriber and never steers.
+    #[tokio::test]
+    async fn silent_audio_costs_no_transcription_and_no_steer() {
+        let (tx, rx) = mpsc::channel(8);
+        for _ in 0..5 {
+            tx.send(silence_segment(100)).await.unwrap();
+        }
+        drop(tx);
+        let ctrl = crate::acp::ExecutionController::new();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_in = calls.clone();
+        let steers = forward_voice_steers(
+            rx,
+            ctrl.clone(),
+            DEFAULT_VAD_THRESHOLD_DB,
+            5_000,
+            move |_segment| {
+                calls_in.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async { Some("should not happen".to_string()) }
+            },
+        )
+        .await;
+        assert_eq!(steers, 0);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(ctrl.drain_steers().is_empty());
+    }
+
+    /// Consecutive voice frames are one utterance, transcribed once and
+    /// steered once, on the silent frame that ends it.
+    #[tokio::test]
+    async fn a_voiced_utterance_is_flushed_once_and_steered() {
+        let (tx, rx) = mpsc::channel(8);
+        tx.send(speech_segment(100)).await.unwrap();
+        tx.send(speech_segment(100)).await.unwrap();
+        tx.send(silence_segment(100)).await.unwrap();
+        drop(tx);
+        let ctrl = crate::acp::ExecutionController::new();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_in = calls.clone();
+        let steers = forward_voice_steers(
+            rx,
+            ctrl.clone(),
+            DEFAULT_VAD_THRESHOLD_DB,
+            5_000,
+            move |segment| {
+                calls_in.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async move {
+                    assert_eq!(segment.duration_ms, 200, "both voiced frames joined");
+                    assert_eq!(segment.samples.len(), 3_200);
+                    Some("  click the blue button  ".to_string())
+                }
+            },
+        )
+        .await;
+        assert_eq!(steers, 1);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(ctrl.drain_steers(), vec!["click the blue button".to_string()]);
+    }
+
+    /// The utterance cap flushes without waiting for silence; a blank
+    /// transcription does not steer; the closing channel flushes the tail.
+    #[tokio::test]
+    async fn utterance_cap_flushes_and_blank_text_does_not_steer() {
+        let (tx, rx) = mpsc::channel(8);
+        for _ in 0..3 {
+            tx.send(speech_segment(100)).await.unwrap();
+        }
+        drop(tx);
+        let ctrl = crate::acp::ExecutionController::new();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_in = calls.clone();
+        let steers = forward_voice_steers(
+            rx,
+            ctrl.clone(),
+            DEFAULT_VAD_THRESHOLD_DB,
+            200,
+            move |_segment| {
+                let n = calls_in.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async move {
+                    if n == 0 {
+                        Some("stop".to_string())
+                    } else {
+                        Some("   ".to_string())
+                    }
+                }
+            },
+        )
+        .await;
+        // 200 ms cap flushes the first two frames; the third is flushed when
+        // the channel closes.
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(steers, 1);
+        assert_eq!(ctrl.drain_steers(), vec!["stop".to_string()]);
     }
 }

@@ -112,6 +112,10 @@ impl ComputerSession {
         let mut last_error: Option<ComputerError> = None;
         // The rung that was actually dispatched last, for refusal evidence.
         let mut attempted: Option<Rung> = None;
+        // Phase timings for the final rung (telemetry on StepOutcome).
+        let mut perceive_ms: Option<u64>;
+        let mut safety_ms: Option<u64>;
+        let mut dispatch_ms: Option<u64>;
 
         // A control that said it is disabled gets a refusal, not a click.
         // Clicking it anyway means clicking whatever draws on top of it, and
@@ -148,6 +152,7 @@ impl ComputerSession {
 
             // Baseline for this attempt: one screenshot, and the tree only
             // when a diff will need it.
+            let perceive_start = std::time::Instant::now();
             let screenshot_before = if watch_screen {
                 crate::computer::budget::within(&budget, "the baseline screenshot", async {
                     self.adapter.screenshot(None).await
@@ -158,7 +163,7 @@ impl ComputerSession {
             } else {
                 None
             };
-            let tree_before = if watch_screen {
+            let mut tree_before = if watch_screen {
                 crate::computer::budget::within(&budget, "the baseline tree read", async {
                     self.adapter.read_ui_tree(None).await
                 })
@@ -173,6 +178,21 @@ impl ComputerSession {
             if let Some(screenshot) = screenshot_before.as_ref() {
                 self.note_space_for(screenshot).await;
             }
+            perceive_ms = watch_screen.then(|| perceive_start.elapsed().as_millis() as u64);
+
+            // Safety gate, bound to the snapshot this rung is acting on: the
+            // sensitive-UI scan runs on the same tree the action is about to
+            // be dispatched against, not after it.
+            let safety_start = std::time::Instant::now();
+            let tree_seq = match (&self.perception_hub(), tree_before.is_some()) {
+                (Some(hub), true) => Some(hub.record_tree(tree_before.clone().unwrap_or_default())),
+                _ => None,
+            };
+            let mut sensitive_before = tree_before
+                .as_deref()
+                .map(scan_sensitive)
+                .unwrap_or_default();
+            let mut sensitive_target = self.target_is_sensitive(&action, &sensitive_before).await;
 
             attempted = Some(rung);
 
@@ -208,6 +228,7 @@ impl ComputerSession {
                         rolled_back,
                         settle_ms: None,
                         budget: Some(budget.summary()),
+                        timing: StepTiming::default(),
                     };
                     if let Some(evidence) = outcome.evidence.as_mut() {
                         evidence.tried = tried;
@@ -255,10 +276,67 @@ impl ComputerSession {
                     rolled_back,
                     settle_ms: None,
                     budget: Some(budget.summary()),
+                    timing: StepTiming::default(),
                 });
             }
 
-            let result = match self.dispatch(&action, rung, &budget).await {
+            // Safety gate, seq-bound: with a perception hub attached, a frame
+            // that changed since the tree was read means the action would be
+            // dispatched against a screen that is no longer there. Re-read the
+            // tree once and re-scan; if it changes again, refuse rather than
+            // act on a stale picture.
+            if let (Some(hub), Some(seq)) = (self.perception_hub(), tree_seq) {
+                if hub.changed_after(seq) {
+                    let fresh = crate::computer::budget::within(
+                        &budget,
+                        "the pre-dispatch tree reread",
+                        self.adapter.read_ui_tree(None),
+                    )
+                    .await
+                    .ok()
+                    .and_then(Result::ok);
+                    match fresh {
+                        Some(tree) => {
+                            let fresh_seq = hub.record_tree(tree.clone());
+                            tree_before = Some(tree);
+                            sensitive_before = tree_before
+                                .as_deref()
+                                .map(scan_sensitive)
+                                .unwrap_or_default();
+                            sensitive_target =
+                                self.target_is_sensitive(&action, &sensitive_before).await;
+                            if hub.changed_after(fresh_seq) {
+                                return Ok(self
+                                    .refused_outcome(
+                                        action,
+                                        "the screen changed again before the action could be dispatched",
+                                        "re-observe the screen and re-plan the action",
+                                        snapshots_taken,
+                                        &budget,
+                                    )
+                                    .await);
+                            }
+                        }
+                        None => {
+                            return Ok(self
+                                .refused_outcome(
+                                    action,
+                                    "the screen changed between reading the tree and dispatching, and the tree could not be re-read",
+                                    "let the screen settle and try again",
+                                    snapshots_taken,
+                                    &budget,
+                                )
+                                .await);
+                        }
+                    }
+                }
+            }
+            safety_ms = Some(safety_start.elapsed().as_millis() as u64);
+
+            let dispatch_start = std::time::Instant::now();
+            let dispatch_result = self.dispatch(&action, rung, &budget).await;
+            dispatch_ms = Some(dispatch_start.elapsed().as_millis() as u64);
+            let result = match dispatch_result {
                 Ok(result) => result,
                 Err(e) => {
                     // A rung that could not run is not a failed action: the
@@ -306,6 +384,7 @@ impl ComputerSession {
 
             // Settle, then capture the state verification compares against.
             let settle_start = std::time::Instant::now();
+            let event_driven_settle = self.perception_hub().is_some();
             let state_after = if watch_screen {
                 self.settle_and_capture(screenshot_before.as_ref(), &budget)
                     .await
@@ -361,15 +440,10 @@ impl ComputerSession {
                 }
             }
 
-            let sensitive_before = tree_before
-                .as_deref()
-                .map(scan_sensitive)
-                .unwrap_or_default();
             let sensitive_after = state_after
                 .as_ref()
                 .map(|state| scan_sensitive(&state.ui_tree))
                 .unwrap_or_default();
-            let sensitive_target = self.target_is_sensitive(&action, &sensitive_before).await;
             self.record_sensitive(sensitive_after.clone()).await;
 
             result.evidence = Some(evidence.clone());
@@ -395,6 +469,12 @@ impl ComputerSession {
                 rolled_back,
                 settle_ms,
                 budget: Some(budget.summary()),
+                timing: StepTiming {
+                    perceive_ms,
+                    safety_ms,
+                    dispatch_ms,
+                    event_driven_settle,
+                },
             });
         }
 
@@ -440,6 +520,7 @@ impl ComputerSession {
                 rolled_back,
                 settle_ms: None,
                 budget: Some(budget.summary()),
+                timing: StepTiming::default(),
             });
         }
 

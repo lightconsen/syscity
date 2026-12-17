@@ -236,6 +236,11 @@ pub struct DecisionReport {
     pub tokens_in: u64,
     /// Completion tokens the provider reported.
     pub tokens_out: u64,
+    /// Milliseconds from request start until the first content delta arrived,
+    /// when the decision was streamed. `None` on the non-streaming path.
+    pub first_token_ms: Option<u64>,
+    /// Milliseconds from request start until the decision was returned.
+    pub total_ms: u64,
 }
 
 /// One screenshot, ready to travel and named by its content.
@@ -275,6 +280,8 @@ pub struct ModelDriver {
     /// an in-memory buffer (no `.await` inside), and the driver is shared by
     /// value across steps.
     last_attachment: std::sync::Mutex<Option<Attachment>>,
+    /// Stream the decision and act on the first complete one (off by default).
+    stream: bool,
 }
 
 impl ModelDriver {
@@ -285,7 +292,19 @@ impl ModelDriver {
             max_history: HISTORY_IN_PROMPT,
             attach_limit: crate::computer::image_budget::ImageLimit::default(),
             last_attachment: std::sync::Mutex::new(None),
+            stream: false,
         }
+    }
+
+    /// Ask the provider for a streaming answer and return the decision as
+    /// soon as it parses, rather than waiting for the whole completion.
+    ///
+    /// Off by default; a switch for A/B. A provider whose `stream` call fails
+    /// (or yields no content) falls back to the blocking `complete` call with
+    /// `stream: false`.
+    pub fn with_streaming(mut self, on: bool) -> Self {
+        self.stream = on;
+        self
     }
 
     pub fn with_max_history(mut self, n: usize) -> Self {
@@ -415,6 +434,12 @@ impl ModelDriver {
             Some(true) => wire.push_str("Last step: verified — it did what it should have.\n"),
             Some(false) => wire.push_str("Last step: NOT verified — it did not take effect.\n"),
             None => wire.push_str("Last step: unchecked — nothing could confirm or deny it.\n"),
+        }
+        if !state.steers.is_empty() {
+            wire.push_str("\nUser instructions (sent mid-run; apply them from now on):\n");
+            for steer in &state.steers {
+                wire.push_str(&format!("- {steer}\n"));
+            }
         }
 
         if !state.history.is_empty() {
@@ -682,7 +707,7 @@ impl ModelDriver {
             }
         }
 
-        let request = CompletionRequest {
+        let mut request = CompletionRequest {
             messages: vec![Message::system(system), message],
             // A decision is a judgement about a specific screen, but it must
             // be reproducible enough that a failing run can be read back.
@@ -693,6 +718,61 @@ impl ModelDriver {
             requires_vision: image_attached,
             ..Default::default()
         };
+        let trigger = if image_attached {
+            perception.trigger
+        } else {
+            None
+        };
+        let started = std::time::Instant::now();
+
+        if self.stream {
+            request.stream = true;
+            if let Ok(mut chunks) = self.provider.stream(request.clone()).await {
+                let mut content = String::new();
+                let mut first_token_ms: Option<u64> = None;
+                let mut usage: Option<crate::providers::Usage> = None;
+                while let Some(chunk) = futures::StreamExt::next(&mut chunks).await {
+                    if let Some(err) = chunk.error {
+                        return Err(DriverError::Provider(err));
+                    }
+                    if (chunk.content.is_some() || chunk.reasoning_content.is_some())
+                        && first_token_ms.is_none()
+                    {
+                        first_token_ms = Some(started.elapsed().as_millis() as u64);
+                    }
+                    if let Some(delta) = chunk.content {
+                        content.push_str(&delta);
+                        // The first complete decision wins: the rest of the
+                        // stream is the model finishing its own sentence.
+                        if let Ok(decision) = parse_decision(&content) {
+                            let (tokens_in, tokens_out) = usage_pair(usage.as_ref());
+                            return Ok(DecisionReport {
+                                decision,
+                                image_attached,
+                                trigger,
+                                image_digest,
+                                tokens_in,
+                                tokens_out,
+                                first_token_ms,
+                                total_ms: started.elapsed().as_millis() as u64,
+                            });
+                        }
+                    }
+                    if chunk.usage.is_some() {
+                        usage = chunk.usage;
+                    }
+                    if chunk.is_done {
+                        break;
+                    }
+                }
+                if !content.trim().is_empty() {
+                    return Err(DriverError::Unparseable(content));
+                }
+                // Empty stream: treat it like a provider that cannot stream and
+                // fall back to the blocking call below.
+            }
+            request.stream = false;
+        }
 
         let response = self
             .provider
@@ -701,22 +781,16 @@ impl ModelDriver {
             .map_err(|e| DriverError::Provider(e.to_string()))?;
 
         let decision = parse_decision(&response.message.content)?;
-        let (tokens_in, tokens_out) = response
-            .usage
-            .as_ref()
-            .map(|u| (u.prompt_tokens as u64, u.completion_tokens as u64))
-            .unwrap_or((0, 0));
+        let (tokens_in, tokens_out) = usage_pair(response.usage.as_ref());
         Ok(DecisionReport {
             decision,
             image_attached,
-            trigger: if image_attached {
-                perception.trigger
-            } else {
-                None
-            },
+            trigger,
             image_digest,
             tokens_in,
             tokens_out,
+            first_token_ms: None,
+            total_ms: started.elapsed().as_millis() as u64,
         })
     }
 
@@ -1353,6 +1427,12 @@ fn parse_direction(word: &str) -> Result<ScrollDirection, String> {
 /// presentation rather than on content. What is *not* accepted is an action
 /// the loop cannot execute: that comes back as an error so the step is
 /// recorded as unchecked and the model is asked again with the reason.
+fn usage_pair(usage: Option<&crate::providers::Usage>) -> (u64, u64) {
+    usage
+        .map(|u| (u.prompt_tokens as u64, u.completion_tokens as u64))
+        .unwrap_or((0, 0))
+}
+
 pub fn parse_decision(text: &str) -> Result<LoopDecision, DriverError> {
     let Some(object) = extract_json_object(text) else {
         let preview = summary_of(text.trim());
@@ -1445,6 +1525,7 @@ mod tests {
             last_error: None,
             consecutive_failures: 0,
             capture_region: None,
+            steers: Vec::new(),
         }
     }
 
@@ -3451,5 +3532,168 @@ mod tests {
             }),
             "launch Notes"
         );
+    }
+
+    /// A provider whose `stream()` yields fixed content deltas (or refuses to
+    /// open), and whose `complete()` answers with a fixed decision.
+    struct StreamingProvider {
+        chunks: Vec<String>,
+        /// Leave the stream open after the last chunk: a driver that waits for
+        /// `is_done` hangs here, an incremental one has already returned.
+        hang: bool,
+        stream_fails: bool,
+        complete_answer: String,
+        stream_requests: std::sync::Mutex<Vec<CompletionRequest>>,
+        complete_requests: std::sync::Mutex<Vec<CompletionRequest>>,
+    }
+
+    impl StreamingProvider {
+        fn deltas(chunks: &[&str], hang: bool) -> Self {
+            Self {
+                chunks: chunks.iter().map(|c| c.to_string()).collect(),
+                hang,
+                stream_fails: false,
+                complete_answer: r#"{"decision": "done", "message": "from complete"}"#.to_string(),
+                stream_requests: std::sync::Mutex::new(Vec::new()),
+                complete_requests: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl Provider for StreamingProvider {
+        fn name(&self) -> &str {
+            "streaming"
+        }
+        fn default_model(&self) -> &str {
+            "test-model"
+        }
+        fn supports_tools(&self) -> bool {
+            false
+        }
+        fn max_context(&self) -> usize {
+            8_192
+        }
+        async fn complete(
+            &self,
+            request: CompletionRequest,
+        ) -> crate::Result<crate::providers::CompletionResponse> {
+            self.complete_requests.lock().unwrap().push(request);
+            Ok(crate::providers::CompletionResponse {
+                message: Message::assistant(self.complete_answer.clone()),
+                usage: None,
+                model: "test-model".to_string(),
+                finish_reason: None,
+            })
+        }
+        async fn stream(
+            &self,
+            request: CompletionRequest,
+        ) -> crate::Result<crate::providers::CompletionStream> {
+            self.stream_requests.lock().unwrap().push(request);
+            if self.stream_fails {
+                return Err(crate::error::SyscityError::Internal(
+                    "stream endpoint unavailable".to_string(),
+                ));
+            }
+            let chunks: Vec<crate::providers::CompletionChunk> = self
+                .chunks
+                .iter()
+                .map(|delta| crate::providers::CompletionChunk {
+                    content: Some(delta.clone()),
+                    reasoning_content: None,
+                    tool_calls: None,
+                    is_done: false,
+                    usage: None,
+                    error: None,
+                })
+                .collect();
+            if self.hang {
+                let stream = futures::StreamExt::chain(
+                    tokio_stream::iter(chunks),
+                    futures::stream::pending::<crate::providers::CompletionChunk>(),
+                );
+                Ok(Box::pin(stream))
+            } else {
+                Ok(Box::pin(tokio_stream::iter(chunks)))
+            }
+        }
+        async fn health_check(&self) -> crate::Result<bool> {
+            Ok(true)
+        }
+        async fn set_credential(
+            &self,
+            _credential: crate::model_router::Credential,
+        ) -> crate::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A streamed decision is acted on as soon as the object is complete —
+    /// not when the provider closes the stream. The fixture stream never ends
+    /// after its chunks, so waiting for `is_done` would time out here.
+    #[tokio::test]
+    async fn a_streamed_decision_returns_on_the_first_complete_object() {
+        let provider = Arc::new(StreamingProvider::deltas(
+            &[
+                r#"{"decision": "done","#,
+                r#" "message": "all set"}"#,
+                " trailing",
+            ],
+            true,
+        ));
+        let driver = ModelDriver::new(provider.clone(), "test-model").with_streaming(true);
+        let report = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            driver.decide_reporting(&state(), &ctx(true)),
+        )
+        .await
+        .expect("the decision must not wait for the stream to end")
+        .expect("a decision");
+        assert_eq!(report.decision, LoopDecision::Done { message: "all set".to_string() });
+        assert!(report.first_token_ms.is_some(), "first delta time is measured");
+        let streams = provider.stream_requests.lock().unwrap();
+        assert_eq!(streams.len(), 1);
+        assert!(streams[0].stream, "the request asks the provider to stream");
+        assert!(
+            provider.complete_requests.lock().unwrap().is_empty(),
+            "no blocking fallback when the stream produced a decision"
+        );
+    }
+
+    /// A provider that cannot stream (empty stream, or the call itself fails)
+    /// falls back to the blocking request shape, so enabling the switch never
+    /// breaks a provider that only implements `complete`.
+    #[tokio::test]
+    async fn a_stream_that_produces_nothing_falls_back_to_complete() {
+        for (chunks, stream_fails) in [(vec![], false), (vec![], true)] {
+            let mut provider = StreamingProvider::deltas(&chunks, false);
+            provider.stream_fails = stream_fails;
+            let provider = Arc::new(provider);
+            let driver = ModelDriver::new(provider.clone(), "test-model").with_streaming(true);
+            let report = driver
+                .decide_reporting(&state(), &ctx(true))
+                .await
+                .expect("the fallback decision");
+            assert_eq!(
+                report.decision,
+                LoopDecision::Done {
+                    message: "from complete".to_string()
+                }
+            );
+            assert!(report.first_token_ms.is_none(), "blocking path has no first token");
+            let completes = provider.complete_requests.lock().unwrap();
+            assert_eq!(completes.len(), 1);
+            assert!(!completes[0].stream, "the fallback request is not streamed");
+        }
+    }
+
+    #[test]
+    fn steers_are_rendered_into_the_decision_prompt() {
+        let mut s = state();
+        s.steers = vec!["use the blue button instead".to_string()];
+        let (_system, user) = driver().render_prompt(&s, &ctx(true));
+        assert!(user.contains("use the blue button instead"), "{user}");
+        assert!(user.contains("User instructions"), "{user}");
     }
 }

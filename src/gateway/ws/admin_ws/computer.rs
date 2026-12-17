@@ -335,11 +335,6 @@ async fn launch(
         &config.computer.screenshot_format,
         config.computer.screenshot_jpeg_quality,
     );
-    let driver = Arc::new(
-        crate::computer::driver::ModelDriver::new(provider, model.clone())
-            .with_image_limit(image_limit.clone()),
-    );
-
     // A resumed run keeps the ceiling it was started with: raising it silently
     // would make the resume a different run than the one the file describes.
     let loop_config = match checkpoint.as_ref() {
@@ -347,9 +342,16 @@ async fn launch(
         None => crate::computer::LoopConfig {
             max_steps: config.computer.max_steps,
             settle_delay_ms: config.computer.settle_delay_ms,
+            stream_decisions: config.computer.stream_decisions,
+            perception: config.computer.perception,
             ..Default::default()
         },
     };
+    let driver = Arc::new(
+        crate::computer::driver::ModelDriver::new(provider, model.clone())
+            .with_image_limit(image_limit.clone())
+            .with_streaming(loop_config.stream_decisions),
+    );
 
     let run_id = run.run_id.clone();
     let run_goal = run.goal.clone();

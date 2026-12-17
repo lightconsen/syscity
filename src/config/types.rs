@@ -554,6 +554,16 @@ pub struct ComputerConfig {
     /// Settle delay after actions (milliseconds)
     #[serde(default = "default_settle_delay_ms")]
     pub settle_delay_ms: u64,
+    /// Stream the model's computer decision and act on the first complete
+    /// one. Off by default; transport-only, so the replay fingerprint ignores
+    /// it and existing cassettes keep matching.
+    #[serde(default)]
+    pub stream_decisions: bool,
+    /// Run a push-based perception capture task and settle from its frame
+    /// stream instead of sleeping and polling. `None` (the default) keeps the
+    /// polling settle path unchanged.
+    #[serde(default)]
+    pub perception: Option<crate::computer::PerceptionConfig>,
     /// How a loop decides who looks at the screen when it needs an image.
     #[serde(default)]
     pub vision: VisionConfig,
@@ -885,6 +895,8 @@ impl Default for ComputerConfig {
             enabled: true,
             max_steps: default_max_computer_steps(),
             settle_delay_ms: default_settle_delay_ms(),
+            stream_decisions: false,
+            perception: None,
             vision: VisionConfig::default(),
             budget: RunBudgetConfig::default(),
             screenshot_max_width: default_screenshot_max_width(),
