@@ -10,13 +10,10 @@
 //! The analysis is currently rule-based (fast, deterministic, testable).  A
 //! future enhancement can delegate to an LLM for ambiguous cases.
 
-use std::sync::Arc;
-use std::time::SystemTime;
-
 use serde::{Deserialize, Serialize};
 
-use crate::computer::{ActionResult, DesktopAction, VerificationCriteria};
-use crate::memory::{Memory, MemoryEntryType, MemoryId, MemoryQuery, MemoryStore};
+use crate::types::{ActionResult, DesktopAction};
+use crate::verification::VerificationCriteria;
 
 /// Categorisation of why a desktop action or verification failed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,21 +57,13 @@ pub struct PastExperience {
 
 /// Reflection engine that analyses failures, queries memory, and adapts retry
 /// configuration.
-#[derive(Clone)]
-pub struct ReflectionEngine {
-    memory_store: Option<Arc<dyn MemoryStore>>,
-}
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ReflectionEngine;
 
 impl ReflectionEngine {
-    /// Create a reflection engine without memory (analysis only).
+    /// Create a reflection engine.
     pub fn new() -> Self {
-        Self { memory_store: None }
-    }
-
-    /// Attach a memory store for experience recording and retrieval.
-    pub fn with_memory_store(mut self, store: Arc<dyn MemoryStore>) -> Self {
-        self.memory_store = Some(store);
-        self
+        Self
     }
 
     // ── Analysis ──────────────────────────────────────────────────────────
@@ -303,94 +292,13 @@ impl ReflectionEngine {
         }
     }
 
-    // ── Experience Memory ─────────────────────────────────────────────────
-
-    /// Map a `DesktopAction` to a short human-readable action-type key used
-    /// for past-experience matching in the memory store.
-    fn action_type_key(action: &DesktopAction) -> &'static str {
-        match action {
-            DesktopAction::Screenshot { .. } => "Screenshot",
-            DesktopAction::Click { .. } => "Click",
-            DesktopAction::DoubleClick { .. } => "DoubleClick",
-            DesktopAction::Hover { .. } => "Hover",
-            DesktopAction::PointerMove { .. } => "PointerMove",
-            DesktopAction::Type { .. } => "Type",
-            DesktopAction::KeyPress { .. } => "KeyPress",
-            DesktopAction::Scroll { .. } => "Scroll",
-            DesktopAction::Drag { .. } => "Drag",
-            DesktopAction::ReadUiTree { .. } => "ReadUiTree",
-            DesktopAction::LaunchApp { .. } => "LaunchApp",
-            DesktopAction::ActivateWindow { .. } => "ActivateWindow",
-            DesktopAction::CloseWindow { .. } => "CloseWindow",
-            DesktopAction::Wait { .. } => "Wait",
-            DesktopAction::ClipboardGet => "ClipboardGet",
-            DesktopAction::ClipboardSet { .. } => "ClipboardSet",
-            DesktopAction::GetSystemStatus => "GetSystemStatus",
-            DesktopAction::ListProcesses { .. } => "ListProcesses",
-            DesktopAction::KillProcess { .. } => "KillProcess",
-            DesktopAction::RestartProcess { .. } => "RestartProcess",
-            DesktopAction::SetProcessPriority { .. } => "SetProcessPriority",
-            DesktopAction::ListWindows => "ListWindows",
-            DesktopAction::GetWindowGeometry { .. } => "GetWindowGeometry",
-            DesktopAction::MoveWindow { .. } => "MoveWindow",
-            DesktopAction::ResizeWindow { .. } => "ResizeWindow",
-            DesktopAction::MinimizeWindow { .. } => "MinimizeWindow",
-            DesktopAction::MaximizeWindow { .. } => "MaximizeWindow",
-        }
-    }
-
-    /// Query the memory store for past experiences matching this failure.
-    pub async fn query_past_experience(
-        &self,
-        analysis: &FailureAnalysis,
-        action: &DesktopAction,
-    ) -> Vec<PastExperience> {
-        let store = match &self.memory_store {
-            Some(s) => s,
-            None => return Vec::new(),
-        };
-
-        let action_type = Self::action_type_key(action);
-
-        let query = MemoryQuery::new()
-            .of_type("failure_experience")
-            .with_content(analysis.root_cause.to_string())
-            .limit(5);
-
-        let memories = match store.search(query).await {
-            Ok(m) => m,
-            Err(e) => {
-                tracing::warn!("Failed to query failure experiences: {}", e);
-                return Vec::new();
-            }
-        };
-
-        memories
-            .into_iter()
-            .filter_map(|m| {
-                let meta = m.metadata?;
-                let stored_action = meta.get("action_type")?.as_str()?;
-                if stored_action != action_type {
-                    return None;
-                }
-                Some(PastExperience {
-                    root_cause: serde_json::from_value(meta.get("root_cause")?.clone()).ok()?,
-                    action_type: stored_action.to_string(),
-                    original_delay_ms: meta.get("original_delay_ms")?.as_u64()?,
-                    adjusted_delay_ms: meta.get("adjusted_delay_ms")?.as_u64()?,
-                    success: meta.get("success")?.as_bool()?,
-                })
-            })
-            .collect()
-    }
-
     /// Adapt retry configuration based on analysis and historical experience.
     pub fn adapt_retry_config(
         &self,
-        mut config: crate::computer::VerificationConfig,
+        mut config: crate::verification::VerificationConfig,
         analysis: &FailureAnalysis,
         experiences: &[PastExperience],
-    ) -> crate::computer::VerificationConfig {
+    ) -> crate::verification::VerificationConfig {
         // If we have a successful past experience with an adjusted delay, use it.
         let best_experience = experiences
             .iter()
@@ -441,71 +349,6 @@ impl ReflectionEngine {
 
         config
     }
-
-    /// Record a failure/recovery experience into memory.
-    pub async fn record_experience(
-        &self,
-        analysis: &FailureAnalysis,
-        action: &DesktopAction,
-        original_delay_ms: u64,
-        adjusted_delay_ms: u64,
-        success: bool,
-    ) {
-        let store = match &self.memory_store {
-            Some(s) => s.clone(),
-            None => return,
-        };
-
-        let action_type = Self::action_type_key(action);
-        let content = if success {
-            format!(
-                "{} with {} succeeded after waiting {}ms (was {}ms). Root cause: {:?}.",
-                action_type,
-                analysis.details,
-                adjusted_delay_ms,
-                original_delay_ms,
-                analysis.root_cause
-            )
-        } else {
-            format!(
-                "{} with {} failed after {}ms. Root cause: {:?}.",
-                action_type, analysis.details, adjusted_delay_ms, analysis.root_cause
-            )
-        };
-
-        let memory = Memory {
-            id: MemoryId::generate(),
-            user_id: "reflection".to_string(),
-            conversation_id: None,
-            content,
-            memory_type: MemoryEntryType::Custom("failure_experience".to_string()),
-            embedding: None,
-            created_at: SystemTime::now(),
-            last_accessed: SystemTime::now(),
-            access_count: 0,
-            expires_at: None,
-            metadata: Some(serde_json::json!({
-                "action_type": action_type,
-                "root_cause": analysis.root_cause,
-                "original_delay_ms": original_delay_ms,
-                "adjusted_delay_ms": adjusted_delay_ms,
-                "success": success,
-                "confidence": analysis.confidence,
-            })),
-            importance_score: if success { 0.8 } else { 0.5 },
-            source: "reflection".to_string(),
-        };
-
-        if let Err(e) = store.store(memory).await {
-            tracing::warn!("Failed to record reflection experience: {}", e);
-        }
-    }
-}
-
-impl Default for ReflectionEngine {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 // Display impl for FailureRootCause so it can be stored in memory content.
@@ -526,7 +369,7 @@ impl std::fmt::Display for FailureRootCause {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::computer::{ActionResult, DesktopAction, MouseButton, Point};
+    use crate::{ActionResult, DesktopAction, MouseButton, Point};
 
     #[test]
     fn test_analyze_permission_denied() {
@@ -570,7 +413,7 @@ mod tests {
                 label: Some("OK".to_string()),
             },
             &DesktopAction::Click {
-                target: crate::computer::ClickTarget::Coordinate(Point::new(100, 200)),
+                target: crate::ClickTarget::Coordinate(Point::new(100, 200)),
                 button: MouseButton::Left,
             },
             &ActionResult::error("UI tree is empty".to_string()),
@@ -583,7 +426,7 @@ mod tests {
     #[test]
     fn test_adapt_config_timing_issue() {
         let engine = ReflectionEngine::new();
-        let config = crate::computer::VerificationConfig {
+        let config = crate::verification::VerificationConfig {
             max_retries: 2,
             retry_delay_ms: 500,
             baseline_delay_ms: 200,
@@ -602,7 +445,7 @@ mod tests {
     #[test]
     fn test_adapt_config_from_experience() {
         let engine = ReflectionEngine::new();
-        let config = crate::computer::VerificationConfig {
+        let config = crate::verification::VerificationConfig {
             max_retries: 2,
             retry_delay_ms: 500,
             baseline_delay_ms: 200,
@@ -628,7 +471,7 @@ mod tests {
     #[test]
     fn test_adapt_config_resource_exhausted() {
         let engine = ReflectionEngine::new();
-        let config = crate::computer::VerificationConfig {
+        let config = crate::verification::VerificationConfig {
             max_retries: 2,
             retry_delay_ms: 500,
             baseline_delay_ms: 200,

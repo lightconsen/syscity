@@ -1389,3 +1389,13 @@ timeout_secs = 30
         assert_eq!(second.timeout_secs, Some(30));
     }
 }
+
+impl crate::computer::session::VisionConfigLike for VisionConfig {
+    fn mode(&self) -> &str {
+        &self.mode
+    }
+
+    fn model_dir(&self) -> &str {
+        &self.model_dir
+    }
+}

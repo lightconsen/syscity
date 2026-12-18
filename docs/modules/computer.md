@@ -15,10 +15,14 @@ ToolRegistry ──→ CapabilitySet ──→ xdotool / SendKeys / AXUIElement
 ```
 
 - **`crates/syscity-computer`** — independent workspace crate holding the
-  driver-layer slice (adapter trait/errors, `types`, `display`, `element_index`,
+  driver-layer slices (adapter trait/errors, `types`, `display`, `element_index`,
   `budget`, `verification`, `sensitive_ui`, `app_scope`, tree budget/render,
-  screenshot encoder, screen recorder, watch/watch registry); re-exported here
-  as `syscity::computer::*`
+  screenshot encoder, screen recorder, watch/watch registry, perception hub,
+  wait helpers, session/use-loop orchestration, execution control, desktop
+  approval grant, page actor seam, reflection, rollback, system monitor,
+  headless adapter); re-exported here as `syscity::computer::*`. Root-only
+  concerns are injected through seams such as `ReadBackOcr` and
+  `VisionConfigLike`.
 - **`ComputerAdapter` trait** — Cross-platform adapter for desktop perception and action
 - **`types.rs`** — Core types: `DesktopAction`, `Screenshot`, `UiElement`, `Rect`, `Point`, etc.
 - **`system.rs`** — System information gathering

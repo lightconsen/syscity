@@ -30,11 +30,17 @@ if no section matches, the release falls back to auto-generated notes.
 - **UTF-8-safe previews**: clipboard/log truncation counts characters rather
   than slicing bytes (no panic on CJK/emoji boundaries).
 
-- **New workspace crate `crates/syscity-computer`** (first driver-layer slice):
+- **New workspace crate `crates/syscity-computer`** (driver-layer slices):
   the adapter trait/errors, `types`, `display`, `element_index`, `budget`,
   `verification`, `sensitive_ui`, `app_scope`, tree budget/render,
-  screenshot encoder, screen recorder, and watch/watch-registry now live in
-  an independent crate; `syscity::computer::*` re-exports them unchanged.
+  screenshot encoder, screen recorder, watch/watch-registry, perception
+  hub, wait helpers, the step session, `ComputerUseLoop` orchestration,
+  execution control (`ExecutionController`/`RuntimeState`), desktop approval
+  task-local (`DesktopGrant`), the page actor seam, rule-based failure
+  reflection, rollback snapshots, system monitoring, and the headless
+  adapter now live in an independent crate; `syscity::computer::*`
+  re-exports them unchanged. Root-only pieces stay injected through seams
+  (`ReadBackOcr` for OCR read-back, `VisionConfigLike` for vision config).
   CI and `scripts/ci-check.sh` run the crate's tests with and without
   `vision`.
 

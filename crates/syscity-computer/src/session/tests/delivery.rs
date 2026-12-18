@@ -77,7 +77,7 @@ async fn a_disabled_control_is_refused_not_clicked() {
     assert!(adapter.recorded().await.is_empty(), "nothing was dispatched");
     let evidence = outcome.evidence.expect("evidence");
     assert_eq!(evidence.effect, ActionEffect::Refused);
-    assert_eq!(evidence.delivery, crate::computer::DeliveryDisposition::NotDelivered);
+    assert_eq!(evidence.delivery, crate::DeliveryDisposition::NotDelivered);
     assert!(evidence.escalation.is_none());
     let message = outcome.result.message;
     assert!(message.contains("disabled"), "{message}");
@@ -117,8 +117,8 @@ async fn a_coordinate_click_is_not_pre_checked() {
     let session = ladder_session(&adapter);
     session
         .execute(DesktopAction::Click {
-            target: ClickTarget::Coordinate(crate::computer::Point::new(5, 5)),
-            button: crate::computer::MouseButton::Left,
+            target: ClickTarget::Coordinate(crate::Point::new(5, 5)),
+            button: crate::MouseButton::Left,
         })
         .await
         .expect("coordinates are delivered as given");

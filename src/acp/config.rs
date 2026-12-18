@@ -81,32 +81,7 @@ pub enum ThreadBinding {
 /// duplication.
 pub type ExecutionMode = SpawnMode;
 
-/// Runtime state of a session's execution
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RuntimeState {
-    /// Idle, waiting for input
-    Idle,
-    /// Actively running
-    Running,
-    /// Paused between iterations
-    Paused,
-    /// Will execute one iteration then pause
-    Stepping,
-    /// Cancelled, will stop at next check
-    Cancelled,
-}
-
-impl std::fmt::Display for RuntimeState {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            RuntimeState::Idle => write!(f, "idle"),
-            RuntimeState::Running => write!(f, "running"),
-            RuntimeState::Paused => write!(f, "paused"),
-            RuntimeState::Stepping => write!(f, "stepping"),
-            RuntimeState::Cancelled => write!(f, "cancelled"),
-        }
-    }
-}
+pub use syscity_computer::control::RuntimeState;
 
 /// Status of an ACP-managed session
 #[derive(Debug, Clone)]

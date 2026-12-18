@@ -13,7 +13,7 @@ impl ComputerSession {
     /// evidence-driven, not retry-driven — a rung we could not check does not
     /// hand off to the next, because a blind second click is how a UI ends up
     /// in a state nobody intended.
-    pub async fn execute(&self, action: DesktopAction) -> crate::computer::Result<StepOutcome> {
+    pub async fn execute(&self, action: DesktopAction) -> crate::Result<StepOutcome> {
         self.execute_with_budget(action, None).await
     }
 
@@ -43,7 +43,7 @@ impl ComputerSession {
         &self,
         action: DesktopAction,
         look_after: bool,
-    ) -> crate::computer::Result<StepOutcome> {
+    ) -> crate::Result<StepOutcome> {
         self.execute_with_budget_observed(action, None, look_after)
             .await
     }
@@ -59,7 +59,7 @@ impl ComputerSession {
         &self,
         action: DesktopAction,
         budget: Option<StepBudget>,
-    ) -> crate::computer::Result<StepOutcome> {
+    ) -> crate::Result<StepOutcome> {
         self.execute_with_budget_observed(action, budget, true)
             .await
     }
@@ -74,7 +74,7 @@ impl ComputerSession {
         action: DesktopAction,
         budget: Option<StepBudget>,
         observed: bool,
-    ) -> crate::computer::Result<StepOutcome> {
+    ) -> crate::Result<StepOutcome> {
         let budget = match budget {
             Some(budget) => budget,
             None => self.step_budget(),
@@ -88,7 +88,7 @@ impl ComputerSession {
         // dispatched. It has to come first: a step that refuses because the app
         // is not on the list must leave no trace of having started, and the
         // filesystem snapshots below are a side effect.
-        let app_refusal = match crate::computer::budget::within(
+        let app_refusal = match crate::budget::within(
             &budget,
             "the app boundary check",
             self.app_scope_refusal(&action),
@@ -123,7 +123,7 @@ impl ComputerSession {
         }
 
         // Filesystem snapshots, so a step that wrecks something can be undone.
-        let snapshots_taken = match crate::computer::budget::within(
+        let snapshots_taken = match crate::budget::within(
             &budget,
             "the pre-action filesystem snapshot",
             self.snapshot_before(),
@@ -148,7 +148,7 @@ impl ComputerSession {
             self.push_snapshot_count(snapshots_taken).await;
         }
 
-        let ladder = match crate::computer::budget::within(
+        let ladder = match crate::budget::within(
             &budget,
             "resolving the action ladder",
             self.ladder_for(&action),
@@ -181,7 +181,7 @@ impl ComputerSession {
         // A control that said it is disabled gets a refusal, not a click.
         // Clicking it anyway means clicking whatever draws on top of it, and
         // the pixel rung would report success for a press nothing received.
-        let disabled = match crate::computer::budget::within(
+        let disabled = match crate::budget::within(
             &budget,
             "the disabled-target check",
             self.disabled_target(&action),
@@ -236,7 +236,7 @@ impl ComputerSession {
             // when a diff will need it.
             let perceive_start = std::time::Instant::now();
             let screenshot_before = if watch_screen {
-                crate::computer::budget::within(&budget, "the baseline screenshot", async {
+                crate::budget::within(&budget, "the baseline screenshot", async {
                     self.adapter.screenshot(None).await
                 })
                 .await
@@ -251,7 +251,7 @@ impl ComputerSession {
             // the tree instead of making it stale.
             let tree_read_seq = self.perception_hub().map(|hub| hub.current_seq());
             let mut tree_before = if watch_screen {
-                crate::computer::budget::within(&budget, "the baseline tree read", async {
+                crate::budget::within(&budget, "the baseline tree read", async {
                     self.adapter.read_ui_tree(None).await
                 })
                 .await
@@ -263,7 +263,7 @@ impl ComputerSession {
             // Every capture the session takes names a coordinate space the
             // caller may quote back in a later action.
             if let Some(screenshot) = screenshot_before.as_ref() {
-                if let Err(e) = crate::computer::budget::within(
+                if let Err(e) = crate::budget::within(
                     &budget,
                     "recording the capture's coordinate space",
                     self.note_space_for(screenshot),
@@ -290,7 +290,7 @@ impl ComputerSession {
                 .as_deref()
                 .map(scan_sensitive)
                 .unwrap_or_default();
-            let mut sensitive_target = match crate::computer::budget::within(
+            let mut sensitive_target = match crate::budget::within(
                 &budget,
                 "the sensitive-target check",
                 self.target_is_sensitive(&action, &sensitive_before, tree_before.as_deref()),
@@ -323,11 +323,10 @@ impl ComputerSession {
                               (password / payment / destructive confirmation)";
                 let recovery = "ask the user to confirm this specific action and approve it \
                                 (or opt in with allow_sensitive_targets); the action was not sent";
-                let mut evidence =
-                    crate::computer::ActionEvidence::new(rung, ActionEffect::Refused)
-                        .with_delivery(crate::computer::DeliveryDisposition::NotDelivered)
-                        .with_recovery(recovery.to_string())
-                        .with_tried(tried.clone());
+                let mut evidence = crate::ActionEvidence::new(rung, ActionEffect::Refused)
+                    .with_delivery(crate::DeliveryDisposition::NotDelivered)
+                    .with_recovery(recovery.to_string())
+                    .with_tried(tried.clone());
                 evidence.escalation = None;
                 let mut result = ActionResult::error(format!("refused: {reason} — {recovery}"));
                 result.evidence = Some(evidence.clone());
@@ -367,7 +366,7 @@ impl ComputerSession {
             // either, and must not block an action nobody could check.
             if rung == Rung::Pixel {
                 let occlusion =
-                    match crate::computer::budget::within(
+                    match crate::budget::within(
                         &budget,
                         "the occlusion hit test",
                         self.occluded_target(&action),
@@ -429,7 +428,7 @@ impl ComputerSession {
             // decides who receives the event. Asking here is what keeps "may
             // act on Safari" from typing into whatever happens to be in front
             // when the accessibility rung answers "no effect".
-            let border_refusal = match crate::computer::budget::within(
+            let border_refusal = match crate::budget::within(
                 &budget,
                 "the per-rung app boundary check",
                 self.rung_border_refusal(&action, rung),
@@ -451,11 +450,10 @@ impl ComputerSession {
                 }
             };
             if let Some(reason) = border_refusal {
-                let mut evidence =
-                    crate::computer::ActionEvidence::new(rung, ActionEffect::Refused)
-                        .with_delivery(crate::computer::DeliveryDisposition::NotDelivered)
-                        .with_recovery(reason.clone())
-                        .with_tried(tried.clone());
+                let mut evidence = crate::ActionEvidence::new(rung, ActionEffect::Refused)
+                    .with_delivery(crate::DeliveryDisposition::NotDelivered)
+                    .with_recovery(reason.clone())
+                    .with_tried(tried.clone());
                 evidence.escalation = None;
                 let mut result = ActionResult::error(format!("refused: {reason}"));
                 result.evidence = Some(evidence.clone());
@@ -495,7 +493,7 @@ impl ComputerSession {
             if let (Some(hub), Some(seq)) = (self.perception_hub(), tree_seq) {
                 if hub.changed_after(seq) {
                     let fresh_read_seq = hub.current_seq();
-                    let fresh = crate::computer::budget::within(
+                    let fresh = crate::budget::within(
                         &budget,
                         "the pre-dispatch tree reread",
                         self.adapter.read_ui_tree(None),
@@ -512,7 +510,7 @@ impl ComputerSession {
                                 .as_deref()
                                 .map(scan_sensitive)
                                 .unwrap_or_default();
-                            sensitive_target = match crate::computer::budget::within(
+                            sensitive_target = match crate::budget::within(
                                 &budget,
                                 "the sensitive-target recheck",
                                 self.target_is_sensitive(
@@ -593,7 +591,7 @@ impl ComputerSession {
                 }
             };
             let mut result = result;
-            if let Err(e) = crate::computer::budget::within(
+            if let Err(e) = crate::budget::within(
                 &budget,
                 "recording the result's coordinate space",
                 self.note_space_from_result(&result),
@@ -602,7 +600,7 @@ impl ComputerSession {
             {
                 tracing::debug!("result coordinate-space note skipped: {e}");
             }
-            if let Err(e) = crate::computer::budget::within(
+            if let Err(e) = crate::budget::within(
                 &budget,
                 "noting where the pointer came to rest",
                 self.note_pointer_rest(&action, &result),
@@ -624,9 +622,10 @@ impl ComputerSession {
                     );
                 }
             }
-            let mut driver_evidence = result.evidence.clone().unwrap_or_else(|| {
-                crate::computer::ActionEvidence::new(rung, ActionEffect::Unverifiable)
-            });
+            let mut driver_evidence = result
+                .evidence
+                .clone()
+                .unwrap_or_else(|| crate::ActionEvidence::new(rung, ActionEffect::Unverifiable));
             driver_evidence.tried = tried.clone();
             result.evidence = Some(driver_evidence.clone());
 
@@ -735,13 +734,11 @@ impl ComputerSession {
         // a refusal: the same request will be refused the same way, so the
         // model needs to change something, not retry.
         if let Some(recovery) = refusal_recovery(&error) {
-            let mut evidence = crate::computer::ActionEvidence::new(
-                attempted.unwrap_or(Rung::Pixel),
-                ActionEffect::Refused,
-            )
-            .with_delivery(crate::computer::DeliveryDisposition::NotDelivered)
-            .with_recovery(recovery.to_string())
-            .with_tried(tried);
+            let mut evidence =
+                crate::ActionEvidence::new(attempted.unwrap_or(Rung::Pixel), ActionEffect::Refused)
+                    .with_delivery(crate::DeliveryDisposition::NotDelivered)
+                    .with_recovery(recovery.to_string())
+                    .with_tried(tried);
             evidence.escalation = None;
             let message = format!("refused: {error} — {recovery}");
             let mut result = ActionResult::error(message);
@@ -778,12 +775,10 @@ impl ComputerSession {
         // The evidence still travels — which rungs were tried, which was
         // last — because "nothing worked" without "what was tried" is what
         // makes a failure unactionable.
-        let mut evidence = crate::computer::ActionEvidence::new(
-            attempted.unwrap_or(Rung::Pixel),
-            ActionEffect::Refused,
-        )
-        .with_delivery(crate::computer::DeliveryDisposition::NotDelivered)
-        .with_tried(tried);
+        let mut evidence =
+            crate::ActionEvidence::new(attempted.unwrap_or(Rung::Pixel), ActionEffect::Refused)
+                .with_delivery(crate::DeliveryDisposition::NotDelivered)
+                .with_tried(tried);
         evidence.escalation = None;
         Err(ComputerError::NoRung {
             error: error.to_string(),

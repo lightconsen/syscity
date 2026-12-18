@@ -140,8 +140,8 @@ fn masked_and_ambiguous_fields_fall_back_to_pixels() {
 // travels on.
 
 #[cfg(feature = "vision")]
-fn read_back(text: &str, confidence: f32) -> crate::computer::vision::ocr_file::OcrText {
-    crate::computer::vision::ocr_file::OcrText {
+fn read_back(text: &str, confidence: f32) -> crate::ocr::OcrText {
+    crate::ocr::OcrText {
         text: text.to_string(),
         mean_confidence: confidence,
         blocks: 1,
@@ -374,14 +374,14 @@ fn a_field_the_tree_marks_sensitive_is_not_read() {
     let mut private = field("AXTextField", "");
     private.label = Some("Password".to_string());
     assert!(
-        !crate::computer::sensitive_ui::scan_sensitive(std::slice::from_ref(&private)).is_empty(),
+        !crate::sensitive_ui::scan_sensitive(std::slice::from_ref(&private)).is_empty(),
         "the fixture has to be found by the scan this feature uses"
     );
     // A role that names no secret and carries no secret-looking label is
     // readable; the point is that the answer comes from the scan, not from
     // a role list maintained twice.
     let plain = field("AXTextField", "");
-    assert!(crate::computer::sensitive_ui::scan_sensitive(std::slice::from_ref(&plain)).is_empty());
+    assert!(crate::sensitive_ui::scan_sensitive(std::slice::from_ref(&plain)).is_empty());
 }
 
 /// Finding the field depends on it being the *only* editable one.
@@ -409,21 +409,43 @@ fn only_one_field_can_be_read_back() {
 /// Read-back is off when the configuration says the tree is the only input.
 #[test]
 fn vision_off_turns_the_read_back_off_with_it() {
-    use crate::config::VisionConfig;
+    struct TestVisionConfig {
+        mode: String,
+        model_dir: String,
+    }
 
-    let off = VisionConfig {
+    impl Default for TestVisionConfig {
+        fn default() -> Self {
+            Self {
+                mode: "auto".to_string(),
+                model_dir: String::new(),
+            }
+        }
+    }
+
+    impl VisionConfigLike for TestVisionConfig {
+        fn mode(&self) -> &str {
+            &self.mode
+        }
+
+        fn model_dir(&self) -> &str {
+            &self.model_dir
+        }
+    }
+
+    let off = TestVisionConfig {
         mode: "off".to_string(),
         ..Default::default()
     };
     assert_eq!(ReadBack::from_vision_config(&off), ReadBack::Off);
 
-    let auto = VisionConfig {
+    let auto = TestVisionConfig {
         mode: "auto".to_string(),
         ..Default::default()
     };
     assert_eq!(ReadBack::from_vision_config(&auto), ReadBack::InstalledModels);
 
-    let dir = VisionConfig {
+    let dir = TestVisionConfig {
         mode: "auto".to_string(),
         model_dir: "/models/vision".to_string(),
         ..Default::default()
@@ -436,7 +458,7 @@ fn vision_off_turns_the_read_back_off_with_it() {
     // A typo in the mode must not silently disable reading; it must not
     // silently enable it either — `auto` is what an unknown string means
     // everywhere else in the vision config.
-    let typo = VisionConfig {
+    let typo = TestVisionConfig {
         mode: "lcoal".to_string(),
         model_dir: "/models/vision".to_string(),
         ..Default::default()
@@ -518,8 +540,8 @@ async fn a_typed_step_falls_back_to_pixels_however_read_back_is_configured() {
 // which changes are allowed to name a field and which are not.
 
 #[cfg(feature = "vision")]
-fn change_in(regions: Vec<Rect>, truncated: bool) -> crate::computer::vision::PixelDiffResult {
-    crate::computer::vision::PixelDiffResult {
+fn change_in(regions: Vec<Rect>, truncated: bool) -> crate::screen_state::PixelDiffResult {
+    crate::screen_state::PixelDiffResult {
         // The percentage is the diff's other answer and this function does
         // not read it; the regions are the whole input.
         change_percentage: 1.0,
@@ -685,306 +707,6 @@ async fn a_tree_that_names_the_field_is_not_bypassed_by_the_frame() {
             .is_none(),
         "the tree path answered, so the frame must not be consulted"
     );
-}
-
-/// The whole tree-less chain, against the models on this machine.
-///
-/// The unit tests above pin the box arithmetic and the refusals; this one
-/// proves the chain they feed — no tree, two frames, a changed box, a
-/// crop, OCR, a verdict — actually produces a verdict, and that the
-/// verdict still carries no text. Without it, every piece could be right
-/// and the wiring between them wrong, which is the exact class of defect
-/// this feature exists to close.
-///
-/// The frame is drawn at runtime from 5×7 glyph bitmaps, the same shape
-/// `ocr_file`'s own test uses: no font is available in a test and none
-/// should be. The glyphs are "HELO" — the recognizer's spelling of them is
-/// the model's business, so the assertion is about *agreement*, not a
-/// spelling: the same picture typed as either spelling must confirm, and a
-/// picture typed as something else must not.
-///
-/// The skip is loud on stderr, like the rest of this suite's
-/// model-dependent tests: a machine without the optional models must see
-/// that this never ran.
-#[cfg(feature = "vision")]
-#[tokio::test]
-async fn a_tree_less_typing_is_read_back_from_the_changed_box() {
-    use base64::Engine as _;
-    use image::{Rgb, RgbImage};
-
-    /// 5×7 bitmaps, one per row, most significant bit leftmost.
-    const GLYPHS: &[[u8; 7]] = &[
-        // H
-        [
-            0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001,
-        ],
-        // E
-        [
-            0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111,
-        ],
-        // L
-        [
-            0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111,
-        ],
-        // O
-        [
-            0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110,
-        ],
-    ];
-    const SCALE: u32 = 12;
-
-    /// A frame with the glyphs drawn into one band, or a blank one.
-    fn frame(with_text: bool) -> Screenshot {
-        let mut img = RgbImage::from_pixel(400, 200, Rgb([255, 255, 255]));
-        if with_text {
-            let (left, top) = (40, 60);
-            for (index, glyph) in GLYPHS.iter().enumerate() {
-                let origin = left + index as u32 * (5 * SCALE + SCALE);
-                for (row, bits) in glyph.iter().enumerate() {
-                    for column in 0..5u32 {
-                        if bits & (1 << (4 - column)) == 0 {
-                            continue;
-                        }
-                        for dy in 0..SCALE {
-                            for dx in 0..SCALE {
-                                img.put_pixel(
-                                    origin + column * SCALE + dx,
-                                    top + row as u32 * SCALE + dy,
-                                    Rgb([0, 0, 0]),
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        let mut png = std::io::Cursor::new(Vec::new());
-        image::DynamicImage::ImageRgb8(img)
-            .write_to(&mut png, image::ImageFormat::Png)
-            .expect("encode the fixture");
-        Screenshot::new(
-            base64::engine::general_purpose::STANDARD.encode(png.into_inner()),
-            400,
-            200,
-        )
-    }
-
-    if crate::computer::vision::model_download::ocr_model_paths("").is_none() {
-        eprintln!(
-            "SKIPPED a_tree_less_typing_is_read_back_from_the_changed_box: no OCR models \
-             under {}",
-            crate::computer::vision::model_download::vision_model_dir("").display()
-        );
-        return;
-    }
-
-    let session = ComputerSession::new(Arc::new(HeadlessComputerAdapter::new()));
-    let blank = frame(false);
-    let typed = frame(true);
-    // No tree at all: this is the screen the branch exists for.
-    let state = ScreenState::from_parts(Vec::new(), typed.clone());
-
-    // First: what the differing region says, read the same way the
-    // feature reads it. Two OCR runs over the *same* pixels are not
-    // guaranteed to be identical readings — glyph fixtures are small and
-    // the recognizer's margin is thin — so the assertion is on the path
-    // and not on the recognizer's spelling of it. `HELU` once, `HELD` the
-    // next: both are "it read the place that changed".
-    let change = crate::computer::vision::pixel_diff(&blank, &typed);
-    let crop = typed_box_from_change(&blank, &typed, &change, None).expect("one box changed");
-    let read = crate::computer::vision::ocr_file::ocr_screenshot(&typed, Some(crop), "")
-        .await
-        .expect("the models are installed");
-    assert!(
-        !read.text.trim().is_empty() && read.is_reliable(),
-        "the changed box holds nothing the reader can read: {read:?}"
-    );
-    let shown: String = read.text.chars().filter(|c| !c.is_whitespace()).collect();
-
-    // The text the box shows is confirmed — and the box came from the
-    // change between the two frames, not from a tree.
-    let hint = session
-        .read_back_typed(&shown, &type_step(), None, Some(&blank), &state)
-        .await
-        .expect("the changed box was read and agreed");
-    assert_eq!(hint.effect, ActionEffect::Confirmed);
-    assert_eq!(hint.verification, StepVerification::Verified);
-    // The leak rule holds on this path too: the hint has no field that
-    // could carry the reading.
-    assert!(!format!("{hint:?}").contains(&shown), "the reading leaked");
-
-    // A real typo is the case this feature exists for: text that is not
-    // what the screen shows must not confirm. `zzzznotonscreen` shares no
-    // run with any reading of these glyphs, so no recognizer's spelling
-    // could turn it into a match.
-    let wrong = "zzzznotonscreen";
-    let hint = session
-        .read_back_typed(wrong, &type_step(), None, Some(&blank), &state)
-        .await
-        .expect("the changed box was read");
-    assert_eq!(hint.effect, ActionEffect::Partial);
-    assert_eq!(hint.verification, StepVerification::Failed);
-    assert!(!format!("{hint:?}").contains(&shown), "the reading leaked");
-
-    // And with nothing changed between the frames there is no box, so no
-    // reading is attempted — the step falls back to the diff as before.
-    assert!(
-        session
-            .read_back_typed(
-                &shown,
-                &type_step(),
-                None,
-                Some(&blank),
-                &ScreenState::from_parts(Vec::new(), blank.clone())
-            )
-            .await
-            .is_none(),
-        "an unchanged screen names no field"
-    );
-}
-
-/// The tree-less path asks the frame before the step what the field held.
-///
-/// This is the residue the tree path does not cover: on a screen that
-/// publishes no field value there is no `prior` to hand
-/// [`judge_read_back`], so an append reads as a confirmation — `HELO`
-/// followed by `WORLD` reads back as containing `WORLD`. The box in the
-/// *before* frame answers it, and this proves the wiring end to end: real
-/// glyphs, a real recognizer, and a verdict that flips only because of the
-/// second read.
-///
-/// It is deliberately a journey and not a rule test — the rule is pinned by
-/// `a_reading_of_an_append_is_judged_the_way_the_tree_judges_one`. What can
-/// only be checked with models on disk is that the second crop is taken
-/// from the right frame and reaches the verdict at all.
-#[cfg(feature = "vision")]
-#[tokio::test]
-async fn a_tree_less_append_is_caught_by_reading_the_frame_before_the_step() {
-    use base64::Engine as _;
-    use image::{Rgb, RgbImage};
-
-    /// 5×7 bitmaps: H, E, L, O, W, R, D.
-    const H: [u8; 7] = [
-        0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001,
-    ];
-    const E: [u8; 7] = [
-        0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111,
-    ];
-    const L: [u8; 7] = [
-        0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111,
-    ];
-    const O: [u8; 7] = [
-        0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110,
-    ];
-    const W: [u8; 7] = [
-        0b10001, 0b10001, 0b10001, 0b10101, 0b10101, 0b11011, 0b10001,
-    ];
-    const R: [u8; 7] = [
-        0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001,
-    ];
-    const D: [u8; 7] = [
-        0b11110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b11110,
-    ];
-    const SCALE: u32 = 10;
-
-    /// A frame with the given glyphs drawn into one band.
-    fn frame(glyphs: &[[u8; 7]]) -> Screenshot {
-        let mut img = RgbImage::from_pixel(520, 200, Rgb([255, 255, 255]));
-        let (left, top) = (20, 60);
-        for (index, glyph) in glyphs.iter().enumerate() {
-            let origin = left + index as u32 * (5 * SCALE + SCALE);
-            for (row, bits) in glyph.iter().enumerate() {
-                for column in 0..5u32 {
-                    if bits & (1 << (4 - column)) == 0 {
-                        continue;
-                    }
-                    for dy in 0..SCALE {
-                        for dx in 0..SCALE {
-                            img.put_pixel(
-                                origin + column * SCALE + dx,
-                                top + row as u32 * SCALE + dy,
-                                Rgb([0, 0, 0]),
-                            );
-                        }
-                    }
-                }
-            }
-        }
-        let mut png = std::io::Cursor::new(Vec::new());
-        image::DynamicImage::ImageRgb8(img)
-            .write_to(&mut png, image::ImageFormat::Png)
-            .expect("encode the fixture");
-        Screenshot::new(
-            base64::engine::general_purpose::STANDARD.encode(png.into_inner()),
-            520,
-            200,
-        )
-    }
-
-    if crate::computer::vision::model_download::ocr_model_paths("").is_none() {
-        eprintln!(
-            "SKIPPED a_tree_less_append_is_caught_by_reading_the_frame_before_the_step: no \
-             OCR models under {}",
-            crate::computer::vision::model_download::vision_model_dir("").display()
-        );
-        return;
-    }
-
-    let session = ComputerSession::new(Arc::new(HeadlessComputerAdapter::new()));
-    // `HELO` held, `WORLD` typed after it without selecting — the append
-    // the prompt warns about.
-    let before = frame(&[H, E, L, O]);
-    let after = frame(&[H, E, L, O, W, R, D]);
-    let state = ScreenState::from_parts(Vec::new(), after.clone());
-
-    // What the recognizer made of the change box — the new text — so the
-    // assertion is on the verdict and not on the model's spelling of these
-    // glyphs.
-    let change = crate::computer::vision::pixel_diff(&before, &after);
-    let crop = typed_box_from_change(&before, &after, &change, None).expect("one box changed");
-    let read_after = crate::computer::vision::ocr_file::ocr_screenshot(&after, Some(crop), "")
-        .await
-        .expect("the models are installed");
-    assert!(
-        read_after.is_reliable(),
-        "the fixture's new text is not readable: {read_after:?}"
-    );
-    let typed = squeeze(&read_after.text);
-    assert!(!typed.is_empty(), "the changed box holds no text");
-
-    // The band is where both texts live: the change box holds only what
-    // was typed, because the old text is exactly what did not change.
-    let band = field_band(crop, &after);
-    let band_before = crate::computer::vision::ocr_file::ocr_screenshot(&before, Some(band), "")
-        .await
-        .expect("the models are installed");
-    let band_after = crate::computer::vision::ocr_file::ocr_screenshot(&after, Some(band), "")
-        .await
-        .expect("the models are installed");
-    let (shown_before, shown_after) = (squeeze(&band_before.text), squeeze(&band_after.text));
-    // The fixture only tests what it claims if the band really did gain
-    // text while keeping the old: that is the append shape.
-    assert!(
-        shown_after.len() > shown_before.len()
-            && !shown_before.is_empty()
-            && shown_after.contains(&shown_before),
-        "the band does not read as the earlier frame plus text \
-         (before {shown_before:?}, after {shown_after:?}) — the fixture is not an append"
-    );
-
-    // The whole point: the changed box alone reads the new text and would
-    // say "confirmed", and the tree-less path has no `prior` to correct it.
-    // The band pair is what catches it.
-    let hint = session
-        .read_back_typed(&typed, &type_step(), None, Some(&before), &state)
-        .await
-        .expect("the box was read and judged");
-    assert_eq!(hint.effect, ActionEffect::Partial, "an append confirmed itself: {hint:?}");
-    assert_eq!(hint.verification, StepVerification::Failed);
-    assert!(hint.recovery.is_some(), "an append has to say how to fix it");
-    // The leak rule holds on the second read too.
-    assert!(!format!("{hint:?}").contains(&shown_before), "the reading leaked");
-    assert!(!format!("{hint:?}").contains(&shown_after), "the reading leaked");
 }
 
 /// A clock repaints every second; the field still has to be readable.

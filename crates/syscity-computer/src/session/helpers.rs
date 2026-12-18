@@ -7,15 +7,12 @@ use super::*;
 ///
 /// The whole action is passed because `SetValue` carries text: the gate only
 /// asks *which* action a rung would send, never *what* it writes.
-pub(super) fn ax_action_for(
-    target: &ClickTarget,
-    action: &DesktopAction,
-) -> crate::computer::AxAction {
+pub(super) fn ax_action_for(target: &ClickTarget, action: &DesktopAction) -> crate::AxAction {
     match (target, action) {
         (_, DesktopAction::Type { target: Some(_), .. }) => {
-            crate::computer::AxAction::SetValue { value: String::new() }
+            crate::AxAction::SetValue { value: String::new() }
         }
-        _ => crate::computer::AxAction::Press,
+        _ => crate::AxAction::Press,
     }
 }
 
@@ -318,7 +315,7 @@ pub(super) fn masks(field: &UiElement) -> bool {
 pub(super) fn typed_box_from_change(
     before: &Screenshot,
     after: &Screenshot,
-    change: &crate::computer::vision::PixelDiffResult,
+    change: &crate::screen_state::PixelDiffResult,
     aim: Option<Rect>,
 ) -> Option<Rect> {
     /// How far past a changed box the reading looks, in image pixels.
@@ -497,7 +494,7 @@ pub(super) fn squeeze(text: &str) -> String {
 /// that reads back cleanly. That is two decodes on a path that already paid
 /// for one, and it buys the only answer the screen can give.
 #[cfg(feature = "vision")]
-pub(super) fn needs_prior(read: &crate::computer::vision::ocr_file::OcrText, typed: &str) -> bool {
+pub(super) fn needs_prior(read: &crate::ocr::OcrText, typed: &str) -> bool {
     if read.text.trim().is_empty() || !read.is_reliable() {
         return false;
     }
@@ -534,7 +531,7 @@ pub(super) fn needs_prior(read: &crate::computer::vision::ocr_file::OcrText, typ
 #[cfg(feature = "vision")]
 pub(crate) fn judge_read_back(
     typed: &str,
-    read: &crate::computer::vision::ocr_file::OcrText,
+    read: &crate::ocr::OcrText,
     prior: Option<&str>,
 ) -> Option<EffectHint> {
     if read.text.trim().is_empty() || !read.is_reliable() {

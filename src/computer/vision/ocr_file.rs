@@ -21,7 +21,38 @@ use std::sync::OnceLock;
 
 use super::model_download::OcrPreset;
 use super::ocr_rapid::RapidOcr;
-use crate::computer::types::Screenshot;
+use crate::computer::types::{Rect, Screenshot};
+pub use crate::computer::{OcrText, ReadBackOcr};
+
+/// Root OCR-backed implementation of the driver crate's [`ReadBackOcr`] seam.
+#[derive(Debug)]
+pub struct RootReadBackOcr;
+
+#[async_trait::async_trait]
+impl ReadBackOcr for RootReadBackOcr {
+    fn preset_key(&self) -> &'static str {
+        super::model_download::configured_preset().key()
+    }
+
+    fn models_installed(&self, model_dir: &str) -> bool {
+        super::model_download::ocr_model_paths_for(
+            model_dir,
+            super::model_download::configured_preset(),
+        )
+        .is_some()
+    }
+
+    async fn read(
+        &self,
+        shot: &Screenshot,
+        crop: Option<Rect>,
+        model_dir: &str,
+    ) -> std::result::Result<OcrText, String> {
+        ocr_screenshot(shot, crop, model_dir)
+            .await
+            .map_err(|err| err.to_string())
+    }
+}
 
 /// Lazily initialized, process-wide OCR engine, tagged with the preset that
 /// trained it.
@@ -102,43 +133,6 @@ fn sort_reading_order(blocks: &mut [crate::computer::vision::TextBlock]) {
         .min()
         .unwrap_or(1) as f32;
     blocks.sort_by_key(|b| ((b.bounds.y as f32 / row_height).round() as i32, b.bounds.x));
-}
-
-/// Text read from an image, with the quality signal a caller needs to decide
-/// how much to trust it.
-#[derive(Debug, Clone, PartialEq)]
-pub struct OcrText {
-    /// Recognized text, one detected block per line, in reading order.
-    pub text: String,
-    /// Mean per-block confidence (0.0 when nothing was detected).
-    pub mean_confidence: f32,
-    /// Number of text blocks that went into `text`.
-    pub blocks: usize,
-}
-
-impl OcrText {
-    /// Whether the recognition is solid enough to rely on. Below this the
-    /// text is often fragments of the right characters in the wrong order —
-    /// useful as a hint, dangerous as evidence.
-    pub fn is_reliable(&self) -> bool {
-        self.mean_confidence >= 0.75
-    }
-
-    /// The reading of an image whose detector found no text at all.
-    ///
-    /// Distinct from an error: a photo of a landscape and an empty text field
-    /// both read as nothing, and both are answers. [`is_reliable`] is false for
-    /// it, so a caller comparing text will treat it as "could not answer"
-    /// rather than as "the field is empty".
-    ///
-    /// [`is_reliable`]: OcrText::is_reliable
-    pub(crate) fn nothing_found() -> Self {
-        Self {
-            text: String::new(),
-            mean_confidence: 0.0,
-            blocks: 0,
-        }
-    }
 }
 
 /// Read the text in an image file, in reading order.

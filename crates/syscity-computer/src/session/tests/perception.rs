@@ -1,7 +1,7 @@
 //! Push-perception settle and the seq-bound safety gate.
 
 use super::*;
-use crate::computer::perception::{PerceptionConfig, PerceptionHub};
+use crate::perception::{PerceptionConfig, PerceptionHub};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 fn password_tree() -> Vec<UiElement> {
@@ -34,12 +34,12 @@ fn password_tree() -> Vec<UiElement> {
 
 fn password_target() -> ActionTarget {
     ActionTarget {
-        point: Some(crate::computer::Point::new(100, 52)),
-        element: Some(crate::computer::element_index::ResolvedElement {
+        point: Some(crate::Point::new(100, 52)),
+        element: Some(crate::element_index::ResolvedElement {
             id: "pw".to_string(),
             role: "password_field".to_string(),
             label: Some("Password".to_string()),
-            center: Some(crate::computer::Point::new(100, 52)),
+            center: Some(crate::Point::new(100, 52)),
             bounds: Some(Rect::new(20, 40, 200, 24)),
             path: vec![0, 0],
             actions: None,
@@ -68,7 +68,7 @@ impl HubPaintingAdapter {
 
 #[async_trait::async_trait]
 impl ComputerAdapter for HubPaintingAdapter {
-    async fn screenshot(&self, _region: Option<Rect>) -> crate::computer::Result<Screenshot> {
+    async fn screenshot(&self, _region: Option<Rect>) -> crate::Result<Screenshot> {
         let frame = if self.painted.load(Ordering::SeqCst) {
             "after"
         } else {
@@ -77,37 +77,32 @@ impl ComputerAdapter for HubPaintingAdapter {
         Ok(Screenshot::test_frame(frame))
     }
 
-    async fn screenshot_fresh(&self, _region: Option<Rect>) -> crate::computer::Result<Screenshot> {
+    async fn screenshot_fresh(&self, _region: Option<Rect>) -> crate::Result<Screenshot> {
         self.fresh_calls.fetch_add(1, Ordering::SeqCst);
         Err(ComputerError::ToolFailed(
             "polling must not run when the perception hub settles the step".to_string(),
         ))
     }
 
-    async fn read_ui_tree(&self, _app: Option<&str>) -> crate::computer::Result<Vec<UiElement>> {
+    async fn read_ui_tree(&self, _app: Option<&str>) -> crate::Result<Vec<UiElement>> {
         Ok(Vec::new())
     }
 
-    async fn execute(&self, action: DesktopAction) -> crate::computer::Result<ActionResult> {
+    async fn execute(&self, action: DesktopAction) -> crate::Result<ActionResult> {
         if matches!(action, DesktopAction::Click { .. }) {
             self.painted.store(true, Ordering::SeqCst);
         }
         Ok(ActionResult::success("clicked"))
     }
 
-    async fn wait_for(
-        &self,
-        _condition: WaitCondition,
-        _timeout: Duration,
-    ) -> crate::computer::Result<bool> {
+    async fn wait_for(&self, _condition: WaitCondition, _timeout: Duration) -> crate::Result<bool> {
         Ok(true)
     }
 
-    async fn display_geometry(&self) -> crate::computer::Result<crate::computer::DisplayGeometry> {
-        Ok(crate::computer::DisplayGeometry::new(vec![crate::computer::DisplayInfo::new(
-            0, 0, 100, 100,
-        )
-        .primary()]))
+    async fn display_geometry(&self) -> crate::Result<crate::DisplayGeometry> {
+        Ok(crate::DisplayGeometry::new(vec![
+            crate::DisplayInfo::new(0, 0, 100, 100).primary()
+        ]))
     }
 }
 
@@ -155,7 +150,7 @@ async fn an_attached_hub_settles_a_step_event_driven() {
 
     let outcome = session
         .execute(DesktopAction::Click {
-            target: ClickTarget::Coordinate(crate::computer::Point::new(10, 10)),
+            target: ClickTarget::Coordinate(crate::Point::new(10, 10)),
             button: MouseButton::Left,
         })
         .await
@@ -185,15 +180,15 @@ struct ChangingTreeAdapter {
 
 #[async_trait::async_trait]
 impl ComputerAdapter for ChangingTreeAdapter {
-    async fn screenshot(&self, _region: Option<Rect>) -> crate::computer::Result<Screenshot> {
+    async fn screenshot(&self, _region: Option<Rect>) -> crate::Result<Screenshot> {
         Ok(Screenshot::test_frame("stable-tree"))
     }
 
-    async fn read_ui_tree(&self, _app: Option<&str>) -> crate::computer::Result<Vec<UiElement>> {
+    async fn read_ui_tree(&self, _app: Option<&str>) -> crate::Result<Vec<UiElement>> {
         Ok(password_tree())
     }
 
-    async fn resolve_target(&self, target: &ClickTarget) -> crate::computer::Result<ActionTarget> {
+    async fn resolve_target(&self, target: &ClickTarget) -> crate::Result<ActionTarget> {
         let n = self.resolves.fetch_add(1, Ordering::SeqCst);
         let frame = if n % 2 == 0 { "before" } else { "after" };
         self.hub.publish_screenshot(Screenshot::test_frame(frame));
@@ -204,24 +199,19 @@ impl ComputerAdapter for ChangingTreeAdapter {
         Ok(resolved)
     }
 
-    async fn execute(&self, _action: DesktopAction) -> crate::computer::Result<ActionResult> {
+    async fn execute(&self, _action: DesktopAction) -> crate::Result<ActionResult> {
         self.dispatches.fetch_add(1, Ordering::SeqCst);
         Ok(ActionResult::success("clicked"))
     }
 
-    async fn wait_for(
-        &self,
-        _condition: WaitCondition,
-        _timeout: Duration,
-    ) -> crate::computer::Result<bool> {
+    async fn wait_for(&self, _condition: WaitCondition, _timeout: Duration) -> crate::Result<bool> {
         Ok(true)
     }
 
-    async fn display_geometry(&self) -> crate::computer::Result<crate::computer::DisplayGeometry> {
-        Ok(crate::computer::DisplayGeometry::new(vec![crate::computer::DisplayInfo::new(
-            0, 0, 100, 100,
-        )
-        .primary()]))
+    async fn display_geometry(&self) -> crate::Result<crate::DisplayGeometry> {
+        Ok(crate::DisplayGeometry::new(vec![
+            crate::DisplayInfo::new(0, 0, 100, 100).primary()
+        ]))
     }
 }
 
@@ -268,10 +258,7 @@ async fn the_safety_gate_refuses_an_action_whose_tree_kept_changing() {
         "the refusal explains the stale tree: {}",
         outcome.result.message
     );
-    assert_eq!(
-        outcome.evidence.as_ref().map(|e| e.effect),
-        Some(crate::computer::ActionEffect::Refused)
-    );
+    assert_eq!(outcome.evidence.as_ref().map(|e| e.effect), Some(crate::ActionEffect::Refused));
 }
 
 /// A stable tree whose target is a sensitive control is refused before
@@ -285,21 +272,15 @@ async fn a_stable_sensitive_target_is_refused_unless_confirmed() {
 
     #[async_trait::async_trait]
     impl ComputerAdapter for StableSensitiveAdapter {
-        async fn screenshot(&self, _region: Option<Rect>) -> crate::computer::Result<Screenshot> {
+        async fn screenshot(&self, _region: Option<Rect>) -> crate::Result<Screenshot> {
             Ok(Screenshot::test_frame("stable-sensitive"))
         }
 
-        async fn read_ui_tree(
-            &self,
-            _app: Option<&str>,
-        ) -> crate::computer::Result<Vec<UiElement>> {
+        async fn read_ui_tree(&self, _app: Option<&str>) -> crate::Result<Vec<UiElement>> {
             Ok(password_tree())
         }
 
-        async fn resolve_target(
-            &self,
-            target: &ClickTarget,
-        ) -> crate::computer::Result<ActionTarget> {
+        async fn resolve_target(&self, target: &ClickTarget) -> crate::Result<ActionTarget> {
             let mut resolved = password_target();
             if let ClickTarget::Coordinate(point) = target {
                 resolved.point = Some(*point);
@@ -307,7 +288,7 @@ async fn a_stable_sensitive_target_is_refused_unless_confirmed() {
             Ok(resolved)
         }
 
-        async fn execute(&self, _action: DesktopAction) -> crate::computer::Result<ActionResult> {
+        async fn execute(&self, _action: DesktopAction) -> crate::Result<ActionResult> {
             self.dispatches.fetch_add(1, Ordering::SeqCst);
             Ok(ActionResult::success("clicked"))
         }
@@ -316,17 +297,14 @@ async fn a_stable_sensitive_target_is_refused_unless_confirmed() {
             &self,
             _condition: WaitCondition,
             _timeout: Duration,
-        ) -> crate::computer::Result<bool> {
+        ) -> crate::Result<bool> {
             Ok(true)
         }
 
-        async fn display_geometry(
-            &self,
-        ) -> crate::computer::Result<crate::computer::DisplayGeometry> {
-            Ok(crate::computer::DisplayGeometry::new(vec![crate::computer::DisplayInfo::new(
-                0, 0, 100, 100,
-            )
-            .primary()]))
+        async fn display_geometry(&self) -> crate::Result<crate::DisplayGeometry> {
+            Ok(crate::DisplayGeometry::new(vec![
+                crate::DisplayInfo::new(0, 0, 100, 100).primary()
+            ]))
         }
     }
 
@@ -360,10 +338,7 @@ async fn a_stable_sensitive_target_is_refused_unless_confirmed() {
         0,
         "a sensitive target is refused without explicit confirmation"
     );
-    assert_eq!(
-        outcome.evidence.as_ref().map(|e| e.effect),
-        Some(crate::computer::ActionEffect::Refused)
-    );
+    assert_eq!(outcome.evidence.as_ref().map(|e| e.effect), Some(crate::ActionEffect::Refused));
     assert!(outcome.result.message.contains("sensitive"), "{}", outcome.result.message);
 }
 
@@ -377,21 +352,15 @@ async fn a_confirmed_sensitive_target_is_dispatched() {
 
     #[async_trait::async_trait]
     impl ComputerAdapter for StableSensitiveAdapter {
-        async fn screenshot(&self, _region: Option<Rect>) -> crate::computer::Result<Screenshot> {
+        async fn screenshot(&self, _region: Option<Rect>) -> crate::Result<Screenshot> {
             Ok(Screenshot::test_frame("stable-sensitive-confirmed"))
         }
 
-        async fn read_ui_tree(
-            &self,
-            _app: Option<&str>,
-        ) -> crate::computer::Result<Vec<UiElement>> {
+        async fn read_ui_tree(&self, _app: Option<&str>) -> crate::Result<Vec<UiElement>> {
             Ok(password_tree())
         }
 
-        async fn resolve_target(
-            &self,
-            target: &ClickTarget,
-        ) -> crate::computer::Result<ActionTarget> {
+        async fn resolve_target(&self, target: &ClickTarget) -> crate::Result<ActionTarget> {
             let mut resolved = password_target();
             if let ClickTarget::Coordinate(point) = target {
                 resolved.point = Some(*point);
@@ -399,7 +368,7 @@ async fn a_confirmed_sensitive_target_is_dispatched() {
             Ok(resolved)
         }
 
-        async fn execute(&self, _action: DesktopAction) -> crate::computer::Result<ActionResult> {
+        async fn execute(&self, _action: DesktopAction) -> crate::Result<ActionResult> {
             self.dispatches.fetch_add(1, Ordering::SeqCst);
             Ok(ActionResult::success("clicked"))
         }
@@ -408,17 +377,14 @@ async fn a_confirmed_sensitive_target_is_dispatched() {
             &self,
             _condition: WaitCondition,
             _timeout: Duration,
-        ) -> crate::computer::Result<bool> {
+        ) -> crate::Result<bool> {
             Ok(true)
         }
 
-        async fn display_geometry(
-            &self,
-        ) -> crate::computer::Result<crate::computer::DisplayGeometry> {
-            Ok(crate::computer::DisplayGeometry::new(vec![crate::computer::DisplayInfo::new(
-                0, 0, 100, 100,
-            )
-            .primary()]))
+        async fn display_geometry(&self) -> crate::Result<crate::DisplayGeometry> {
+            Ok(crate::DisplayGeometry::new(vec![
+                crate::DisplayInfo::new(0, 0, 100, 100).primary()
+            ]))
         }
     }
 

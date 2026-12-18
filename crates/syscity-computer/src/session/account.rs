@@ -31,10 +31,9 @@ impl ComputerSession {
         snapshots_taken: usize,
         budget: &StepBudget,
     ) -> StepOutcome {
-        let mut evidence =
-            crate::computer::ActionEvidence::new(Rung::AxAction, ActionEffect::Refused)
-                .with_delivery(crate::computer::DeliveryDisposition::NotDelivered)
-                .with_recovery(recovery.to_string());
+        let mut evidence = crate::ActionEvidence::new(Rung::AxAction, ActionEffect::Refused)
+            .with_delivery(crate::DeliveryDisposition::NotDelivered)
+            .with_recovery(recovery.to_string());
         evidence.escalation = None;
         let mut result = ActionResult::error(format!("refused: {reason} — {recovery}"));
         // Carry the refusal's evidence on the result too: StepRecord and the
@@ -148,8 +147,8 @@ impl ComputerSession {
 /// effect to a confirmed one.
 pub fn score_evidence(
     verification: StepVerification,
-    driver: Option<&crate::computer::ActionEvidence>,
-) -> crate::computer::ActionEvidence {
+    driver: Option<&crate::ActionEvidence>,
+) -> crate::ActionEvidence {
     let rung = driver.map(|d| d.rung).unwrap_or(Rung::Pixel);
     let tried = driver.map(|d| d.tried.clone()).unwrap_or_default();
     let driver_effect = driver.map(|d| d.effect);
@@ -185,20 +184,20 @@ pub fn score_evidence(
     // The delivery disposition follows the final effect: an effect that was
     // observed is a delivery that was verified, whatever the driver thought.
     let delivery = match effect {
-        ActionEffect::Confirmed => crate::computer::DeliveryDisposition::DeliveredVerified,
-        ActionEffect::Refused => crate::computer::DeliveryDisposition::NotDelivered,
+        ActionEffect::Confirmed => crate::DeliveryDisposition::DeliveredVerified,
+        ActionEffect::Refused => crate::DeliveryDisposition::NotDelivered,
         ActionEffect::SuspectedNoop | ActionEffect::Partial => {
-            if driver_delivery == crate::computer::DeliveryDisposition::NotDelivered {
-                crate::computer::DeliveryDisposition::NotDelivered
+            if driver_delivery == crate::DeliveryDisposition::NotDelivered {
+                crate::DeliveryDisposition::NotDelivered
             } else {
-                crate::computer::DeliveryDisposition::DeliveredUnverified
+                crate::DeliveryDisposition::DeliveredUnverified
             }
         }
         ActionEffect::Unverifiable => {
             if verification == StepVerification::Unverifiable
                 && driver_effect == Some(ActionEffect::Confirmed)
             {
-                crate::computer::DeliveryDisposition::DeliveredUnverified
+                crate::DeliveryDisposition::DeliveredUnverified
             } else {
                 driver_delivery
             }
@@ -220,7 +219,7 @@ pub fn score_evidence(
         (ActionEffect::Unverifiable, _) => None,
     };
 
-    crate::computer::ActionEvidence {
+    crate::ActionEvidence {
         rung,
         effect,
         delivery,

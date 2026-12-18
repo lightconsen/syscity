@@ -1,14 +1,15 @@
 //! Rollback manager — create snapshots before risky operations and restore
 //! them on failure.
 //!
-//! Used by [`VerificationEngine`](super::verification::VerificationEngine) and
-//! [`GoalPlanner`](crate::planner) to make multi-step workflows safe.
+//! Used by session auto-rollback and undo to make multi-step workflows safe.
 
 use std::path::{Path, PathBuf};
 
-// Bare `warn!` is only used by the desktop snapshot backends (btrfs /
-// Windows System Restore blocks); other platforms use `tracing::warn!`.
-#[cfg(desktop_os)]
+use crate::ComputerError;
+
+// Bare `warn!` is only used by the macOS/Linux snapshot restore blocks;
+// other paths use `tracing::warn!`.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use tracing::warn;
 
 /// A single snapshot of some system state.
@@ -66,12 +67,8 @@ impl RollbackManager {
     pub fn new() -> crate::Result<Self> {
         let backup_dir =
             std::env::temp_dir().join(format!("syscity-rollback-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&backup_dir).map_err(|e| {
-            crate::error::SyscityError::ExternalService {
-                source: "Failed to create rollback backup directory".to_string(),
-                cause: Some(Box::new(e)),
-            }
-        })?;
+        std::fs::create_dir_all(&backup_dir)
+            .map_err(|e| with_cause("Failed to create rollback backup directory".to_string(), e))?;
         Ok(Self {
             snapshots: Vec::new(),
             backup_dir,
@@ -123,12 +120,9 @@ impl RollbackManager {
             "bak"
         ));
 
-        tokio::fs::copy(path, &backup_path).await.map_err(|e| {
-            crate::error::SyscityError::ExternalService {
-                source: format!("Failed to snapshot file '{}'", path.display()),
-                cause: Some(Box::new(e)),
-            }
-        })?;
+        tokio::fs::copy(path, &backup_path)
+            .await
+            .map_err(|e| with_cause(format!("Failed to snapshot file '{}'", path.display()), e))?;
 
         let snap = Snapshot::FileBackup {
             original_path: path.to_path_buf(),
@@ -143,7 +137,7 @@ impl RollbackManager {
     /// The directory is recursively copied into the backup directory.
     pub async fn snapshot_directory(&mut self, path: &Path) -> crate::Result<&Snapshot> {
         if !tokio::fs::try_exists(path).await.unwrap_or(false) {
-            return Err(crate::error::SyscityError::Validation(format!(
+            return Err(ComputerError::Other(format!(
                 "Cannot snapshot non-existent directory '{}'",
                 path.display()
             )));
@@ -158,10 +152,7 @@ impl RollbackManager {
         ));
 
         copy_dir_recursive(path, &backup_path).await.map_err(|e| {
-            crate::error::SyscityError::ExternalService {
-                source: format!("Failed to snapshot directory '{}'", path.display()),
-                cause: Some(Box::new(e)),
-            }
+            with_cause(format!("Failed to snapshot directory '{}'", path.display()), e)
         })?;
 
         let snap = Snapshot::DirectoryBackup {
@@ -210,7 +201,7 @@ impl RollbackManager {
     #[cfg(target_os = "linux")]
     pub async fn snapshot_btrfs(&mut self, subvolume: &Path) -> crate::Result<&Snapshot> {
         if !tokio::fs::try_exists(subvolume).await.unwrap_or(false) {
-            return Err(crate::error::SyscityError::Validation(format!(
+            return Err(ComputerError::Other(format!(
                 "Cannot snapshot non-existent Btrfs subvolume '{}'",
                 subvolume.display()
             )));
@@ -235,18 +226,17 @@ impl RollbackManager {
             ])
             .output()
             .await
-            .map_err(|e| crate::error::SyscityError::ExternalService {
-                source: format!("Failed to create Btrfs snapshot for '{}'", subvolume.display()),
-                cause: Some(Box::new(e)),
+            .map_err(|e| {
+                with_cause(
+                    format!("Failed to create Btrfs snapshot for '{}'", subvolume.display()),
+                    e,
+                )
             })?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             tracing::warn!("btrfs snapshot failed: {}", stderr);
-            return Err(crate::error::SyscityError::ExternalService {
-                source: format!("Btrfs snapshot failed: {}", stderr),
-                cause: None,
-            });
+            return Err(ComputerError::Other(format!("Btrfs snapshot failed: {}", stderr)));
         }
 
         tracing::info!(
@@ -285,18 +275,14 @@ Checkpoint-Computer -Description $description -RestorePointType 'MODIFY_SETTINGS
             ])
             .output()
             .await
-            .map_err(|e| crate::error::SyscityError::ExternalService {
-                source: "Failed to create Windows System Restore point".to_string(),
-                cause: Some(Box::new(e)),
+            .map_err(|e| {
+                with_cause("Failed to create Windows System Restore point".to_string(), e)
             })?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             tracing::warn!("Windows System Restore failed: {}", stderr);
-            return Err(crate::error::SyscityError::ExternalService {
-                source: format!("System Restore failed: {}", stderr),
-                cause: None,
-            });
+            return Err(ComputerError::Other(format!("System Restore failed: {}", stderr)));
         }
 
         tracing::info!("Windows System Restore point created: {}", description);
@@ -326,10 +312,10 @@ Checkpoint-Computer -Description $description -RestorePointType 'MODIFY_SETTINGS
         if errors.is_empty() {
             Ok(())
         } else {
-            Err(crate::error::SyscityError::ExternalService {
-                source: format!("Rollback partially failed: {}", errors.join("; ")),
-                cause: None,
-            })
+            Err(ComputerError::Other(format!(
+                "Rollback partially failed: {}",
+                errors.join("; ")
+            )))
         }
     }
 
@@ -341,22 +327,24 @@ Checkpoint-Computer -Description $description -RestorePointType 'MODIFY_SETTINGS
                     // Backup exists → restore it
                     tokio::fs::copy(backup_path, original_path)
                         .await
-                        .map_err(|e| crate::error::SyscityError::ExternalService {
-                            source: format!("Failed to restore file '{}'", original_path.display()),
-                            cause: Some(Box::new(e)),
+                        .map_err(|e| {
+                            with_cause(
+                                format!("Failed to restore file '{}'", original_path.display()),
+                                e,
+                            )
                         })?;
                 } else {
                     // Backup is a marker for "didn't exist before" → delete
                     // the file if it now exists.
                     if tokio::fs::try_exists(original_path).await.unwrap_or(false) {
                         tokio::fs::remove_file(original_path).await.map_err(|e| {
-                            crate::error::SyscityError::ExternalService {
-                                source: format!(
+                            with_cause(
+                                format!(
                                     "Failed to remove created file '{}'",
                                     original_path.display()
                                 ),
-                                cause: Some(Box::new(e)),
-                            }
+                                e,
+                            )
                         })?;
                     }
                 }
@@ -366,22 +354,23 @@ Checkpoint-Computer -Description $description -RestorePointType 'MODIFY_SETTINGS
                 if tokio::fs::try_exists(original_path).await.unwrap_or(false) {
                     tokio::fs::remove_dir_all(original_path)
                         .await
-                        .map_err(|e| crate::error::SyscityError::ExternalService {
-                            source: format!(
-                                "Failed to remove modified directory '{}'",
-                                original_path.display()
-                            ),
-                            cause: Some(Box::new(e)),
+                        .map_err(|e| {
+                            with_cause(
+                                format!(
+                                    "Failed to remove modified directory '{}'",
+                                    original_path.display()
+                                ),
+                                e,
+                            )
                         })?;
                 }
                 copy_dir_recursive(backup_path, original_path)
                     .await
-                    .map_err(|e| crate::error::SyscityError::ExternalService {
-                        source: format!(
-                            "Failed to restore directory '{}'",
-                            original_path.display()
-                        ),
-                        cause: Some(Box::new(e)),
+                    .map_err(|e| {
+                        with_cause(
+                            format!("Failed to restore directory '{}'", original_path.display()),
+                            e,
+                        )
                     })?;
             }
             #[cfg(target_os = "macos")]
@@ -457,10 +446,10 @@ Checkpoint-Computer -Description $description -RestorePointType 'MODIFY_SETTINGS
         if errors.is_empty() {
             Ok(())
         } else {
-            Err(crate::error::SyscityError::ExternalService {
-                source: format!("Rollback partially failed: {}", errors.join("; ")),
-                cause: None,
-            })
+            Err(ComputerError::Other(format!(
+                "Rollback partially failed: {}",
+                errors.join("; ")
+            )))
         }
     }
 
@@ -510,12 +499,14 @@ Checkpoint-Computer -Description $description -RestorePointType 'MODIFY_SETTINGS
         {
             tokio::fs::remove_dir_all(&self.backup_dir)
                 .await
-                .map_err(|e| crate::error::SyscityError::ExternalService {
-                    source: format!(
-                        "Failed to clean up backup directory '{}'",
-                        self.backup_dir.display()
-                    ),
-                    cause: Some(Box::new(e)),
+                .map_err(|e| {
+                    with_cause(
+                        format!(
+                            "Failed to clean up backup directory '{}'",
+                            self.backup_dir.display()
+                        ),
+                        e,
+                    )
                 })?;
         }
         Ok(())
@@ -533,6 +524,10 @@ Checkpoint-Computer -Description $description -RestorePointType 'MODIFY_SETTINGS
 }
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
+
+fn with_cause(context: impl std::fmt::Display, cause: impl std::fmt::Display) -> ComputerError {
+    ComputerError::Other(format!("{context}: {cause}"))
+}
 
 fn snapshot_desc(snapshot: &Snapshot) -> String {
     match snapshot {

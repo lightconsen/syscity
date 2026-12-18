@@ -1,7 +1,7 @@
 //! Computer session — the perceive → act → verify step, shared by the
 //! production `computer` tool and the [`ComputerUseLoop`] orchestrator.
 //!
-//! [`ComputerUseLoop`]: crate::computer::use_loop::ComputerUseLoop
+//! [`ComputerUseLoop`]: crate::use_loop::ComputerUseLoop
 //!
 //! The loop used to be the only place where three-state verification,
 //! consecutive-failure accounting, auto-rollback and reflection lived, and
@@ -27,19 +27,19 @@ use std::time::Duration;
 
 use tokio::sync::Mutex;
 
-use crate::computer::budget::StepBudget;
-use crate::computer::display::CoordinateSpace;
-use crate::computer::element_index::SnapshotCache;
-use crate::computer::page::{PageAction, PageActor, PageTarget};
-use crate::computer::reflection::{FailureAnalysis, ReflectionEngine};
-use crate::computer::rollback::RollbackManager;
-use crate::computer::sensitive_ui::{scan_sensitive, SensitiveUiFinding};
-use crate::computer::use_loop::StepVerification;
-use crate::computer::verification::{VerificationConfig, VerificationCriteria, VerificationEngine};
-use crate::computer::vision::{
+use crate::budget::StepBudget;
+use crate::display::CoordinateSpace;
+use crate::element_index::SnapshotCache;
+use crate::page::{PageAction, PageActor, PageTarget};
+use crate::reflection::{FailureAnalysis, ReflectionEngine};
+use crate::rollback::RollbackManager;
+use crate::screen_state::{
     action_changes_geometry, is_screen_mutating_action, pixel_diff, ScreenDiff, ScreenState,
 };
-use crate::computer::{
+use crate::sensitive_ui::{scan_sensitive, SensitiveUiFinding};
+use crate::use_loop::StepVerification;
+use crate::verification::{VerificationConfig, VerificationCriteria, VerificationEngine};
+use crate::{
     ActionEffect, ActionResult, ActionTarget, ClickTarget, ComputerAdapter, ComputerError,
     DeliveryMode, DesktopAction, Escalation, Rect, Rung, Screenshot, UiElement,
 };
@@ -62,13 +62,16 @@ pub use account::score_evidence;
 // exist with the `vision` feature; a bare re-export of a gated item is an
 // unresolved import in a `--no-default-features` build (the Windows cross
 // check), so the gate has to be restated here.
+pub use crate::ocr::{OcrText, ReadBackOcr};
 #[cfg(feature = "vision")]
 pub(crate) use helpers::judge_read_back;
 pub(crate) use helpers::{typed_value_hint, EffectHint};
 pub use types::render_notes;
 #[cfg(feature = "vision")]
 pub use types::READ_BACK_TIMEOUT;
-pub use types::{PinnedNote, ReadBack, SessionConfig, SettleConfig, StepOutcome, StepTiming};
+pub use types::{
+    PinnedNote, ReadBack, SessionConfig, SettleConfig, StepOutcome, StepTiming, VisionConfigLike,
+};
 
 // The shared free helpers are used from several submodules; one
 // re-export keeps each of them a plain `use super::*` away.
@@ -78,7 +81,7 @@ pub(super) use helpers::*;
 /// the point the action would land on.
 struct OcclusionRefusal {
     result: ActionResult,
-    evidence: crate::computer::ActionEvidence,
+    evidence: crate::ActionEvidence,
 }
 
 /// Mutable per-session state.
@@ -133,7 +136,7 @@ pub struct ComputerSession {
     /// Push-based perception hub, when one is attached. `None` keeps the
     /// original polling settle path; attached, `settle_and_capture` waits on
     /// the frame stream instead.
-    perception: std::sync::RwLock<Option<Arc<crate::computer::perception::PerceptionHub>>>,
+    perception: std::sync::RwLock<Option<Arc<crate::perception::PerceptionHub>>>,
 }
 
 /// A page actor and the conversation whose tab it may act on.

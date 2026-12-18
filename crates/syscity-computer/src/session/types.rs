@@ -80,7 +80,7 @@ pub struct StepOutcome {
     pub action: DesktopAction,
     pub result: ActionResult,
     pub verification: StepVerification,
-    pub evidence: Option<crate::computer::ActionEvidence>,
+    pub evidence: Option<crate::ActionEvidence>,
     /// Post-action screen state, when one was captured.
     pub state_after: Option<ScreenState>,
     /// Pre-action capture, when the action mutates the screen.
@@ -88,7 +88,7 @@ pub struct StepOutcome {
     /// The session takes this baseline for its own diff; it is handed back
     /// because a replayed timeline needs the frame the decision was made
     /// against, and once the step is over only the caller can keep it.
-    pub screenshot_before: Option<crate::computer::Screenshot>,
+    pub screenshot_before: Option<crate::Screenshot>,
     /// Pre/post comparison, when both sides were captured.
     pub diff: Option<ScreenDiff>,
     /// Sensitive UI found in the tree before the action.
@@ -178,6 +178,15 @@ pub enum ReadBack {
     ModelDir(String),
 }
 
+/// The `[computer.vision]` settings read-back needs, kept as a trait so the
+/// driver crate does not depend on the root configuration types.
+pub trait VisionConfigLike {
+    /// Configured vision mode (`off`, `auto`, ...).
+    fn mode(&self) -> &str;
+    /// Configured local model directory, possibly empty.
+    fn model_dir(&self) -> &str;
+}
+
 impl ReadBack {
     /// What `[computer.vision]` says about reading a field back.
     ///
@@ -186,11 +195,11 @@ impl ReadBack {
     /// exactly the input it meant. Every other mode leaves the decision to
     /// whether the models are on the machine, which is a `stat` per step and
     /// never a download.
-    pub fn from_vision_config(config: &crate::config::VisionConfig) -> Self {
-        if config.mode.trim().eq_ignore_ascii_case("off") {
+    pub fn from_vision_config<C: VisionConfigLike + ?Sized>(config: &C) -> Self {
+        if config.mode().trim().eq_ignore_ascii_case("off") {
             return Self::Off;
         }
-        match config.model_dir.trim() {
+        match config.model_dir().trim() {
             "" => Self::InstalledModels,
             dir => Self::ModelDir(dir.to_string()),
         }
@@ -238,7 +247,7 @@ pub struct SessionConfig {
     /// Shared, not copied, so a `config.set` that tightens the list reaches a
     /// session that was built before it. An empty list is no boundary, which is
     /// the default.
-    pub allow_apps: crate::computer::app_scope::AppAllowlist,
+    pub allow_apps: crate::app_scope::AppAllowlist,
     /// Whether a step may act on a control the sensitive-UI scan flagged
     /// (password/payment/destructive form). Off by default: such an action
     /// is refused before dispatch unless the caller explicitly confirms it.
@@ -257,6 +266,11 @@ pub struct SessionConfig {
     /// The conversation this session acts for, which an inherited grant is
     /// checked against. Empty outside a conversation.
     pub conversation_id: String,
+    /// OCR backend for reading a typed value back off the screen.
+    ///
+    /// `None` disables read-back even when `read_back` names installed models;
+    /// the embedding application supplies its engine here.
+    pub read_back_ocr: Option<Arc<dyn crate::ocr::ReadBackOcr>>,
 }
 
 impl Default for SessionConfig {
@@ -270,10 +284,11 @@ impl Default for SessionConfig {
             read_back: ReadBack::InstalledModels,
             delivery: DeliveryMode::Foreground,
             step_budget: None,
-            allow_apps: crate::computer::app_scope::AppAllowlist::default(),
+            allow_apps: crate::app_scope::AppAllowlist::default(),
             allow_sensitive_targets: false,
             approved_by: String::new(),
             conversation_id: String::new(),
+            read_back_ocr: None,
         }
     }
 }

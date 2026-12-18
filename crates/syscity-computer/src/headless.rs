@@ -16,8 +16,8 @@ use std::time::Duration;
 
 use tracing::warn;
 
-use crate::computer::screenshot_encoder::maybe_encode_screenshot;
-use crate::computer::{
+use crate::screenshot_encoder::maybe_encode_screenshot;
+use crate::{
     ActionResult, ClickTarget, ComputerAdapter, ComputerError, DesktopAction, MouseButton, Rect,
     Result, Screenshot, ScrollDirection, UiElement, WaitCondition,
 };
@@ -155,10 +155,10 @@ impl VirtualDisplay for XvfbDisplay {
             Ok(output) if output.status.success() => {
                 let bytes = output.stdout;
                 // Write to workspace files dir and apply ScreenshotEncoder
-                let screenshot_dir = crate::dirs::workspace_data_dir().join("files");
+                let screenshot_dir = crate::paths::workspace_data_dir().join("files");
                 let _ = tokio::fs::create_dir_all(&screenshot_dir).await;
                 let temp_path =
-                    screenshot_dir.join(format!("xvfb_{}.png", crate::utils::ms_timestamp()));
+                    screenshot_dir.join(format!("xvfb_{}.png", crate::paths::ms_timestamp()));
                 if let Err(e) = tokio::fs::write(&temp_path, &bytes).await {
                     tracing::warn!("Failed to write temp file '{}': {}", temp_path.display(), e);
                 }
@@ -243,7 +243,7 @@ impl VirtualDisplay for XvfbDisplay {
 
         let bytes = convert_output.stdout;
         // Write to workspace files dir and apply ScreenshotEncoder
-        let screenshot_dir = crate::dirs::workspace_data_dir().join("files");
+        let screenshot_dir = crate::paths::workspace_data_dir().join("files");
         let _ = tokio::fs::create_dir_all(&screenshot_dir).await;
         let temp_path = screenshot_dir.join(format!("syscity_xvfb_{}.png", uuid::Uuid::new_v4()));
         if let Err(e) = tokio::fs::write(&temp_path, &bytes).await {
@@ -368,11 +368,11 @@ impl ComputerAdapter for HeadlessComputerAdapter {
         }
     }
 
-    async fn display_geometry(&self) -> Result<crate::computer::display::DisplayGeometry> {
+    async fn display_geometry(&self) -> Result<crate::display::DisplayGeometry> {
         // A virtual framebuffer is not this process's own display, and its
         // size is not exposed here. Reporting the host's monitors would be a
         // confident lie; unknown keeps pixel→point conversion refused.
-        Ok(crate::computer::display::DisplayGeometry::default())
+        Ok(crate::display::DisplayGeometry::default())
     }
 
     async fn read_ui_tree(&self, _app: Option<&str>) -> Result<Vec<UiElement>> {
@@ -445,7 +445,7 @@ impl ComputerAdapter for HeadlessComputerAdapter {
                 let display = self.display().ok_or_else(|| ComputerError::NoDisplay)?;
                 let key_str = keys
                     .iter()
-                    .map(|k| crate::computer::evdev_key_name(k))
+                    .map(|k| crate::evdev_key_name(k))
                     .collect::<Vec<_>>()
                     .join("+");
                 let output = tokio::process::Command::new("xdotool")
@@ -647,7 +647,7 @@ impl ComputerAdapter for HeadlessComputerAdapter {
             }
             DesktopAction::GetSystemStatus => {
                 let status = tokio::task::spawn_blocking(|| {
-                    let mut monitor = crate::computer::system::SystemMonitor::new();
+                    let mut monitor = crate::system::SystemMonitor::new();
                     monitor.get_status()
                 })
                 .await
@@ -657,7 +657,7 @@ impl ComputerAdapter for HeadlessComputerAdapter {
             }
             DesktopAction::ListProcesses { filter, limit } => {
                 let procs = tokio::task::spawn_blocking(move || {
-                    let mut monitor = crate::computer::system::SystemMonitor::new();
+                    let mut monitor = crate::system::SystemMonitor::new();
                     monitor.list_processes(filter.as_deref(), limit)
                 })
                 .await
@@ -667,7 +667,7 @@ impl ComputerAdapter for HeadlessComputerAdapter {
             }
             DesktopAction::KillProcess { pid, name, force } => {
                 let killed_pid = tokio::task::spawn_blocking(move || {
-                    let mut monitor = crate::computer::system::SystemMonitor::new();
+                    let mut monitor = crate::system::SystemMonitor::new();
                     monitor.kill_process(pid, name.as_deref(), force)
                 })
                 .await
@@ -676,7 +676,7 @@ impl ComputerAdapter for HeadlessComputerAdapter {
             }
             DesktopAction::RestartProcess { pid, name, force } => {
                 let new_pid = tokio::task::spawn_blocking(move || {
-                    let mut monitor = crate::computer::system::SystemMonitor::new();
+                    let mut monitor = crate::system::SystemMonitor::new();
                     monitor.restart_process(pid, name.as_deref(), force)
                 })
                 .await
@@ -685,7 +685,7 @@ impl ComputerAdapter for HeadlessComputerAdapter {
             }
             DesktopAction::SetProcessPriority { pid, name, priority } => {
                 let updated_pid = tokio::task::spawn_blocking(move || {
-                    let mut monitor = crate::computer::system::SystemMonitor::new();
+                    let mut monitor = crate::system::SystemMonitor::new();
                     monitor.set_process_priority(pid, name.as_deref(), priority)
                 })
                 .await
@@ -710,12 +710,12 @@ impl ComputerAdapter for HeadlessComputerAdapter {
     }
 
     async fn wait_for(&self, condition: WaitCondition, timeout: Duration) -> Result<bool> {
-        crate::computer::platform::common::wait_for_condition(self, &condition, timeout).await
+        crate::wait::wait_for_condition(self, &condition, timeout).await
     }
 }
 
 #[async_trait::async_trait]
-impl crate::computer::platform::common::WaitHost for HeadlessComputerAdapter {
+impl crate::wait::WaitHost for HeadlessComputerAdapter {
     async fn window_title_matches(&self, pattern: &str) -> bool {
         let output = tokio::process::Command::new("xdotool")
             .args(["search", "--name", pattern])

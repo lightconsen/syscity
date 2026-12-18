@@ -96,3 +96,15 @@ pub use syscity_computer::screen_state::{
     DetectedElement, PixelDiffResult, ScreenDiff, ScreenState, TextBlock, TextBlockSer,
     TreeDiffResult,
 };
+
+/// Session read-back OCR backend when the `vision` feature is compiled in.
+pub fn read_back_ocr_backend() -> Option<std::sync::Arc<dyn crate::computer::ReadBackOcr>> {
+    #[cfg(feature = "vision")]
+    {
+        Some(std::sync::Arc::new(ocr_file::RootReadBackOcr))
+    }
+    #[cfg(not(feature = "vision"))]
+    {
+        None
+    }
+}

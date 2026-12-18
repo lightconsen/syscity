@@ -12,7 +12,7 @@
 //! browser side knows how to find that element in the DOM and act on it. The
 //! two meet here so the computer module does not depend on the browser.
 
-use crate::computer::ActionResult;
+use crate::types::ActionResult;
 
 /// What the ladder asks the page to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,7 +60,7 @@ pub trait PageActor: Send + Sync {
         owner: &str,
         target: &PageTarget,
         action: PageAction,
-    ) -> crate::computer::Result<ActionResult>;
+    ) -> crate::Result<ActionResult>;
 }
 
 #[cfg(test)]

@@ -11,6 +11,7 @@ repository = "https://github.com/lightconsen/syscity.git"
 [dependencies]
 async-trait = "0.1"
 base64 = "0.23"
+chrono = "0.4"
 dirs = "7.0"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"], optional = true }
 hex = "0.4"
@@ -19,6 +20,7 @@ regex = "1"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.11"
+sysinfo = "0.40"
 thiserror = "2.0"
 tokio = { version = "1.35", features = ["full"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
@@ -29,3 +31,6 @@ zip = "9"
 [features]
 default = []
 vision = ["dep:image"]
+
+[dev-dependencies]
+tempfile = "3.10"

@@ -1382,6 +1382,7 @@ async fn spawn_play(
                 // that approval.
                 approved_by: "computer.play".to_string(),
                 conversation_id,
+                read_back_ocr: crate::computer::vision::read_back_ocr_backend(),
                 ..Default::default()
             },
         );

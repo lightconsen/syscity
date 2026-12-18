@@ -9,25 +9,48 @@ use std::time::Duration;
 pub use budget::StepBudget;
 pub use display::{CoordinateSpace, DisplayGeometry, DisplayInfo};
 pub use element_index::{ActionTarget, ResolveError, ResolvedElement, SnapshotCache, UiSnapshot};
+pub use headless::{HeadlessComputerAdapter, VirtualDisplay};
+pub use keys::{canonical_key, evdev_key_name};
+pub use ocr::{OcrText, ReadBackOcr};
+pub use page::{PageAction, PageActor, PageTarget};
+pub use perception::{PerceptionConfig, PerceptionHub};
+pub use rollback::{RollbackManager, Snapshot};
 pub use screen_recorder::{
     resolve_or_download_ffmpeg, RecorderConfig, Rect as RecorderRect, ScreenRecorder, StreamSink,
     StreamingEncoder, VideoFrame,
 };
+pub use system::SystemMonitor;
 pub use types::*;
+pub use use_loop::{ComputerUseLoop, LoopConfig, LoopDecision, LoopResult, LoopState, StepRecord};
 pub use verification::{VerificationConfig, VerificationCriteria, VerificationEngine};
 
 pub mod app_scope;
+pub mod approval;
 pub mod budget;
+pub mod control;
+pub mod describe;
 pub mod display;
 pub mod element_index;
+pub mod headless;
+pub mod keys;
+pub mod ocr;
+pub mod page;
+pub mod paths;
+pub mod perception;
+pub mod reflection;
+pub mod rollback;
 pub mod screen_recorder;
 pub mod screen_state;
 pub mod screenshot_encoder;
 pub mod sensitive_ui;
+pub mod session;
+pub mod system;
 pub mod tree_budget;
 pub mod tree_render;
 pub mod types;
+pub mod use_loop;
 pub mod verification;
+pub mod wait;
 pub mod watch;
 pub mod watch_registry;
 

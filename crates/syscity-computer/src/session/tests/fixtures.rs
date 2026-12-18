@@ -13,15 +13,15 @@ pub(super) struct StaleAdapter;
 
 #[async_trait::async_trait]
 impl ComputerAdapter for StaleAdapter {
-    async fn screenshot(&self, _region: Option<Rect>) -> crate::computer::Result<Screenshot> {
+    async fn screenshot(&self, _region: Option<Rect>) -> crate::Result<Screenshot> {
         Ok(Screenshot::new(String::new(), 100, 100))
     }
 
-    async fn read_ui_tree(&self, _app: Option<&str>) -> crate::computer::Result<Vec<UiElement>> {
+    async fn read_ui_tree(&self, _app: Option<&str>) -> crate::Result<Vec<UiElement>> {
         Ok(Vec::new())
     }
 
-    async fn execute(&self, action: DesktopAction) -> crate::computer::Result<ActionResult> {
+    async fn execute(&self, action: DesktopAction) -> crate::Result<ActionResult> {
         match action {
             DesktopAction::Click { target, .. } | DesktopAction::DoubleClick { target, .. } => {
                 Err(ComputerError::StaleElement(format!("{target:?}")))
@@ -30,19 +30,14 @@ impl ComputerAdapter for StaleAdapter {
         }
     }
 
-    async fn wait_for(
-        &self,
-        _condition: WaitCondition,
-        _timeout: Duration,
-    ) -> crate::computer::Result<bool> {
+    async fn wait_for(&self, _condition: WaitCondition, _timeout: Duration) -> crate::Result<bool> {
         Ok(true)
     }
 
-    async fn display_geometry(&self) -> crate::computer::Result<crate::computer::DisplayGeometry> {
-        Ok(crate::computer::DisplayGeometry::new(vec![crate::computer::DisplayInfo::new(
-            0, 0, 100, 100,
-        )
-        .primary()]))
+    async fn display_geometry(&self) -> crate::Result<crate::DisplayGeometry> {
+        Ok(crate::DisplayGeometry::new(vec![
+            crate::DisplayInfo::new(0, 0, 100, 100).primary()
+        ]))
     }
 }
 
@@ -107,25 +102,25 @@ impl LadderAdapter {
 
 #[async_trait::async_trait]
 impl ComputerAdapter for LadderAdapter {
-    async fn screenshot(&self, _region: Option<Rect>) -> crate::computer::Result<Screenshot> {
+    async fn screenshot(&self, _region: Option<Rect>) -> crate::Result<Screenshot> {
         self.pause().await;
         Ok(Screenshot::new(String::new(), 100, 100))
     }
 
-    async fn read_ui_tree(&self, _app: Option<&str>) -> crate::computer::Result<Vec<UiElement>> {
+    async fn read_ui_tree(&self, _app: Option<&str>) -> crate::Result<Vec<UiElement>> {
         self.pause().await;
         Ok(Vec::new())
     }
 
-    async fn resolve_target(&self, target: &ClickTarget) -> crate::computer::Result<ActionTarget> {
+    async fn resolve_target(&self, target: &ClickTarget) -> crate::Result<ActionTarget> {
         let mut resolved = ActionTarget {
-            point: Some(crate::computer::Point::new(10, 20)),
-            element: Some(crate::computer::element_index::ResolvedElement {
+            point: Some(crate::Point::new(10, 20)),
+            element: Some(crate::element_index::ResolvedElement {
                 id: "e1".to_string(),
                 role: self.role.clone(),
                 label: Some("Field".to_string()),
-                center: Some(crate::computer::Point::new(10, 20)),
-                bounds: Some(crate::computer::Rect::new(10, 20, 20, 10)),
+                center: Some(crate::Point::new(10, 20)),
+                bounds: Some(crate::Rect::new(10, 20, 20, 10)),
                 path: vec![0, 0],
                 actions: None,
                 enabled: self.enabled,
@@ -142,13 +137,12 @@ impl ComputerAdapter for LadderAdapter {
     async fn perform_ax_action(
         &self,
         _target: &ActionTarget,
-        action: crate::computer::AxAction,
-    ) -> crate::computer::Result<ActionResult> {
+        action: crate::AxAction,
+    ) -> crate::Result<ActionResult> {
         self.pause().await;
-        let confirmed =
-            || crate::computer::ActionEvidence::new(Rung::AxAction, ActionEffect::Confirmed);
+        let confirmed = || crate::ActionEvidence::new(Rung::AxAction, ActionEffect::Confirmed);
         match action {
-            crate::computer::AxAction::SetValue { value } => {
+            crate::AxAction::SetValue { value } => {
                 self.record(format!("set_value:{value}")).await;
                 if self.set_value_works {
                     Ok(ActionResult::success("value set").with_evidence(confirmed()))
@@ -158,18 +152,18 @@ impl ComputerAdapter for LadderAdapter {
                     ))
                 }
             }
-            crate::computer::AxAction::Press => {
+            crate::AxAction::Press => {
                 self.record("press").await;
                 Ok(ActionResult::success("pressed").with_evidence(confirmed()))
             }
-            crate::computer::AxAction::Focus => {
+            crate::AxAction::Focus => {
                 self.record("focus").await;
                 Ok(ActionResult::success("focused").with_evidence(confirmed()))
             }
         }
     }
 
-    async fn execute(&self, action: DesktopAction) -> crate::computer::Result<ActionResult> {
+    async fn execute(&self, action: DesktopAction) -> crate::Result<ActionResult> {
         self.pause().await;
         match action {
             DesktopAction::Click { target, .. } => {
@@ -201,19 +195,14 @@ impl ComputerAdapter for LadderAdapter {
         }
     }
 
-    async fn wait_for(
-        &self,
-        _condition: WaitCondition,
-        _timeout: Duration,
-    ) -> crate::computer::Result<bool> {
+    async fn wait_for(&self, _condition: WaitCondition, _timeout: Duration) -> crate::Result<bool> {
         Ok(true)
     }
 
-    async fn display_geometry(&self) -> crate::computer::Result<crate::computer::DisplayGeometry> {
-        Ok(crate::computer::DisplayGeometry::new(vec![crate::computer::DisplayInfo::new(
-            0, 0, 100, 100,
-        )
-        .primary()]))
+    async fn display_geometry(&self) -> crate::Result<crate::DisplayGeometry> {
+        Ok(crate::DisplayGeometry::new(vec![
+            crate::DisplayInfo::new(0, 0, 100, 100).primary()
+        ]))
     }
 }
 
@@ -249,8 +238,8 @@ pub(super) fn field(role: &str, value: &str) -> UiElement {
         label: None,
         value: Some(value.to_string()),
         bounds: Some(Rect::new(0, 0, 100, 20)),
-        enabled: crate::computer::Tri::Known(true),
-        focused: crate::computer::Tri::Unknown,
+        enabled: crate::Tri::Known(true),
+        focused: crate::Tri::Unknown,
         actions: None,
         children: Vec::new(),
         children_count: None,
@@ -291,28 +280,28 @@ impl BackgroundAdapter {
 
 #[async_trait::async_trait]
 impl ComputerAdapter for BackgroundAdapter {
-    async fn screenshot(&self, _region: Option<Rect>) -> crate::computer::Result<Screenshot> {
+    async fn screenshot(&self, _region: Option<Rect>) -> crate::Result<Screenshot> {
         Ok(Screenshot::new(String::new(), 100, 100))
     }
 
-    async fn read_ui_tree(&self, _app: Option<&str>) -> crate::computer::Result<Vec<UiElement>> {
+    async fn read_ui_tree(&self, _app: Option<&str>) -> crate::Result<Vec<UiElement>> {
         Ok(Vec::new())
     }
 
-    async fn resolve_target(&self, target: &ClickTarget) -> crate::computer::Result<ActionTarget> {
+    async fn resolve_target(&self, target: &ClickTarget) -> crate::Result<ActionTarget> {
         let mut resolved = ActionTarget {
-            point: Some(crate::computer::Point::new(10, 20)),
-            element: Some(crate::computer::element_index::ResolvedElement {
+            point: Some(crate::Point::new(10, 20)),
+            element: Some(crate::element_index::ResolvedElement {
                 id: "e1".to_string(),
                 role: "AXButton".to_string(),
                 label: Some("Save".to_string()),
-                center: Some(crate::computer::Point::new(10, 20)),
-                bounds: Some(crate::computer::Rect::new(10, 20, 20, 10)),
+                center: Some(crate::Point::new(10, 20)),
+                bounds: Some(crate::Rect::new(10, 20, 20, 10)),
                 // No path: the accessibility rung cannot run, which is
                 // the case background delivery has to answer for.
                 path: Vec::new(),
                 actions: None,
-                enabled: crate::computer::Tri::Known(true),
+                enabled: crate::Tri::Known(true),
             }),
             app: Some("Test".to_string()),
             snapshot: None,
@@ -323,7 +312,7 @@ impl ComputerAdapter for BackgroundAdapter {
         Ok(resolved)
     }
 
-    async fn execute(&self, action: DesktopAction) -> crate::computer::Result<ActionResult> {
+    async fn execute(&self, action: DesktopAction) -> crate::Result<ActionResult> {
         self.record(format!("foreground:{action:?}")).await;
         Ok(ActionResult::success("done in the foreground"))
     }
@@ -336,7 +325,7 @@ impl ComputerAdapter for BackgroundAdapter {
         &self,
         action: &DesktopAction,
         target: Option<&ActionTarget>,
-    ) -> crate::computer::Result<ActionResult> {
+    ) -> crate::Result<ActionResult> {
         if !self.supports {
             return Err(ComputerError::BackgroundInputUnavailable(
                 "nothing can reach this app without the foreground".to_string(),
@@ -348,11 +337,7 @@ impl ComputerAdapter for BackgroundAdapter {
             .with_evidence(ActionEvidence::new(Rung::Pixel, ActionEffect::Confirmed)))
     }
 
-    async fn wait_for(
-        &self,
-        _condition: WaitCondition,
-        _timeout: Duration,
-    ) -> crate::computer::Result<bool> {
+    async fn wait_for(&self, _condition: WaitCondition, _timeout: Duration) -> crate::Result<bool> {
         Ok(true)
     }
 }
@@ -400,7 +385,7 @@ impl LatePaintingAdapter {
 
 #[async_trait::async_trait]
 impl ComputerAdapter for LatePaintingAdapter {
-    async fn screenshot(&self, _region: Option<Rect>) -> crate::computer::Result<Screenshot> {
+    async fn screenshot(&self, _region: Option<Rect>) -> crate::Result<Screenshot> {
         // Distinct base64 per frame, so `pixel_diff` sees the change a
         // real repaint would produce.
         let painted = self.started.elapsed() >= self.paint_after;
@@ -417,27 +402,22 @@ impl ComputerAdapter for LatePaintingAdapter {
         Ok(shot)
     }
 
-    async fn read_ui_tree(&self, _app: Option<&str>) -> crate::computer::Result<Vec<UiElement>> {
+    async fn read_ui_tree(&self, _app: Option<&str>) -> crate::Result<Vec<UiElement>> {
         Ok(Vec::new())
     }
 
-    async fn execute(&self, _action: DesktopAction) -> crate::computer::Result<ActionResult> {
+    async fn execute(&self, _action: DesktopAction) -> crate::Result<ActionResult> {
         Ok(ActionResult::success("clicked"))
     }
 
-    async fn wait_for(
-        &self,
-        _condition: WaitCondition,
-        _timeout: Duration,
-    ) -> crate::computer::Result<bool> {
+    async fn wait_for(&self, _condition: WaitCondition, _timeout: Duration) -> crate::Result<bool> {
         Ok(true)
     }
 
-    async fn display_geometry(&self) -> crate::computer::Result<crate::computer::DisplayGeometry> {
-        Ok(crate::computer::DisplayGeometry::new(vec![crate::computer::DisplayInfo::new(
-            0, 0, 100, 100,
-        )
-        .primary()]))
+    async fn display_geometry(&self) -> crate::Result<crate::DisplayGeometry> {
+        Ok(crate::DisplayGeometry::new(vec![
+            crate::DisplayInfo::new(0, 0, 100, 100).primary()
+        ]))
     }
 }
 
@@ -491,31 +471,26 @@ impl CornerPaintingAdapter {
 #[cfg(feature = "vision")]
 #[async_trait::async_trait]
 impl ComputerAdapter for CornerPaintingAdapter {
-    async fn screenshot(&self, _region: Option<Rect>) -> crate::computer::Result<Screenshot> {
+    async fn screenshot(&self, _region: Option<Rect>) -> crate::Result<Screenshot> {
         Ok(self.frame())
     }
 
-    async fn read_ui_tree(&self, _app: Option<&str>) -> crate::computer::Result<Vec<UiElement>> {
+    async fn read_ui_tree(&self, _app: Option<&str>) -> crate::Result<Vec<UiElement>> {
         Ok(Vec::new())
     }
 
-    async fn execute(&self, _action: DesktopAction) -> crate::computer::Result<ActionResult> {
+    async fn execute(&self, _action: DesktopAction) -> crate::Result<ActionResult> {
         Ok(ActionResult::success("clicked"))
     }
 
-    async fn wait_for(
-        &self,
-        _condition: WaitCondition,
-        _timeout: Duration,
-    ) -> crate::computer::Result<bool> {
+    async fn wait_for(&self, _condition: WaitCondition, _timeout: Duration) -> crate::Result<bool> {
         Ok(true)
     }
 
-    async fn display_geometry(&self) -> crate::computer::Result<crate::computer::DisplayGeometry> {
-        Ok(crate::computer::DisplayGeometry::new(vec![crate::computer::DisplayInfo::new(
-            0, 0, 200, 200,
-        )
-        .primary()]))
+    async fn display_geometry(&self) -> crate::Result<crate::DisplayGeometry> {
+        Ok(crate::DisplayGeometry::new(vec![
+            crate::DisplayInfo::new(0, 0, 200, 200).primary()
+        ]))
     }
 }
 

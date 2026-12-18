@@ -28,7 +28,7 @@ async fn a_repaint_that_lands_after_the_first_polls_is_still_seen() {
 
     let outcome = session
         .execute(DesktopAction::Click {
-            target: ClickTarget::Coordinate(crate::computer::Point::new(10, 10)),
+            target: ClickTarget::Coordinate(crate::Point::new(10, 10)),
             button: MouseButton::Left,
         })
         .await
@@ -73,7 +73,7 @@ async fn a_screen_that_never_repaints_is_still_reported_as_unchanged() {
     let started = std::time::Instant::now();
     let outcome = session
         .execute(DesktopAction::Click {
-            target: ClickTarget::Coordinate(crate::computer::Point::new(10, 10)),
+            target: ClickTarget::Coordinate(crate::Point::new(10, 10)),
             button: MouseButton::Left,
         })
         .await
@@ -100,7 +100,7 @@ async fn a_change_far_from_the_click_does_not_verify_it() {
     let session = corner_session(&adapter);
     let outcome = session
         .execute(DesktopAction::Click {
-            target: ClickTarget::Coordinate(crate::computer::Point::new(10, 10)),
+            target: ClickTarget::Coordinate(crate::Point::new(10, 10)),
             button: MouseButton::Left,
         })
         .await
@@ -142,7 +142,7 @@ async fn a_change_under_the_click_verifies_it() {
     let session = corner_session(&adapter);
     let outcome = session
         .execute(DesktopAction::Click {
-            target: ClickTarget::Coordinate(crate::computer::Point::new(10, 10)),
+            target: ClickTarget::Coordinate(crate::Point::new(10, 10)),
             button: MouseButton::Left,
         })
         .await

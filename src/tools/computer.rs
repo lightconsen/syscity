@@ -152,6 +152,7 @@ impl ComputerTool {
                             delivery,
                             allow_apps: self.allow_apps.as_ref().clone(),
                             read_back: self.read_back.clone(),
+                            read_back_ocr: crate::computer::vision::read_back_ocr_backend(),
                             snapshot_paths: self.snapshot_paths.clone(),
                             // This tool passed the gate before any action was
                             // dispatched, and the adapter drives the screen by

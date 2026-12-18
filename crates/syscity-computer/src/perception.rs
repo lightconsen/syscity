@@ -29,8 +29,8 @@ use std::time::Duration;
 use tokio::sync::watch;
 use tokio::time::Instant;
 
-use crate::computer::types::{Screenshot, UiElement};
-use crate::computer::vision::pixel_diff;
+use crate::screen_state::pixel_diff;
+use crate::types::{Screenshot, UiElement};
 
 /// Default interval between fresh captures when a loop starts a perception hub.
 const DEFAULT_CAPTURE_INTERVAL_MS: u64 = 120;
@@ -361,7 +361,7 @@ impl PerceptionHub {
 /// small guard. Capture errors are logged at debug and not fatal — a transient
 /// failure leaves the hub at its previous frame for the next tick.
 pub async fn capture_loop(
-    adapter: Arc<dyn crate::computer::ComputerAdapter>,
+    adapter: Arc<dyn crate::ComputerAdapter>,
     hub: Arc<PerceptionHub>,
     mut stop: watch::Receiver<bool>,
 ) {

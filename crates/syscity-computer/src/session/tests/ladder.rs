@@ -131,7 +131,7 @@ impl PageActor for FakePage {
         owner: &str,
         target: &PageTarget,
         action: PageAction,
-    ) -> crate::computer::Result<ActionResult> {
+    ) -> crate::Result<ActionResult> {
         self.log
             .lock()
             .await
@@ -173,7 +173,7 @@ async fn a_coordinate_has_no_name_to_ask_the_page_about() {
     let session = ladder_session(&adapter).with_page(FakePage::new(), "conv-1");
     let ladder = session
         .ladder_for(&DesktopAction::Click {
-            target: ClickTarget::Coordinate(crate::computer::Point::new(5, 5)),
+            target: ClickTarget::Coordinate(crate::Point::new(5, 5)),
             button: MouseButton::Left,
         })
         .await;
@@ -197,11 +197,9 @@ async fn a_hover_only_ever_runs_the_pixel_rung() {
             target: ClickTarget::ElementId("e1".to_string()),
         },
         DesktopAction::Hover {
-            target: ClickTarget::Coordinate(crate::computer::Point::new(5, 5)),
+            target: ClickTarget::Coordinate(crate::Point::new(5, 5)),
         },
-        DesktopAction::PointerMove {
-            to: crate::computer::Point::new(5, 5),
-        },
+        DesktopAction::PointerMove { to: crate::Point::new(5, 5) },
     ] {
         let ladder = session.ladder_for(&action).await;
         assert_eq!(ladder, vec![Rung::Pixel], "{action:?} → {ladder:?}");
@@ -285,13 +283,13 @@ async fn a_pointer_gesture_is_not_preceded_by_a_park() {
     for (next, expected) in [
         (
             DesktopAction::PointerMove {
-                to: crate::computer::Point::new(900, 600),
+                to: crate::Point::new(900, 600),
             },
             vec!["pointer_move:900,600".to_string()],
         ),
         (
             DesktopAction::Hover {
-                target: ClickTarget::Coordinate(crate::computer::Point::new(300, 200)),
+                target: ClickTarget::Coordinate(crate::Point::new(300, 200)),
             },
             Vec::<String>::new(),
         ),
@@ -328,7 +326,7 @@ async fn a_click_does_not_pretend_the_pointer_moved_away() {
         .expect("the probe");
     session
         .execute(DesktopAction::Click {
-            target: ClickTarget::Coordinate(crate::computer::Point::new(50, 50)),
+            target: ClickTarget::Coordinate(crate::Point::new(50, 50)),
             button: MouseButton::Left,
         })
         .await
@@ -365,7 +363,7 @@ async fn a_drag_aims_at_the_span_between_its_ends() {
         .record_coordinate_space(CoordinateSpace::new(
             shot.width,
             shot.height,
-            &crate::computer::DisplayGeometry::new(vec![crate::computer::DisplayInfo::new(
+            &crate::DisplayGeometry::new(vec![crate::DisplayInfo::new(
                 0,
                 0,
                 shot.width,
@@ -377,8 +375,8 @@ async fn a_drag_aims_at_the_span_between_its_ends() {
     let drag = session
         .aim_in_image(
             &DesktopAction::Drag {
-                from: ClickTarget::Coordinate(crate::computer::Point::new(100, 100)),
-                to: ClickTarget::Coordinate(crate::computer::Point::new(400, 100)),
+                from: ClickTarget::Coordinate(crate::Point::new(100, 100)),
+                to: ClickTarget::Coordinate(crate::Point::new(400, 100)),
             },
             &shot,
         )
@@ -396,7 +394,7 @@ async fn a_drag_aims_at_the_span_between_its_ends() {
     let click = session
         .aim_in_image(
             &DesktopAction::Click {
-                target: ClickTarget::Coordinate(crate::computer::Point::new(100, 100)),
+                target: ClickTarget::Coordinate(crate::Point::new(100, 100)),
                 button: MouseButton::Left,
             },
             &shot,
@@ -418,8 +416,8 @@ async fn an_aim_without_a_mapping_is_refused() {
     assert!(session
         .aim_in_image(
             &DesktopAction::Drag {
-                from: ClickTarget::Coordinate(crate::computer::Point::new(100, 100)),
-                to: ClickTarget::Coordinate(crate::computer::Point::new(400, 100)),
+                from: ClickTarget::Coordinate(crate::Point::new(100, 100)),
+                to: ClickTarget::Coordinate(crate::Point::new(400, 100)),
             },
             &shot,
         )
@@ -439,8 +437,8 @@ async fn a_scroll_has_no_aim_box() {
     assert!(session
         .aim_in_image(
             &DesktopAction::Scroll {
-                target: ClickTarget::Coordinate(crate::computer::Point::new(100, 100)),
-                direction: crate::computer::ScrollDirection::Down,
+                target: ClickTarget::Coordinate(crate::Point::new(100, 100)),
+                direction: crate::ScrollDirection::Down,
                 amount: 3,
             },
             &shot,
@@ -480,7 +478,7 @@ async fn a_hover_is_unchecked_because_the_cursor_is_in_the_frame() {
     let (outcome, _, _) = session
         .verify_step(
             &DesktopAction::PointerMove {
-                to: crate::computer::Point::new(900, 600),
+                to: crate::Point::new(900, 600),
             },
             &ActionResult::success("moved"),
             None,
@@ -496,15 +494,12 @@ async fn a_hover_is_unchecked_because_the_cursor_is_in_the_frame() {
 /// The pointer is shared by the whole machine, so a probe is input.
 #[test]
 fn a_hover_takes_the_input_lock() {
-    use crate::computer::types::DesktopAction as Action;
+    use crate::types::DesktopAction as Action;
     assert!(Action::Hover {
-        target: ClickTarget::Coordinate(crate::computer::Point::new(1, 1)),
+        target: ClickTarget::Coordinate(crate::Point::new(1, 1)),
     }
     .needs_input_lock());
-    assert!(Action::PointerMove {
-        to: crate::computer::Point::new(1, 1),
-    }
-    .needs_input_lock());
+    assert!(Action::PointerMove { to: crate::Point::new(1, 1) }.needs_input_lock());
 }
 
 #[tokio::test]

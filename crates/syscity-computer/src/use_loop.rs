@@ -17,11 +17,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::computer::perception::{PerceptionConfig, PerceptionHub};
-use crate::computer::session::{ComputerSession, SessionConfig};
-use crate::computer::{
-    ActionResult, ComputerAdapter, DesktopAction, Result, Screenshot, VerificationConfig,
-};
+use crate::perception::{PerceptionConfig, PerceptionHub};
+use crate::session::{ComputerSession, SessionConfig};
+use crate::{ActionResult, ComputerAdapter, DesktopAction, Result, Screenshot, VerificationConfig};
 
 /// Configuration for the Computer Use loop.
 #[derive(Debug, Clone, Copy)]
@@ -35,7 +33,7 @@ pub struct LoopConfig {
     /// Verification configuration (retries, delay, etc.).
     pub verification: VerificationConfig,
     /// Region to screenshot each iteration (`None` = full screen).
-    pub screenshot_region: Option<crate::computer::Rect>,
+    pub screenshot_region: Option<crate::Rect>,
     /// Ask the model provider to stream its decision and act on the first
     /// complete decision, rather than waiting for the whole answer. Off by
     /// default: an A/B switch until streaming is proven on the providers in
@@ -117,7 +115,7 @@ pub struct StepRecord {
     /// one, a step that could not be compared at all, or an action that aimed
     /// nowhere (a key press, a launch). Carrying a box in those cases would
     /// say "elsewhere" about a question nobody answered.
-    pub aim_missed: Option<crate::computer::Rect>,
+    pub aim_missed: Option<crate::Rect>,
 }
 
 /// Current state exposed to the decision maker.
@@ -157,8 +155,8 @@ pub struct LoopState {
     /// it finds lands at an offset that grows with the distance from the
     /// top-left. [`CoordinateSpace::for_region`] is the mapping built from it.
     ///
-    /// [`CoordinateSpace::for_region`]: crate::computer::display::CoordinateSpace::for_region
-    pub capture_region: Option<crate::computer::Rect>,
+    /// [`CoordinateSpace::for_region`]: crate::display::CoordinateSpace::for_region
+    pub capture_region: Option<crate::Rect>,
     /// Mid-run user instructions ("steer") drained from the execution
     /// controller before this decision. Rendered into the decision prompt so
     /// a person can redirect the run without cancelling it.
@@ -242,9 +240,9 @@ pub struct ComputerUseLoop {
     /// Verification / rollback / settle / memory settings, handed to the
     /// session that runs each step.
     session_config: SessionConfig,
-    rollback_manager: Option<Arc<tokio::sync::Mutex<crate::computer::RollbackManager>>>,
+    rollback_manager: Option<Arc<tokio::sync::Mutex<crate::RollbackManager>>>,
     /// Optional execution controller for pause / resume / step / cancel.
-    execution_controller: Option<Arc<crate::acp::ExecutionController>>,
+    execution_controller: Option<Arc<crate::control::ExecutionController>>,
     /// The step engine. Shared with the `computer` tool's code path, so the
     /// loop and the tool cannot drift apart in what "verified" means.
     session: Arc<ComputerSession>,
@@ -324,7 +322,7 @@ impl ComputerUseLoop {
         self.session.attach_perception(hub.clone());
         let adapter = self.adapter.clone();
         let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
-        let handle = tokio::spawn(crate::computer::perception::capture_loop(adapter, hub, stop_rx));
+        let handle = tokio::spawn(crate::perception::capture_loop(adapter, hub, stop_rx));
         Some(CaptureGuard {
             stop: stop_tx,
             handle,
@@ -352,7 +350,7 @@ impl ComputerUseLoop {
     /// Attach an execution controller for pause / resume / step / cancel.
     pub fn with_execution_controller(
         mut self,
-        controller: Arc<crate::acp::ExecutionController>,
+        controller: Arc<crate::control::ExecutionController>,
     ) -> Self {
         self.execution_controller = Some(controller);
         self
@@ -361,7 +359,7 @@ impl ComputerUseLoop {
     /// Attach a rollback manager for auto-rollback and step-by-step undo.
     pub fn with_rollback_manager(
         mut self,
-        manager: Arc<tokio::sync::Mutex<crate::computer::RollbackManager>>,
+        manager: Arc<tokio::sync::Mutex<crate::RollbackManager>>,
     ) -> Self {
         self.rollback_manager = Some(manager);
         self.rebuild_session();
@@ -372,7 +370,7 @@ impl ComputerUseLoop {
     ///
     /// The list is shared, so a config edit reaches a loop that is already
     /// running; this only has to install the handle.
-    pub fn with_allow_apps(mut self, allow_apps: crate::computer::app_scope::AppAllowlist) -> Self {
+    pub fn with_allow_apps(mut self, allow_apps: crate::app_scope::AppAllowlist) -> Self {
         self.session_config.allow_apps = allow_apps;
         self.rebuild_session();
         self
@@ -385,7 +383,7 @@ impl ComputerUseLoop {
     /// verification step's use of the same models, and `mode = "off"` has to
     /// reach both — a deployment that turned vision off must not have a typing
     /// step quietly look at pixels.
-    pub fn with_read_back(mut self, read_back: crate::computer::session::ReadBack) -> Self {
+    pub fn with_read_back(mut self, read_back: crate::session::ReadBack) -> Self {
         self.session_config.read_back = read_back;
         self.rebuild_session();
         self
@@ -489,7 +487,7 @@ impl ComputerUseLoop {
         // describes exactly one capture. Leaving it in place would make the
         // field "the region this and every later capture uses", which is the
         // mode the paragraph above rules out.
-        let mut next_region: Option<crate::computer::Rect> = None;
+        let mut next_region: Option<crate::Rect> = None;
         // Steers are instructions for the rest of the run, not for one look:
         // they stay in the decision prompt across steps and are not dropped
         // when a screen change discards the in-flight decision.
@@ -804,7 +802,7 @@ impl ComputerUseLoop {
         consecutive_failures: &mut usize,
         last_verified: &mut Option<bool>,
         last_error: &mut Option<String>,
-        next_region: &mut Option<crate::computer::Rect>,
+        next_region: &mut Option<crate::Rect>,
         screenshot: &Screenshot,
     ) -> usize {
         // `step` is the loop's counter and only moves once per iteration; a
@@ -898,7 +896,7 @@ impl ComputerUseLoop {
                     refused = outcome
                         .evidence
                         .as_ref()
-                        .is_some_and(|e| e.effect == crate::computer::ActionEffect::Refused);
+                        .is_some_and(|e| e.effect == crate::ActionEffect::Refused);
                     // Read before the outcome is taken apart: the diff is the
                     // only thing that knows where the change happened, and
                     // this record outlives it.
@@ -1033,38 +1031,32 @@ mod tests {
     /// it is invisible from the decision side: the model asks, and whether the
     /// request reached the adapter is a fact only the adapter can report.
     struct RegionRecorder {
-        asked: std::sync::Mutex<Vec<Option<crate::computer::Rect>>>,
+        asked: std::sync::Mutex<Vec<Option<crate::Rect>>>,
     }
 
     #[async_trait::async_trait]
-    impl crate::computer::ComputerAdapter for RegionRecorder {
-        async fn screenshot(
-            &self,
-            region: Option<crate::computer::Rect>,
-        ) -> crate::computer::Result<Screenshot> {
+    impl crate::ComputerAdapter for RegionRecorder {
+        async fn screenshot(&self, region: Option<crate::Rect>) -> crate::Result<Screenshot> {
             self.asked.lock().unwrap().push(region);
             Ok(Screenshot::new(String::new(), 100, 100))
         }
 
-        async fn read_ui_tree(
-            &self,
-            _app: Option<&str>,
-        ) -> crate::computer::Result<Vec<crate::computer::UiElement>> {
+        async fn read_ui_tree(&self, _app: Option<&str>) -> crate::Result<Vec<crate::UiElement>> {
             Ok(Vec::new())
         }
 
         async fn execute(
             &self,
-            _action: crate::computer::DesktopAction,
-        ) -> crate::computer::Result<crate::computer::ActionResult> {
-            Ok(crate::computer::ActionResult::success("ok"))
+            _action: crate::DesktopAction,
+        ) -> crate::Result<crate::ActionResult> {
+            Ok(crate::ActionResult::success("ok"))
         }
 
         async fn wait_for(
             &self,
-            _condition: crate::computer::WaitCondition,
+            _condition: crate::WaitCondition,
             _timeout: std::time::Duration,
-        ) -> crate::computer::Result<bool> {
+        ) -> crate::Result<bool> {
             Ok(true)
         }
     }
@@ -1075,13 +1067,13 @@ mod tests {
     /// said it wanted every later decision made through that rectangle.
     #[tokio::test]
     async fn a_region_request_narrows_exactly_the_next_capture() {
-        use crate::computer::DesktopAction;
+        use crate::DesktopAction;
 
         let adapter = Arc::new(RegionRecorder {
             asked: std::sync::Mutex::new(Vec::new()),
         });
         let loop_ = ComputerUseLoop::new(adapter.clone());
-        let region = crate::computer::Rect::new(100, 50, 300, 200);
+        let region = crate::Rect::new(100, 50, 300, 200);
         let mut step = 0usize;
         let mut seen_regions = Vec::new();
 
@@ -1100,10 +1092,8 @@ mod tests {
                         // two captures the loop has not yet been asked to take
                         // a picture after the close-up was used.
                         2 => Ok(LoopDecision::Action(DesktopAction::Click {
-                            target: crate::computer::ClickTarget::Coordinate(
-                                crate::computer::Point::new(10, 10),
-                            ),
-                            button: crate::computer::MouseButton::Left,
+                            target: crate::ClickTarget::Coordinate(crate::Point::new(10, 10)),
+                            button: crate::MouseButton::Left,
                         })),
                         _ => Ok(LoopDecision::Done {
                             message: "read the close-up".to_string(),
@@ -1142,13 +1132,13 @@ mod tests {
     /// how a model escapes a close-up it no longer wants.
     #[tokio::test]
     async fn a_whole_screen_request_widens_the_next_capture() {
-        use crate::computer::DesktopAction;
+        use crate::DesktopAction;
 
         let adapter = Arc::new(RegionRecorder {
             asked: std::sync::Mutex::new(Vec::new()),
         });
         let loop_ = ComputerUseLoop::new(adapter.clone());
-        let region = crate::computer::Rect::new(0, 0, 50, 50);
+        let region = crate::Rect::new(0, 0, 50, 50);
         let mut step = 0usize;
 
         loop_
@@ -1177,8 +1167,8 @@ mod tests {
     async fn test_execution_controller_cancels_loop() {
         // Verify that attaching an already-cancelled controller aborts the loop
         // immediately with a cancellation message.
-        let adapter = Arc::new(crate::computer::headless::HeadlessComputerAdapter::new());
-        let ctrl = crate::acp::ExecutionController::new();
+        let adapter = Arc::new(crate::headless::HeadlessComputerAdapter::new());
+        let ctrl = crate::control::ExecutionController::new();
         ctrl.cancel().await;
 
         let loop_ = ComputerUseLoop::new(adapter).with_execution_controller(ctrl);
@@ -1204,15 +1194,13 @@ mod tests {
         let file = tmp.path().join("workspace.txt");
         tokio::fs::write(&file, "original").await.unwrap();
 
-        let mgr = Arc::new(tokio::sync::Mutex::new(
-            crate::computer::RollbackManager::with_backup_dir(tmp.path().join("backups")),
-        ));
+        let mgr = Arc::new(tokio::sync::Mutex::new(crate::RollbackManager::with_backup_dir(
+            tmp.path().join("backups"),
+        )));
 
-        let loop_ = ComputerUseLoop::new(Arc::new(
-            crate::computer::headless::HeadlessComputerAdapter::new(),
-        ))
-        .with_rollback_manager(mgr.clone())
-        .with_snapshot_paths(vec![file.to_string_lossy().to_string()]);
+        let loop_ = ComputerUseLoop::new(Arc::new(crate::headless::HeadlessComputerAdapter::new()))
+            .with_rollback_manager(mgr.clone())
+            .with_snapshot_paths(vec![file.to_string_lossy().to_string()]);
 
         // Create real snapshots in the manager (simulating what run() would do).
         {
@@ -1248,9 +1236,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_undo_last_step_no_manager_returns_false() {
-        let loop_ = ComputerUseLoop::new(Arc::new(
-            crate::computer::headless::HeadlessComputerAdapter::new(),
-        ));
+        let loop_ = ComputerUseLoop::new(Arc::new(crate::headless::HeadlessComputerAdapter::new()));
 
         let undone = loop_.undo_last_step().await.unwrap();
         assert!(!undone);
@@ -1261,39 +1247,36 @@ mod tests {
     /// can stop the run instead of planning against a blank frame.
     #[tokio::test]
     async fn a_failed_capture_reaches_the_decision_maker() {
-        use crate::computer::ComputerError;
+        use crate::ComputerError;
 
         /// Every capture fails; nothing else is reachable.
         struct BlindAdapter;
 
         #[async_trait::async_trait]
-        impl crate::computer::ComputerAdapter for BlindAdapter {
-            async fn screenshot(
-                &self,
-                _region: Option<crate::computer::Rect>,
-            ) -> crate::computer::Result<Screenshot> {
+        impl crate::ComputerAdapter for BlindAdapter {
+            async fn screenshot(&self, _region: Option<crate::Rect>) -> crate::Result<Screenshot> {
                 Err(ComputerError::BlankScreen("no desktop session is drawing on it".to_string()))
             }
 
             async fn read_ui_tree(
                 &self,
                 _app: Option<&str>,
-            ) -> crate::computer::Result<Vec<crate::computer::UiElement>> {
+            ) -> crate::Result<Vec<crate::UiElement>> {
                 Ok(Vec::new())
             }
 
             async fn execute(
                 &self,
-                _action: crate::computer::DesktopAction,
-            ) -> crate::computer::Result<crate::computer::ActionResult> {
+                _action: crate::DesktopAction,
+            ) -> crate::Result<crate::ActionResult> {
                 Err(ComputerError::NoDisplay)
             }
 
             async fn wait_for(
                 &self,
-                _condition: crate::computer::WaitCondition,
+                _condition: crate::WaitCondition,
                 _timeout: std::time::Duration,
-            ) -> crate::computer::Result<bool> {
+            ) -> crate::Result<bool> {
                 Ok(true)
             }
         }
@@ -1325,10 +1308,10 @@ mod tests {
 
     #[test]
     fn test_computer_use_loop_builder_methods() {
-        let adapter = Arc::new(crate::computer::headless::HeadlessComputerAdapter::new());
-        let mgr = Arc::new(tokio::sync::Mutex::new(
-            crate::computer::RollbackManager::with_backup_dir(std::env::temp_dir().join("test")),
-        ));
+        let adapter = Arc::new(crate::headless::HeadlessComputerAdapter::new());
+        let mgr = Arc::new(tokio::sync::Mutex::new(crate::RollbackManager::with_backup_dir(
+            std::env::temp_dir().join("test"),
+        )));
 
         let loop_ = ComputerUseLoop::new(adapter)
             .with_rollback_manager(mgr)
@@ -1365,11 +1348,8 @@ mod tests {
         }
 
         #[async_trait::async_trait]
-        impl crate::computer::ComputerAdapter for CornerPainter {
-            async fn screenshot(
-                &self,
-                _region: Option<crate::computer::Rect>,
-            ) -> crate::computer::Result<Screenshot> {
+        impl crate::ComputerAdapter for CornerPainter {
+            async fn screenshot(&self, _region: Option<crate::Rect>) -> crate::Result<Screenshot> {
                 use base64::Engine as _;
                 let mut img = image::RgbImage::new(200, 200);
                 if self.clicked.load(Ordering::SeqCst) {
@@ -1393,33 +1373,27 @@ mod tests {
             async fn read_ui_tree(
                 &self,
                 _app: Option<&str>,
-            ) -> crate::computer::Result<Vec<crate::computer::UiElement>> {
+            ) -> crate::Result<Vec<crate::UiElement>> {
                 Ok(Vec::new())
             }
 
-            async fn execute(
-                &self,
-                _action: DesktopAction,
-            ) -> crate::computer::Result<ActionResult> {
+            async fn execute(&self, _action: DesktopAction) -> crate::Result<ActionResult> {
                 self.clicked.store(true, Ordering::SeqCst);
                 Ok(ActionResult::success("clicked"))
             }
 
             async fn wait_for(
                 &self,
-                _condition: crate::computer::WaitCondition,
+                _condition: crate::WaitCondition,
                 _timeout: std::time::Duration,
-            ) -> crate::computer::Result<bool> {
+            ) -> crate::Result<bool> {
                 Ok(true)
             }
 
-            async fn display_geometry(
-                &self,
-            ) -> crate::computer::Result<crate::computer::DisplayGeometry> {
-                Ok(crate::computer::DisplayGeometry::new(vec![crate::computer::DisplayInfo::new(
-                    0, 0, 200, 200,
-                )
-                .primary()]))
+            async fn display_geometry(&self) -> crate::Result<crate::DisplayGeometry> {
+                Ok(crate::DisplayGeometry::new(vec![
+                    crate::DisplayInfo::new(0, 0, 200, 200).primary()
+                ]))
             }
         }
 
@@ -1438,10 +1412,8 @@ mod tests {
                     return Ok(LoopDecision::Done { message: "stop".to_string() });
                 }
                 Ok(LoopDecision::Action(DesktopAction::Click {
-                    target: crate::computer::types::ClickTarget::Coordinate(
-                        crate::computer::types::Point::new(10, 10),
-                    ),
-                    button: crate::computer::types::MouseButton::Left,
+                    target: crate::types::ClickTarget::Coordinate(crate::types::Point::new(10, 10)),
+                    button: crate::types::MouseButton::Left,
                 }))
             })
             .await
@@ -1452,11 +1424,11 @@ mod tests {
         assert_eq!(record.verification, StepVerification::Unverifiable);
         let target = record.aim_missed.expect("the miss survives to the record");
         assert!(
-            target.overlaps(&crate::computer::Rect::new(10, 10, 1, 1)),
+            target.overlaps(&crate::Rect::new(10, 10, 1, 1)),
             "the box is where the click aimed: {target:?}"
         );
         assert!(
-            !target.overlaps(&crate::computer::Rect::new(150, 150, 32, 32)),
+            !target.overlaps(&crate::Rect::new(150, 150, 32, 32)),
             "and not where the change was: {target:?}"
         );
     }
@@ -1482,11 +1454,8 @@ mod tests {
         }
 
         #[async_trait::async_trait]
-        impl crate::computer::ComputerAdapter for CountingDesktop {
-            async fn screenshot(
-                &self,
-                _region: Option<crate::computer::Rect>,
-            ) -> crate::computer::Result<Screenshot> {
+        impl crate::ComputerAdapter for CountingDesktop {
+            async fn screenshot(&self, _region: Option<crate::Rect>) -> crate::Result<Screenshot> {
                 use base64::Engine as _;
                 self.captures.fetch_add(1, Ordering::SeqCst);
                 self.sequence.lock().unwrap().push("capture".to_string());
@@ -1505,15 +1474,12 @@ mod tests {
             async fn read_ui_tree(
                 &self,
                 _app: Option<&str>,
-            ) -> crate::computer::Result<Vec<crate::computer::UiElement>> {
+            ) -> crate::Result<Vec<crate::UiElement>> {
                 Ok(Vec::new())
             }
 
-            async fn execute(
-                &self,
-                action: DesktopAction,
-            ) -> crate::computer::Result<ActionResult> {
-                let name = crate::computer::driver::describe_action(&action);
+            async fn execute(&self, action: DesktopAction) -> crate::Result<ActionResult> {
+                let name = crate::describe::describe_action(&action);
                 self.actions.lock().unwrap().push(name.clone());
                 self.sequence.lock().unwrap().push(name);
                 Ok(ActionResult::success("done"))
@@ -1521,19 +1487,16 @@ mod tests {
 
             async fn wait_for(
                 &self,
-                _condition: crate::computer::WaitCondition,
+                _condition: crate::WaitCondition,
                 _timeout: std::time::Duration,
-            ) -> crate::computer::Result<bool> {
+            ) -> crate::Result<bool> {
                 Ok(true)
             }
 
-            async fn display_geometry(
-                &self,
-            ) -> crate::computer::Result<crate::computer::DisplayGeometry> {
-                Ok(crate::computer::DisplayGeometry::new(vec![crate::computer::DisplayInfo::new(
-                    0, 0, 64, 64,
-                )
-                .primary()]))
+            async fn display_geometry(&self) -> crate::Result<crate::DisplayGeometry> {
+                Ok(crate::DisplayGeometry::new(vec![
+                    crate::DisplayInfo::new(0, 0, 64, 64).primary()
+                ]))
             }
         }
 
@@ -1559,10 +1522,10 @@ mod tests {
                     }
                     Ok(LoopDecision::Batch(vec![
                         DesktopAction::Click {
-                            target: crate::computer::types::ClickTarget::Coordinate(
-                                crate::computer::types::Point::new(5, 5),
+                            target: crate::types::ClickTarget::Coordinate(
+                                crate::types::Point::new(5, 5),
                             ),
-                            button: crate::computer::types::MouseButton::Left,
+                            button: crate::types::MouseButton::Left,
                         },
                         DesktopAction::Type {
                             text: "Ada".to_string(),
@@ -1623,11 +1586,8 @@ mod tests {
         }
 
         #[async_trait::async_trait]
-        impl crate::computer::ComputerAdapter for PaintsOnClick {
-            async fn screenshot(
-                &self,
-                _region: Option<crate::computer::Rect>,
-            ) -> crate::computer::Result<Screenshot> {
+        impl crate::ComputerAdapter for PaintsOnClick {
+            async fn screenshot(&self, _region: Option<crate::Rect>) -> crate::Result<Screenshot> {
                 use base64::Engine as _;
                 let painted = self.clicked.load(Ordering::SeqCst);
                 let mut img = image::RgbImage::new(64, 64);
@@ -1655,14 +1615,11 @@ mod tests {
             async fn read_ui_tree(
                 &self,
                 _app: Option<&str>,
-            ) -> crate::computer::Result<Vec<crate::computer::UiElement>> {
+            ) -> crate::Result<Vec<crate::UiElement>> {
                 Ok(Vec::new())
             }
 
-            async fn execute(
-                &self,
-                action: DesktopAction,
-            ) -> crate::computer::Result<ActionResult> {
+            async fn execute(&self, action: DesktopAction) -> crate::Result<ActionResult> {
                 // Only the click paints: the type is dispatched first, and a
                 // paint there would already be in the last action's baseline.
                 if matches!(action, DesktopAction::Click { .. }) {
@@ -1673,19 +1630,16 @@ mod tests {
 
             async fn wait_for(
                 &self,
-                _condition: crate::computer::WaitCondition,
+                _condition: crate::WaitCondition,
                 _timeout: std::time::Duration,
-            ) -> crate::computer::Result<bool> {
+            ) -> crate::Result<bool> {
                 Ok(true)
             }
 
-            async fn display_geometry(
-                &self,
-            ) -> crate::computer::Result<crate::computer::DisplayGeometry> {
-                Ok(crate::computer::DisplayGeometry::new(vec![crate::computer::DisplayInfo::new(
-                    0, 0, 64, 64,
-                )
-                .primary()]))
+            async fn display_geometry(&self) -> crate::Result<crate::DisplayGeometry> {
+                Ok(crate::DisplayGeometry::new(vec![
+                    crate::DisplayInfo::new(0, 0, 64, 64).primary()
+                ]))
             }
         }
 
@@ -1708,10 +1662,10 @@ mod tests {
                         target: None,
                     },
                     DesktopAction::Click {
-                        target: crate::computer::types::ClickTarget::Coordinate(
-                            crate::computer::types::Point::new(4, 4),
-                        ),
-                        button: crate::computer::types::MouseButton::Left,
+                        target: crate::types::ClickTarget::Coordinate(crate::types::Point::new(
+                            4, 4,
+                        )),
+                        button: crate::types::MouseButton::Left,
                     },
                 ]))
             })
@@ -1736,8 +1690,8 @@ mod tests {
     /// rebuilt step engine kept the old one.
     #[test]
     fn a_loop_hands_its_allowlist_to_the_session_it_dispatches_through() {
-        let adapter = Arc::new(crate::computer::headless::HeadlessComputerAdapter::new());
-        let allow = crate::computer::app_scope::AppAllowlist::new(vec!["Safari".to_string()]);
+        let adapter = Arc::new(crate::headless::HeadlessComputerAdapter::new());
+        let allow = crate::app_scope::AppAllowlist::new(vec!["Safari".to_string()]);
         let loop_ = ComputerUseLoop::new(adapter)
             .with_allow_apps(allow.clone())
             // A later rebuild (a setting changed) must carry it forward.
@@ -1777,11 +1731,8 @@ mod tests {
         }
 
         #[async_trait::async_trait]
-        impl crate::computer::ComputerAdapter for RefusingClicks {
-            async fn screenshot(
-                &self,
-                _region: Option<crate::computer::Rect>,
-            ) -> crate::computer::Result<Screenshot> {
+        impl crate::ComputerAdapter for RefusingClicks {
+            async fn screenshot(&self, _region: Option<crate::Rect>) -> crate::Result<Screenshot> {
                 use base64::Engine as _;
                 let img = image::RgbImage::new(64, 64);
                 let mut buf = std::io::Cursor::new(Vec::new());
@@ -1798,19 +1749,16 @@ mod tests {
             async fn read_ui_tree(
                 &self,
                 _app: Option<&str>,
-            ) -> crate::computer::Result<Vec<crate::computer::UiElement>> {
+            ) -> crate::Result<Vec<crate::UiElement>> {
                 Ok(Vec::new())
             }
 
-            async fn execute(
-                &self,
-                action: DesktopAction,
-            ) -> crate::computer::Result<ActionResult> {
+            async fn execute(&self, action: DesktopAction) -> crate::Result<ActionResult> {
                 self.dispatched.fetch_add(1, Ordering::SeqCst);
                 // The ladder's terminal case: nothing delivered, and the
                 // caller must change the request rather than retry.
                 if matches!(action, DesktopAction::Click { .. }) {
-                    return Err(crate::computer::ComputerError::StaleElement(
+                    return Err(crate::ComputerError::StaleElement(
                         "e1 no longer exists".to_string(),
                     ));
                 }
@@ -1819,19 +1767,16 @@ mod tests {
 
             async fn wait_for(
                 &self,
-                _condition: crate::computer::WaitCondition,
+                _condition: crate::WaitCondition,
                 _timeout: std::time::Duration,
-            ) -> crate::computer::Result<bool> {
+            ) -> crate::Result<bool> {
                 Ok(true)
             }
 
-            async fn display_geometry(
-                &self,
-            ) -> crate::computer::Result<crate::computer::DisplayGeometry> {
-                Ok(crate::computer::DisplayGeometry::new(vec![crate::computer::DisplayInfo::new(
-                    0, 0, 64, 64,
-                )
-                .primary()]))
+            async fn display_geometry(&self) -> crate::Result<crate::DisplayGeometry> {
+                Ok(crate::DisplayGeometry::new(vec![
+                    crate::DisplayInfo::new(0, 0, 64, 64).primary()
+                ]))
             }
         }
 
@@ -1850,10 +1795,10 @@ mod tests {
                 }
                 Ok(LoopDecision::Batch(vec![
                     DesktopAction::Click {
-                        target: crate::computer::types::ClickTarget::Coordinate(
-                            crate::computer::types::Point::new(4, 4),
-                        ),
-                        button: crate::computer::types::MouseButton::Left,
+                        target: crate::types::ClickTarget::Coordinate(crate::types::Point::new(
+                            4, 4,
+                        )),
+                        button: crate::types::MouseButton::Left,
                     },
                     DesktopAction::Type {
                         text: "abc".to_string(),
@@ -1899,24 +1844,18 @@ mod tests {
     }
 
     #[async_trait::async_trait]
-    impl crate::computer::ComputerAdapter for ProbeAdapter {
-        async fn screenshot(
-            &self,
-            _region: Option<crate::computer::Rect>,
-        ) -> crate::computer::Result<Screenshot> {
+    impl crate::ComputerAdapter for ProbeAdapter {
+        async fn screenshot(&self, _region: Option<crate::Rect>) -> crate::Result<Screenshot> {
             self.captures
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(Screenshot::test_frame("probe"))
         }
 
-        async fn read_ui_tree(
-            &self,
-            _app: Option<&str>,
-        ) -> crate::computer::Result<Vec<crate::computer::UiElement>> {
+        async fn read_ui_tree(&self, _app: Option<&str>) -> crate::Result<Vec<crate::UiElement>> {
             Ok(Vec::new())
         }
 
-        async fn execute(&self, _action: DesktopAction) -> crate::computer::Result<ActionResult> {
+        async fn execute(&self, _action: DesktopAction) -> crate::Result<ActionResult> {
             self.dispatched
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(ActionResult::success("ok"))
@@ -1924,9 +1863,9 @@ mod tests {
 
         async fn wait_for(
             &self,
-            _condition: crate::computer::WaitCondition,
+            _condition: crate::WaitCondition,
             _timeout: std::time::Duration,
-        ) -> crate::computer::Result<bool> {
+        ) -> crate::Result<bool> {
             Ok(true)
         }
     }
@@ -1937,7 +1876,7 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         let adapter = Arc::new(ProbeAdapter::new());
-        let ctrl = crate::acp::ExecutionController::new();
+        let ctrl = crate::control::ExecutionController::new();
         let loop_ = ComputerUseLoop::new(adapter.clone()).with_execution_controller(ctrl.clone());
         let seen = Arc::new(std::sync::Mutex::new(Vec::<Vec<String>>::new()));
         let calls = Arc::new(AtomicUsize::new(0));
@@ -1982,7 +1921,7 @@ mod tests {
         use std::sync::atomic::Ordering;
 
         let adapter = Arc::new(ProbeAdapter::new());
-        let ctrl = crate::acp::ExecutionController::new();
+        let ctrl = crate::control::ExecutionController::new();
         let loop_ = ComputerUseLoop::new(adapter.clone()).with_execution_controller(ctrl.clone());
         let ctrl_in = ctrl.clone();
 
@@ -2012,7 +1951,7 @@ mod tests {
         use std::sync::atomic::Ordering;
 
         let adapter = Arc::new(ProbeAdapter::new());
-        let ctrl = crate::acp::ExecutionController::new();
+        let ctrl = crate::control::ExecutionController::new();
         let loop_ = ComputerUseLoop::new(adapter.clone()).with_execution_controller(ctrl.clone());
         let ctrl_in = ctrl.clone();
 
@@ -2023,10 +1962,8 @@ mod tests {
                 async move {
                     ctrl.cancel().await;
                     Ok(LoopDecision::Action(DesktopAction::Click {
-                        target: crate::computer::ClickTarget::Coordinate(
-                            crate::computer::Point::new(5, 5),
-                        ),
-                        button: crate::computer::MouseButton::Left,
+                        target: crate::ClickTarget::Coordinate(crate::Point::new(5, 5)),
+                        button: crate::MouseButton::Left,
                     }))
                 }
             }),
@@ -2132,44 +2069,35 @@ mod tests {
         }
 
         #[async_trait::async_trait]
-        impl crate::computer::ComputerAdapter for FailsFirstAction {
-            async fn screenshot(
-                &self,
-                _region: Option<crate::computer::Rect>,
-            ) -> crate::computer::Result<Screenshot> {
+        impl crate::ComputerAdapter for FailsFirstAction {
+            async fn screenshot(&self, _region: Option<crate::Rect>) -> crate::Result<Screenshot> {
                 Ok(Screenshot::test_frame("fails-first"))
             }
 
             async fn read_ui_tree(
                 &self,
                 _app: Option<&str>,
-            ) -> crate::computer::Result<Vec<crate::computer::UiElement>> {
+            ) -> crate::Result<Vec<crate::UiElement>> {
                 Ok(Vec::new())
             }
 
-            async fn execute(
-                &self,
-                _action: DesktopAction,
-            ) -> crate::computer::Result<ActionResult> {
+            async fn execute(&self, _action: DesktopAction) -> crate::Result<ActionResult> {
                 self.executed.fetch_add(1, Ordering::SeqCst);
                 Ok(ActionResult::error("the adapter rejected this action"))
             }
 
             async fn wait_for(
                 &self,
-                _condition: crate::computer::WaitCondition,
+                _condition: crate::WaitCondition,
                 _timeout: std::time::Duration,
-            ) -> crate::computer::Result<bool> {
+            ) -> crate::Result<bool> {
                 Ok(true)
             }
 
-            async fn display_geometry(
-                &self,
-            ) -> crate::computer::Result<crate::computer::DisplayGeometry> {
-                Ok(crate::computer::DisplayGeometry::new(vec![crate::computer::DisplayInfo::new(
-                    0, 0, 64, 64,
-                )
-                .primary()]))
+            async fn display_geometry(&self) -> crate::Result<crate::DisplayGeometry> {
+                Ok(crate::DisplayGeometry::new(vec![
+                    crate::DisplayInfo::new(0, 0, 64, 64).primary()
+                ]))
             }
         }
 
@@ -2219,10 +2147,8 @@ mod tests {
                     return Ok(LoopDecision::Done { message: "done".to_string() });
                 }
                 Ok(LoopDecision::Action(DesktopAction::Click {
-                    target: crate::computer::ClickTarget::Coordinate(crate::computer::Point::new(
-                        5, 5,
-                    )),
-                    button: crate::computer::MouseButton::Left,
+                    target: crate::ClickTarget::Coordinate(crate::Point::new(5, 5)),
+                    button: crate::MouseButton::Left,
                 }))
             })
             .await

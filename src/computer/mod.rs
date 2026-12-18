@@ -23,25 +23,17 @@ use crate::tools::ToolRegistry;
 pub mod driver;
 pub mod failure;
 pub mod handoff;
-pub mod headless;
 pub mod image_budget;
-pub mod page;
-pub mod perception;
 pub mod recording;
-pub mod reflection;
 /// Clients for a desktop that lives on another machine — the benchmark
 /// harnesses (OSWorld, Cua Bench) own the VM and this side drives it.
 pub mod remote;
 pub mod remote_control;
 pub mod replay_preflight;
-pub mod rollback;
 pub mod run_budget;
 pub mod run_executor;
 pub mod run_registry;
 pub mod run_store;
-pub mod session;
-pub mod system;
-pub mod use_loop;
 // The vision module itself is always compiled: its heavy ONNX/OCR
 // submodules are feature-gated internally, while `screen_state` (used by
 // `use_loop` and the computer/screen_state tools) is pure data structures.
@@ -57,12 +49,7 @@ pub mod platform_windows;
 
 pub mod platform;
 
-pub use headless::{HeadlessComputerAdapter, VirtualDisplay};
-pub use page::{PageAction, PageActor, PageTarget};
-pub use perception::{PerceptionConfig, PerceptionHub};
 pub use remote_control::{RemoteControlAdapter, RemoteControlConfig, RemoteProtocol};
-pub use rollback::{RollbackManager, Snapshot};
-pub use use_loop::{ComputerUseLoop, LoopConfig, LoopDecision, LoopResult, LoopState, StepRecord};
 
 pub use syscity_computer::*;
 
@@ -106,36 +93,6 @@ pub fn has_x11() -> bool {
 /// Detect Wayland.
 pub fn has_wayland() -> bool {
     std::env::var("WAYLAND_DISPLAY").is_ok()
-}
-
-/// Canonical name for a key, so callers can say "enter" and each backend gets
-/// the spelling it understands.
-///
-/// The session picks activation keys by element role and hands over lowercase
-/// tokens; xdotool, ydotool and SendKeys each spell those differently, and a
-/// mistranslation is not a no-op — the literal word ends up typed into the
-/// focused field.
-pub fn canonical_key(key: &str) -> &str {
-    match key.trim().to_ascii_lowercase().as_str() {
-        "return" | "enter" => "enter",
-        "space" | "spacebar" => "space",
-        "tab" => "tab",
-        "esc" | "escape" => "escape",
-        "backspace" | "delete" => "backspace",
-        _ => key,
-    }
-}
-
-/// Spelling an X11/Wayland key injector (xdotool, ydotool) accepts.
-pub fn evdev_key_name(key: &str) -> String {
-    match canonical_key(key) {
-        "enter" => "Return".to_string(),
-        "space" => "space".to_string(),
-        "tab" => "Tab".to_string(),
-        "escape" => "Escape".to_string(),
-        "backspace" => "BackSpace".to_string(),
-        other => other.to_string(),
-    }
 }
 
 #[cfg(test)]

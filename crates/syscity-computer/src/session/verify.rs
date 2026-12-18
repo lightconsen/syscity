@@ -38,7 +38,7 @@ impl ComputerSession {
     /// The first capture is the one verification needs anyway, so a settled
     /// screen costs one screenshot instead of a fixed sleep plus one.
     ///
-    /// With a [`PerceptionHub`](crate::computer::perception::PerceptionHub)
+    /// With a [`PerceptionHub`](crate::perception::PerceptionHub)
     /// attached the wait is event-driven: the hub's frame stream is awaited
     /// instead of sleeping and polling, and the settle rules (`stable_threshold`,
     /// `min_window_ms`, the baseline-vs-previous reference switch) are
@@ -93,7 +93,7 @@ impl ComputerSession {
         // finish in what is left, the screenshot alone still tells the
         // verifier something; an empty tree tells it exactly as much as a
         // timed-out one would.
-        let tree = crate::computer::budget::within(
+        let tree = crate::budget::within(
             budget,
             "the post-action tree read",
             self.adapter.read_ui_tree(None),
@@ -165,7 +165,7 @@ impl ComputerSession {
             // frame it already gave us, and two identical frames are this
             // loop's definition of "settled". That is how a click whose
             // repaint was 200 ms away got reported as "0.0% changed".
-            let shot = match crate::computer::budget::within(
+            let shot = match crate::budget::within(
                 budget,
                 "a settle screenshot",
                 self.adapter.screenshot_fresh(None),
@@ -233,7 +233,7 @@ impl ComputerSession {
         screenshot_before: Option<&Screenshot>,
         screenshot_after: Option<&Screenshot>,
         state_after: Option<&ScreenState>,
-    ) -> crate::computer::Result<(StepVerification, Option<ScreenDiff>, Option<EffectHint>)> {
+    ) -> crate::Result<(StepVerification, Option<ScreenDiff>, Option<EffectHint>)> {
         let budget = self.step_budget();
         self.verify_step_with_budget(
             action,
@@ -257,7 +257,7 @@ impl ComputerSession {
         screenshot_after: Option<&Screenshot>,
         state_after: Option<&ScreenState>,
         budget: &StepBudget,
-    ) -> crate::computer::Result<(StepVerification, Option<ScreenDiff>, Option<EffectHint>)> {
+    ) -> crate::Result<(StepVerification, Option<ScreenDiff>, Option<EffectHint>)> {
         // A dispatch that returned an error result is not verified no matter
         // what the action's kind usually means: callers used to ignore this
         // argument and report a Wait/failed launch as Verified.
@@ -413,7 +413,7 @@ impl ComputerSession {
         screenshot_before: Option<&Screenshot>,
         screenshot_after: Option<&Screenshot>,
         state_after: Option<&ScreenState>,
-    ) -> crate::computer::Result<(StepVerification, Option<ScreenDiff>)> {
+    ) -> crate::Result<(StepVerification, Option<ScreenDiff>)> {
         let (Some(shot_before), Some(shot_after)) = (screenshot_before, screenshot_after) else {
             return Ok((StepVerification::Unverifiable, None));
         };
@@ -560,9 +560,8 @@ impl ComputerSession {
                     .max(rect.height),
             )
         };
-        let point_box = |point: crate::computer::Point| {
-            padded(Rect::new(point.x, point.y, 0, 0), POINT_AIM_PADDING)
-        };
+        let point_box =
+            |point: crate::Point| padded(Rect::new(point.x, point.y, 0, 0), POINT_AIM_PADDING);
         match target {
             ClickTarget::Coordinate(point) => Some(point_box(*point)),
             other => {

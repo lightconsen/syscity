@@ -50,7 +50,7 @@ impl ComputerSession {
     /// that lacks the typed text produces `Failed`, and even then the recovery
     /// is "look and retype", not a second keystroke.
     ///
-    /// [`OcrText::is_reliable`]: crate::computer::vision::ocr_file::OcrText::is_reliable
+    /// [`OcrText::is_reliable`]: crate::ocr::OcrText::is_reliable
     #[cfg(feature = "vision")]
     #[cfg_attr(not(test), allow(dead_code))]
     pub(super) async fn read_back_typed(
@@ -107,8 +107,7 @@ impl ComputerSession {
                 // Asked before any pixels are taken: a field the tree calls
                 // private is not looked at, whether or not its renderer masks
                 // what it holds.
-                if !crate::computer::sensitive_ui::scan_sensitive(std::slice::from_ref(field))
-                    .is_empty()
+                if !crate::sensitive_ui::scan_sensitive(std::slice::from_ref(field)).is_empty()
                     || masks(field)
                 {
                     return None;
@@ -149,23 +148,21 @@ impl ComputerSession {
         // A `stat` of the three model files, before anything expensive: "the
         // models were never fetched" is the common case on a machine that
         // never asked for vision, and it must not cost a decode.
-        let preset = crate::computer::vision::model_download::configured_preset();
-        if crate::computer::vision::model_download::ocr_model_paths_for(&model_dir, preset)
-            .is_none()
-        {
+        let ocr = self.config.read_back_ocr.as_ref()?;
+        if !ocr.models_installed(&model_dir) {
             tracing::debug!(
                 "no OCR models ({}) installed; the typed value could not be read back",
-                preset.key()
+                ocr.preset_key()
             );
             return None;
         }
 
-        let read = crate::computer::budget::within(
+        let read = crate::budget::within(
             budget,
             "reading the field back",
             tokio::time::timeout(
                 READ_BACK_TIMEOUT,
-                crate::computer::vision::ocr_file::ocr_screenshot(shot, Some(crop), &model_dir),
+                ocr.read(shot, Some(crop), &model_dir),
             ),
         )
         .await
@@ -258,24 +255,19 @@ impl ComputerSession {
         band: Rect,
         model_dir: &str,
         budget: &StepBudget,
-    ) -> Option<(
-        crate::computer::vision::ocr_file::OcrText,
-        crate::computer::vision::ocr_file::OcrText,
-    )> {
+    ) -> Option<(crate::ocr::OcrText, crate::ocr::OcrText)> {
+        let ocr = self.config.read_back_ocr.as_ref()?.clone();
         let read = |frame: &Screenshot| {
             let frame = frame.clone();
             let model_dir = model_dir.to_string();
+            let ocr = ocr.clone();
             async move {
-                crate::computer::budget::within(
+                crate::budget::within(
                     budget,
                     "reading the field around the typing",
                     tokio::time::timeout(
                         READ_BACK_TIMEOUT,
-                        crate::computer::vision::ocr_file::ocr_screenshot(
-                            &frame,
-                            Some(band),
-                            &model_dir,
-                        ),
+                        ocr.read(&frame, Some(band), &model_dir),
                     ),
                 )
                 .await
@@ -286,9 +278,8 @@ impl ComputerSession {
         let (Ok(Ok(Ok(old))), Ok(Ok(Ok(new)))) = (read(before).await, read(after).await) else {
             return None;
         };
-        let usable = |text: &crate::computer::vision::ocr_file::OcrText| {
-            text.is_reliable() && !text.text.trim().is_empty()
-        };
+        let usable =
+            |text: &crate::ocr::OcrText| text.is_reliable() && !text.text.trim().is_empty();
         // An empty *after* band is the one case that is not "unusable": a field
         // cleared and retyped elsewhere in the row would read as absent, and
         // the append test needs a reading it can trust. Both are required.

@@ -109,8 +109,8 @@ impl ComputerSession {
             point.x,
             point.y
         );
-        let mut evidence = crate::computer::ActionEvidence::new(Rung::Pixel, ActionEffect::Refused)
-            .with_delivery(crate::computer::DeliveryDisposition::NotDelivered)
+        let mut evidence = crate::ActionEvidence::new(Rung::Pixel, ActionEffect::Refused)
+            .with_delivery(crate::DeliveryDisposition::NotDelivered)
             .with_recovery(recovery.clone())
             .with_occluder(occluder.clone());
         evidence.escalation = None;
@@ -153,7 +153,7 @@ impl ComputerSession {
         &self,
         action: &DesktopAction,
         budget: &StepBudget,
-    ) -> Option<crate::computer::Point> {
+    ) -> Option<crate::Point> {
         if matches!(action, DesktopAction::Hover { .. } | DesktopAction::PointerMove { .. }) {
             return None;
         }
@@ -166,7 +166,7 @@ impl ComputerSession {
         // that fails must not be retried before every later step, and the
         // pointer has not become any less dirty for the failure.
         self.state.lock().await.pointer_on_probe = None;
-        let point = match crate::computer::budget::within(
+        let point = match crate::budget::within(
             budget,
             "computing the park point after a hover",
             self.park_point(rest),
@@ -188,7 +188,7 @@ impl ComputerSession {
         // The per-app boundary still applies: a park is a move event like any
         // other, and it lands in whatever app is drawn at that point. A corner
         // of the screen is usually the desktop, but "usually" is not the check.
-        match crate::computer::budget::within(
+        match crate::budget::within(
             budget,
             "checking which app receives the park",
             self.park_border_refusal(point),
@@ -206,7 +206,7 @@ impl ComputerSession {
             }
         }
         let park = DesktopAction::PointerMove { to: point };
-        match crate::computer::budget::within(budget, "the pointer park after a hover", async {
+        match crate::budget::within(budget, "the pointer park after a hover", async {
             self.dispatch(&park, Rung::Pixel, budget).await
         })
         .await
@@ -252,7 +252,7 @@ impl ComputerSession {
     /// When the control's bounds are known, a corner *inside* them is rejected
     /// and the opposite corner tried. That is what makes this a move-away
     /// rather than a guess.
-    pub(super) async fn park_point(&self, rest: ProbeRest) -> Option<crate::computer::Point> {
+    pub(super) async fn park_point(&self, rest: ProbeRest) -> Option<crate::Point> {
         let geometry = match self.adapter.display_geometry().await {
             Ok(geometry) => geometry,
             Err(e) => {
@@ -271,11 +271,10 @@ impl ComputerSession {
             (union.x + MARGIN, union.y + MARGIN),
             (union.x + union.width as i32 - MARGIN, union.y + union.height as i32 - MARGIN),
         ];
-        let inside =
-            |p: crate::computer::Point| rest.bounds.is_some_and(|bounds| bounds.contains(p.x, p.y));
+        let inside = |p: crate::Point| rest.bounds.is_some_and(|bounds| bounds.contains(p.x, p.y));
         let point = corners
             .into_iter()
-            .map(|(x, y)| crate::computer::Point::new(x, y))
+            .map(|(x, y)| crate::Point::new(x, y))
             .find(|p| !inside(*p))?;
         Some(point)
     }
@@ -286,10 +285,7 @@ impl ComputerSession {
     /// the point receives the event. Only a positive mismatch refuses — a
     /// platform that cannot answer is not evidence of a violation, and a park
     /// is the one gesture whose whole purpose is to be harmless.
-    pub(super) async fn park_border_refusal(
-        &self,
-        point: crate::computer::Point,
-    ) -> Option<String> {
+    pub(super) async fn park_border_refusal(&self, point: crate::Point) -> Option<String> {
         if self.config.allow_apps.is_empty() {
             return None;
         }
@@ -351,12 +347,13 @@ impl ComputerSession {
         action: &DesktopAction,
         rung: Rung,
         budget: &StepBudget,
-    ) -> crate::computer::Result<ActionResult> {
-        let grant = crate::tools::DesktopGrant::new(
+    ) -> crate::Result<ActionResult> {
+        let grant = crate::approval::DesktopGrant::new(
             self.config.approved_by.as_str(),
             self.config.conversation_id.as_str(),
         );
-        crate::tools::with_desktop_grant(grant, self.dispatch_granted(action, rung, budget)).await
+        crate::approval::with_desktop_grant(grant, self.dispatch_granted(action, rung, budget))
+            .await
     }
 
     pub(super) async fn dispatch_granted(
@@ -364,7 +361,7 @@ impl ComputerSession {
         action: &DesktopAction,
         rung: Rung,
         budget: &StepBudget,
-    ) -> crate::computer::Result<ActionResult> {
+    ) -> crate::Result<ActionResult> {
         // A `wait` is the one action whose whole content is time. Asking for
         // more than the step has left would turn a requested wait into a
         // timeout from above; sleeping what fits and saying so is the honest
@@ -387,7 +384,7 @@ impl ComputerSession {
             && matches!(rung, Rung::Pixel | Rung::Keyboard)
         {
             let target = self.resolved_target(action).await;
-            return crate::computer::budget::within(budget, "the background dispatch", async {
+            return crate::budget::within(budget, "the background dispatch", async {
                 self.adapter
                     .perform_background(action, target.as_ref())
                     .await
@@ -398,26 +395,22 @@ impl ComputerSession {
         // The dispatch itself is the part that can hang (an AppleScript
         // telling System Events to do something that never answers). Give it
         // the budget, not a magic number.
-        crate::computer::budget::within(
-            budget,
-            "the action dispatch",
-            self.dispatch_inner(action, rung),
-        )
-        .await
-        .unwrap_or_else(|_| Err(ComputerError::BudgetExhausted("dispatch".to_string())))
+        crate::budget::within(budget, "the action dispatch", self.dispatch_inner(action, rung))
+            .await
+            .unwrap_or_else(|_| Err(ComputerError::BudgetExhausted("dispatch".to_string())))
     }
 
     pub(super) async fn dispatch_inner(
         &self,
         action: &DesktopAction,
         rung: Rung,
-    ) -> crate::computer::Result<ActionResult> {
+    ) -> crate::Result<ActionResult> {
         match (rung, action) {
             (Rung::AxAction, DesktopAction::Click { target, .. })
             | (Rung::AxAction, DesktopAction::DoubleClick { target, .. }) => {
                 let resolved = self.adapter.resolve_target(target).await?;
                 self.adapter
-                    .perform_ax_action(&resolved, crate::computer::AxAction::Press)
+                    .perform_ax_action(&resolved, crate::AxAction::Press)
                     .await
             }
             // Setting the value needs neither focus nor keystrokes, and it
@@ -425,10 +418,7 @@ impl ComputerSession {
             (Rung::AxAction, DesktopAction::Type { text, target: Some(target) }) => {
                 let resolved = self.adapter.resolve_target(target).await?;
                 self.adapter
-                    .perform_ax_action(
-                        &resolved,
-                        crate::computer::AxAction::SetValue { value: text.clone() },
-                    )
+                    .perform_ax_action(&resolved, crate::AxAction::SetValue { value: text.clone() })
                     .await
             }
             // Click into the field, then type. The click is what makes the
@@ -439,10 +429,7 @@ impl ComputerSession {
                 let point = resolved.coordinates()?;
                 let focus = self
                     .adapter
-                    .click_at(
-                        crate::computer::Point::new(point.x, point.y),
-                        crate::computer::MouseButton::Left,
-                    )
+                    .click_at(crate::Point::new(point.x, point.y), crate::MouseButton::Left)
                     .await?;
                 if !focus.success {
                     return Err(ComputerError::ToolFailed(format!(
@@ -546,14 +533,14 @@ impl ComputerSession {
             let Some(tree) = tree else {
                 // No tree to identify the focused field: conservative answer,
                 // but ignore a payment-page-level finding that names no field.
-                return findings.iter().any(|f| {
-                    f.category != crate::computer::sensitive_ui::SensitiveUiType::PaymentPage
-                });
+                return findings
+                    .iter()
+                    .any(|f| f.category != crate::sensitive_ui::SensitiveUiType::PaymentPage);
             };
             fn focused(nodes: &[UiElement]) -> Option<&UiElement> {
                 for node in nodes {
-                    if node.focused == crate::computer::Tri::Known(true)
-                        && crate::computer::session::helpers::is_editable(&node.role)
+                    if node.focused == crate::Tri::Known(true)
+                        && crate::session::helpers::is_editable(&node.role)
                     {
                         return Some(node);
                     }

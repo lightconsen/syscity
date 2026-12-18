@@ -10,8 +10,8 @@ use sysinfo::{
     Disks, Networks, ProcessRefreshKind, ProcessesToUpdate, RefreshKind, Signal, System,
 };
 
-use crate::computer::types::{DiskStatus, NetworkStatus, ProcessEntry, SystemStatus};
-use crate::computer::{ComputerError, Result};
+use crate::types::{DiskStatus, NetworkStatus, ProcessEntry, SystemStatus};
+use crate::{ComputerError, Result};
 
 /// Lightweight system monitor backed by `sysinfo::System`.
 ///

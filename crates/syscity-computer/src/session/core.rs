@@ -24,14 +24,14 @@ impl ComputerSession {
     /// A session without one settles the original way (sleep + screenshot
     /// poll); attaching one switches `settle_and_capture` to wait on the
     /// hub's frame stream instead.
-    pub fn attach_perception(&self, hub: Arc<crate::computer::perception::PerceptionHub>) {
+    pub fn attach_perception(&self, hub: Arc<crate::perception::PerceptionHub>) {
         if let Ok(mut guard) = self.perception.write() {
             *guard = Some(hub);
         }
     }
 
     /// The attached perception hub, if any.
-    pub fn perception_hub(&self) -> Option<Arc<crate::computer::perception::PerceptionHub>> {
+    pub fn perception_hub(&self) -> Option<Arc<crate::perception::PerceptionHub>> {
         self.perception.read().ok().and_then(|guard| guard.clone())
     }
 
@@ -198,7 +198,7 @@ impl ComputerSession {
     /// action in image pixels without a mapping would silently click at half
     /// the intended position on a Retina display, so the caller gets an error
     /// instead of a guess.
-    pub async fn refresh_coordinate_space(&self) -> crate::computer::Result<CoordinateSpace> {
+    pub async fn refresh_coordinate_space(&self) -> crate::Result<CoordinateSpace> {
         let screenshot = self.adapter.screenshot(None).await?;
         let geometry = self.adapter.display_geometry().await?;
         let space = CoordinateSpace::from_screenshot(&screenshot, &geometry).ok_or_else(|| {
@@ -303,7 +303,7 @@ impl ComputerSession {
     }
 
     /// Undo the last `n` steps by rolling back the snapshots they took.
-    pub async fn undo_steps(&self, n: usize) -> crate::computer::Result<usize> {
+    pub async fn undo_steps(&self, n: usize) -> crate::Result<usize> {
         let (n, total, keep) = {
             let state = self.state.lock().await;
             let n = n.min(state.snapshot_counts.len());
@@ -330,7 +330,7 @@ impl ComputerSession {
     }
 
     /// Undo the most recent step.
-    pub async fn undo_last_step(&self) -> crate::computer::Result<bool> {
+    pub async fn undo_last_step(&self) -> crate::Result<bool> {
         self.undo_steps(1).await.map(|n| n > 0)
     }
 }
