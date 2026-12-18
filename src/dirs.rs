@@ -381,6 +381,10 @@ impl syscity_computer::paths::WorkspacePaths for SyscityPaths {
     fn artifacts_dir(&self) -> PathBuf {
         SyscityPaths::artifacts_dir(self)
     }
+
+    fn computer_runs_dir(&self) -> PathBuf {
+        SyscityPaths::computer_runs_dir(self)
+    }
 }
 
 impl std::fmt::Display for InvalidProfile {

@@ -31,6 +31,8 @@ pub trait WorkspacePaths: Send + Sync {
     fn workspace_data_dir(&self) -> PathBuf;
     /// Directory holding generated artifacts.
     fn artifacts_dir(&self) -> PathBuf;
+    /// Directory holding computer-run checkpoints.
+    fn computer_runs_dir(&self) -> PathBuf;
 }
 
 impl WorkspacePaths for PathBuf {
@@ -40,6 +42,10 @@ impl WorkspacePaths for PathBuf {
 
     fn artifacts_dir(&self) -> PathBuf {
         self.join("artifacts")
+    }
+
+    fn computer_runs_dir(&self) -> PathBuf {
+        self.join("computer-runs")
     }
 }
 
@@ -51,6 +57,10 @@ impl<T: WorkspacePaths + ?Sized> WorkspacePaths for std::sync::Arc<T> {
     fn artifacts_dir(&self) -> PathBuf {
         (**self).artifacts_dir()
     }
+
+    fn computer_runs_dir(&self) -> PathBuf {
+        (**self).computer_runs_dir()
+    }
 }
 
 /// Status of a workflow recording, needed by the video supervisor to stop when
@@ -58,4 +68,16 @@ impl<T: WorkspacePaths + ?Sized> WorkspacePaths for std::sync::Arc<T> {
 pub trait RecordingSession: Send + Sync {
     /// Id of the recording in progress, or `None` once it has stopped.
     fn session_id(&self) -> Option<u64>;
+}
+
+/// Fallback computer-runs directory when a store was built without explicit
+/// layout paths (honours `SYSCITY_HOME`).
+pub fn default_computer_runs_dir() -> PathBuf {
+    let base = match std::env::var_os("SYSCITY_HOME") {
+        Some(value) if !value.is_empty() => PathBuf::from(value),
+        _ => dirs::home_dir()
+            .unwrap_or_else(|| PathBuf::from("/tmp"))
+            .join(".syscity"),
+    };
+    base.join("computer-runs")
 }

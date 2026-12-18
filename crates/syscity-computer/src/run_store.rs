@@ -39,12 +39,9 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::computer::run_budget::{RunBudget, StopReason};
-use crate::computer::types::DesktopAction;
-use crate::computer::use_loop::{LoopConfig, StepVerification};
-
-/// Directory name for run checkpoints under the layout root.
-const RUNS_DIR_NAME: &str = "computer-runs";
+use crate::run_budget::{RunBudget, StopReason};
+use crate::types::DesktopAction;
+use crate::use_loop::{LoopConfig, StepVerification};
 
 /// Where run checkpoints live when the caller does not pin a directory.
 ///
@@ -52,10 +49,7 @@ const RUNS_DIR_NAME: &str = "computer-runs";
 /// installed (a library caller, a unit test) must be able to answer this
 /// question without the answer being a panic.
 pub fn computer_runs_dir() -> PathBuf {
-    match crate::dirs::installed_paths() {
-        Some(paths) => paths.computer_runs_dir(),
-        None => crate::dirs::syscity_dir().join(RUNS_DIR_NAME),
-    }
+    crate::paths::default_computer_runs_dir()
 }
 
 /// One line per completed step, shared by the run's live view and by a resumed
@@ -137,7 +131,7 @@ pub struct CompletedStep {
     /// find the control" (all `ax_action`, never escalated) and "it found it and
     /// the rung did not work" (escalated through `pixel` / `keyboard`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rung: Option<crate::computer::types::Rung>,
+    pub rung: Option<crate::types::Rung>,
     /// What the adapter established about the screen's response.
     ///
     /// The same fact `computer.step` events carry and the same one a turn's
@@ -146,7 +140,7 @@ pub struct CompletedStep {
     /// checkpoint written before this field existed, and for a step whose
     /// adapter reported no evidence at all.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub effect: Option<crate::computer::types::ActionEffect>,
+    pub effect: Option<crate::types::ActionEffect>,
     /// The box the step aimed at when its visible change landed elsewhere.
     ///
     /// The one fact from the pre/post diff that outlives the step: a resumed
@@ -155,7 +149,7 @@ pub struct CompletedStep {
     /// again. Absent for every other step and for a checkpoint written before
     /// this field existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub aim_missed: Option<crate::computer::Rect>,
+    pub aim_missed: Option<crate::Rect>,
 }
 
 /// What a checkpoint needs to rebuild a run.
@@ -184,7 +178,7 @@ pub struct Checkpoint {
     pub stream_decisions: bool,
     /// The perception settings the run started with, when it had a hub.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub perception: Option<crate::computer::PerceptionConfig>,
+    pub perception: Option<crate::PerceptionConfig>,
     /// Steps that already ran, in order.
     pub completed: Vec<CompletedStep>,
     /// Model calls already spent. Carried so a resume does not hand the run a
@@ -257,7 +251,7 @@ impl Checkpoint {
         self.stop_reason.is_none()
     }
 
-    /// Whether [`crate::computer::run_executor`] can continue this run.
+    /// Whether [`crate::run_executor`] can continue this run.
     ///
     /// Everything except a conclusion qualifies. A concluded run's file is kept
     /// as its trace, but continuing a `done` run would re-run a goal that has
@@ -297,9 +291,9 @@ impl Checkpoint {
                 .completed
                 .iter()
                 .map(|s| {
-                    crate::computer::run_store::step_line(
+                    crate::run_store::step_line(
                         s.step,
-                        &crate::computer::driver::describe_action(&s.action),
+                        &crate::describe::describe_action(&s.action),
                         &s.result,
                         verdict_word(s.verification),
                     )
@@ -313,7 +307,7 @@ impl Checkpoint {
                 .map(|s| {
                     serde_json::json!({
                         "step": s.step,
-                        "action": crate::computer::driver::describe_action(&s.action),
+                        "action": crate::describe::describe_action(&s.action),
                         "result": s.result,
                         "verified": verified_word(s.verification),
                         "before_ref": s.screenshot_before_ref,
@@ -391,16 +385,16 @@ impl Checkpoint {
     /// resumed turn's context on images the decision maker has already acted
     /// on. The digest stays in [`CompletedStep::screenshot_ref`] for the
     /// replay path.
-    pub fn resume_history(&self) -> Vec<crate::computer::use_loop::StepRecord> {
+    pub fn resume_history(&self) -> Vec<crate::use_loop::StepRecord> {
         self.completed
             .iter()
-            .map(|step| crate::computer::use_loop::StepRecord {
+            .map(|step| crate::use_loop::StepRecord {
                 step: step.step,
                 action: step.action.clone(),
                 result: if step.verification == StepVerification::Failed {
-                    crate::computer::ActionResult::error(step.result.clone())
+                    crate::ActionResult::error(step.result.clone())
                 } else {
-                    crate::computer::ActionResult::success(step.result.clone())
+                    crate::ActionResult::success(step.result.clone())
                 },
                 verification: step.verification,
                 screenshot_before: None,
@@ -413,8 +407,8 @@ impl Checkpoint {
     }
 
     /// The state a resumed loop continues from.
-    pub fn resume_state(&self) -> crate::computer::use_loop::LoopResume {
-        crate::computer::use_loop::LoopResume {
+    pub fn resume_state(&self) -> crate::use_loop::LoopResume {
+        crate::use_loop::LoopResume {
             history: self.resume_history(),
             start_step: self.next_step(),
             last_verified: match self.completed.last().map(|s| s.verification) {
@@ -470,7 +464,7 @@ impl RunStore {
     }
 
     /// A store for the layout root a gateway was built with.
-    pub fn for_paths(paths: &crate::dirs::SyscityPaths) -> Self {
+    pub fn for_paths<P: crate::paths::WorkspacePaths + ?Sized>(paths: &P) -> Self {
         Self::with_dir(paths.computer_runs_dir())
     }
 
@@ -482,10 +476,9 @@ impl RunStore {
         let dir = self.dir();
         if !dir.exists() {
             tokio::fs::create_dir_all(&dir).await.map_err(|e| {
-                crate::error::SyscityError::Storage {
-                    context: format!("Failed to create computer-runs directory: {dir:?}"),
-                    details: e.to_string(),
-                }
+                crate::ComputerError::Other(format!(
+                    "Failed to create computer-runs directory: {dir:?}: {e}"
+                ))
             })?;
         }
         Ok(())
@@ -519,9 +512,7 @@ impl RunStore {
         self.ensure_dir().await?;
         let path = self.state_path(&checkpoint.run_id);
         let json = serde_json::to_string_pretty(checkpoint).map_err(|e| {
-            crate::error::SyscityError::Internal(format!(
-                "Failed to serialize computer run checkpoint: {e}"
-            ))
+            crate::ComputerError::Other(format!("Failed to serialize computer run checkpoint: {e}"))
         })?;
 
         let mut tmp_path = path.clone();
@@ -533,20 +524,18 @@ impl RunStore {
         tmp_path.set_file_name(tmp_name);
 
         tokio::fs::write(&tmp_path, &json).await.map_err(|e| {
-            crate::error::SyscityError::Storage {
-                context: format!("Failed to write computer run checkpoint tmp: {tmp_path:?}"),
-                details: e.to_string(),
-            }
+            crate::ComputerError::Other(format!(
+                "Failed to write computer run checkpoint tmp: {tmp_path:?}: {e}"
+            ))
         })?;
 
         tokio::fs::rename(&tmp_path, &path).await.map_err(|e| {
             // Best-effort cleanup of the stale tmp file; a failure here is not
             // the reason this call is failing.
             let _ = std::fs::remove_file(&tmp_path);
-            crate::error::SyscityError::Storage {
-                context: format!("Failed to finalize computer run checkpoint: {path:?}"),
-                details: e.to_string(),
-            }
+            crate::ComputerError::Other(format!(
+                "Failed to finalize computer run checkpoint: {path:?}: {e}"
+            ))
         })?;
         Ok(())
     }
@@ -762,7 +751,7 @@ impl RunCheckpointer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::computer::types::{ClickTarget, MouseButton};
+    use crate::types::{ClickTarget, MouseButton};
 
     fn checkpoint(run_id: &str) -> Checkpoint {
         let mut cp = Checkpoint::new(run_id, "open the calculator", &LoopConfig::default());
@@ -777,8 +766,8 @@ mod tests {
             screenshot_before_ref: Some("sha256:before".to_string()),
             screenshot_ref: Some("sha256:abc".to_string()),
             sensitive: false,
-            rung: Some(crate::computer::types::Rung::AxAction),
-            effect: Some(crate::computer::types::ActionEffect::Confirmed),
+            rung: Some(crate::types::Rung::AxAction),
+            effect: Some(crate::types::ActionEffect::Confirmed),
             aim_missed: None,
         });
         cp.model_calls = 1;
@@ -889,7 +878,7 @@ mod tests {
         let store = RunStore::with_dir(dir.path().to_path_buf());
         let mut cp = checkpoint("r1");
         cp.completed[0].verification = StepVerification::Unverifiable;
-        cp.completed[0].aim_missed = Some(crate::computer::Rect::new(4, 8, 64, 64));
+        cp.completed[0].aim_missed = Some(crate::Rect::new(4, 8, 64, 64));
         store.save(&cp).await.expect("save");
 
         let loaded = store.load("r1").await.expect("load");
@@ -897,7 +886,7 @@ mod tests {
         assert_eq!(history.len(), 1);
         assert_eq!(
             history[0].aim_missed,
-            Some(crate::computer::Rect::new(4, 8, 64, 64)),
+            Some(crate::Rect::new(4, 8, 64, 64)),
             "the box must survive the file, not just the struct"
         );
     }
@@ -951,7 +940,7 @@ mod tests {
     #[test]
     fn each_saved_step_carries_what_the_adapter_established() {
         let mut cp = checkpoint("r1");
-        cp.completed[0].effect = Some(crate::computer::types::ActionEffect::Refused);
+        cp.completed[0].effect = Some(crate::types::ActionEffect::Refused);
 
         let step = &cp.view()["steps"][0];
         assert_eq!(step["effect"], "refused");
@@ -1015,7 +1004,7 @@ mod tests {
         let store = Arc::new(RunStore::with_dir(dir.path().to_path_buf()));
         let checkpointer = RunCheckpointer::new(store.clone(), checkpoint("r1"));
 
-        let mut spent = RunBudget::new(crate::config::RunBudgetConfig::default());
+        let mut spent = RunBudget::new(crate::run_budget::RunBudgetConfig::default());
         spent.record_call().expect("one call");
         spent.record_tokens(120, 30);
 

@@ -21,11 +21,9 @@ use std::sync::Arc;
 use crate::tools::ToolRegistry;
 
 pub mod driver;
-pub mod failure;
 /// Clients for a desktop that lives on another machine — the benchmark
 /// harnesses (OSWorld, Cua Bench) own the VM and this side drives it.
 pub mod run_executor;
-pub mod run_store;
 // The vision module itself is always compiled: its heavy ONNX/OCR
 // submodules are feature-gated internally, while `screen_state` (used by
 // `use_loop` and the computer/screen_state tools) is pure data structures.

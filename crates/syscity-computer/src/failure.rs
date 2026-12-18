@@ -23,11 +23,101 @@
 //!   the goal was met. An expected end state is a person's job — see
 //!   `ExpectedEndState` in the eval layer.
 
-use crate::computer::handoff::HandoffNote;
-use crate::computer::run_budget::StopReason;
-use crate::computer::run_store::Checkpoint;
-use crate::computer::use_loop::StepVerification;
-use crate::eval::{RunFailureRecord, RunStepRecord};
+use crate::handoff::HandoffNote;
+use crate::run_budget::StopReason;
+use crate::run_store::Checkpoint;
+use crate::use_loop::StepVerification;
+
+/// One step of a failed desktop run, flattened for the badcase payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunStepRecord {
+    /// Zero-based step number, as the run numbered it.
+    pub step: usize,
+    /// The action in words (`click [s1:0.2]`), never a raw id alone.
+    pub action: String,
+    /// What the adapter said happened.
+    pub result: String,
+    /// `verified` / `failed` / `unverifiable`.
+    pub verification: String,
+    /// The rung of the action ladder the action was delivered at, if reported.
+    pub rung: Option<String>,
+}
+
+/// A desktop run that stopped short, as the pool records it.
+///
+/// Deliberately built from plain data rather than `computer` types: the eval
+/// layer owns this store, and the producer in the gateway is the adapter
+/// between a finished run and this record. That keeps the conversion (goal,
+/// failed step, capture, ladder distribution, handoff) unit-testable without a
+/// desktop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunFailureRecord {
+    pub run_id: String,
+    pub goal: String,
+    /// `need_help` / `budget` / `max_steps` — the pool is only for runs that
+    /// stopped short, so `done` and `cancelled` never reach here.
+    pub stop_reason: String,
+    pub steps_completed: usize,
+    pub model_calls: usize,
+    pub images_attached: usize,
+    /// The last step whose verification failed, when there was one.
+    pub failed_step: Option<RunStepRecord>,
+    /// CAS digest of the run's final capture.
+    pub last_screenshot_ref: Option<String>,
+    /// How many steps were delivered at each rung, including `unknown`.
+    pub rung_distribution: std::collections::BTreeMap<String, usize>,
+    /// The handoff note (done / where / tried / next), as the person saw it.
+    pub handoff: Option<serde_json::Value>,
+    /// One line per step, in order, as the run log showed them.
+    pub step_lines: Vec<String>,
+}
+
+impl RunFailureRecord {
+    /// The dedup string: what failed, not which attempt saw it.
+    ///
+    /// Deterministic by construction — no run id, no timestamp, no capture
+    /// digest — so the fifth repetition of the same dead end collapses onto the
+    /// first row instead of flooding the pool. The free-text result is excluded
+    /// for the same reason: it carries snapshot ids that change per observation.
+    pub fn signature(&self) -> String {
+        match &self.failed_step {
+            Some(step) => format!(
+                "{}: step {} — {} ({})",
+                self.stop_reason,
+                step.step + 1,
+                step.action,
+                step.verification
+            ),
+            None => format!(
+                "{}: no failed step after {} completed step(s)",
+                self.stop_reason, self.steps_completed
+            ),
+        }
+    }
+
+    /// The payload stored in the row's `detail` column.
+    pub fn detail(&self) -> serde_json::Value {
+        serde_json::json!({
+            "run_id": self.run_id,
+            "goal": self.goal,
+            "stop_reason": self.stop_reason,
+            "steps_completed": self.steps_completed,
+            "model_calls": self.model_calls,
+            "images_attached": self.images_attached,
+            "failed_step": self.failed_step.as_ref().map(|s| serde_json::json!({
+                "step": s.step,
+                "action": s.action,
+                "result": s.result,
+                "verification": s.verification,
+                "rung": s.rung,
+            })),
+            "last_screenshot_ref": self.last_screenshot_ref,
+            "rung_distribution": self.rung_distribution,
+            "handoff": self.handoff,
+            "steps": self.step_lines,
+        })
+    }
+}
 
 /// The badcase for a run that stopped short, or `None` when it did not.
 pub fn failure_of(
@@ -41,7 +131,7 @@ pub fn failure_of(
 
     let failed_step = checkpoint.first_failed_step().map(|step| RunStepRecord {
         step: step.step,
-        action: crate::computer::driver::describe_action(&step.action),
+        action: crate::describe::describe_action(&step.action),
         result: step.result.clone(),
         verification: verification_word(step.verification).to_string(),
         rung: step.rung.map(|r| r.rung_name().to_string()),
@@ -75,11 +165,11 @@ pub fn failure_of(
             .completed
             .iter()
             .map(|s| {
-                crate::computer::run_store::step_line(
+                crate::run_store::step_line(
                     s.step,
-                    &crate::computer::driver::describe_action(&s.action),
+                    &crate::describe::describe_action(&s.action),
                     &s.result,
-                    crate::computer::run_store::verdict_word(s.verification),
+                    crate::run_store::verdict_word(s.verification),
                 )
             })
             .collect(),
@@ -116,10 +206,10 @@ fn verification_word(verification: StepVerification) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::computer::run_registry::ComputerRun;
-    use crate::computer::run_store::{Checkpoint, CompletedStep};
-    use crate::computer::types::{ClickTarget, DesktopAction, MouseButton, Rung};
-    use crate::computer::use_loop::LoopConfig;
+    use crate::run_registry::ComputerRun;
+    use crate::run_store::{Checkpoint, CompletedStep};
+    use crate::types::{ClickTarget, DesktopAction, MouseButton, Rung};
+    use crate::use_loop::LoopConfig;
 
     fn checkpoint_with(steps: Vec<CompletedStep>, reason: StopReason) -> Checkpoint {
         let mut cp = Checkpoint::new("run-1", "export the report as CSV", &LoopConfig::default());
@@ -212,13 +302,13 @@ mod tests {
     #[test]
     fn the_handoff_is_carried_verbatim() {
         let run = ComputerRun::new("run-1", "export the report as CSV");
-        let history = vec![crate::computer::use_loop::StepRecord {
+        let history = vec![crate::use_loop::StepRecord {
             step: 0,
             action: DesktopAction::Click {
-                target: ClickTarget::Coordinate(crate::computer::Point { x: 1, y: 2 }),
+                target: ClickTarget::Coordinate(crate::Point { x: 1, y: 2 }),
                 button: MouseButton::Left,
             },
-            result: crate::computer::ActionResult::error("no effect"),
+            result: crate::ActionResult::error("no effect"),
             verification: StepVerification::Failed,
             screenshot_before: None,
             screenshot_after: None,
@@ -226,8 +316,7 @@ mod tests {
             sensitive: false,
             aim_missed: None,
         }];
-        let note =
-            crate::computer::handoff::note_for(&run, &history, "stuck", StopReason::NeedHelp);
+        let note = crate::handoff::note_for(&run, &history, "stuck", StopReason::NeedHelp);
         let cp = checkpoint_with(history_to_steps(&history), StopReason::NeedHelp);
         let record = failure_of(&cp, Some(&note)).expect("a failure");
 
@@ -267,7 +356,7 @@ mod tests {
         assert_eq!(a.signature(), b.signature());
     }
 
-    fn history_to_steps(history: &[crate::computer::use_loop::StepRecord]) -> Vec<CompletedStep> {
+    fn history_to_steps(history: &[crate::use_loop::StepRecord]) -> Vec<CompletedStep> {
         history
             .iter()
             .map(|r| CompletedStep {
