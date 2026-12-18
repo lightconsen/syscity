@@ -37,8 +37,8 @@
 //! touched the screen. This module answers the same question at step 0, and
 //! answers it for every step at once.
 
-use crate::computer::element_index::{ResolveError, UiSnapshot};
-use crate::computer::types::{ClickTarget, DesktopAction};
+use crate::element_index::{ResolveError, UiSnapshot};
+use crate::types::{ClickTarget, DesktopAction};
 
 /// One step that cannot be replayed unambiguously.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -164,9 +164,9 @@ pub fn refuse(workflow: &str, found: &[AmbiguousStep]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::computer::element_index::assign_ids;
-    use crate::computer::types::{Point, Rect, Tri};
-    use crate::computer::UiElement;
+    use crate::element_index::assign_ids;
+    use crate::types::{Point, Rect, Tri};
+    use crate::UiElement;
 
     fn element(role: &str, label: Option<&str>, x: i32) -> UiElement {
         UiElement {
@@ -193,7 +193,7 @@ mod tests {
     fn click(target: ClickTarget) -> DesktopAction {
         DesktopAction::Click {
             target,
-            button: crate::computer::MouseButton::Left,
+            button: crate::MouseButton::Left,
         }
     }
 

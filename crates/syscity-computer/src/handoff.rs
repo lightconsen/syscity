@@ -21,9 +21,9 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::computer::run_budget::StopReason;
-use crate::computer::run_registry::{ComputerRun, RunPhase};
-use crate::computer::use_loop::{StepRecord, StepVerification};
+use crate::run_budget::StopReason;
+use crate::run_registry::{ComputerRun, RunPhase};
+use crate::use_loop::{StepRecord, StepVerification};
 
 /// The four-part handoff.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -103,7 +103,7 @@ pub fn note_for(
         format!(
             "step {} — {} ({})",
             last.step + 1,
-            crate::computer::driver::describe_action(&last.action),
+            crate::describe::describe_action(&last.action),
             last.result.message
         )
     } else {
@@ -125,7 +125,7 @@ fn describe(record: &StepRecord) -> String {
     let mut line = format!(
         "{}. {} → {}",
         record.step + 1,
-        crate::computer::driver::describe_action(&record.action),
+        crate::describe::describe_action(&record.action),
         truncate(&record.result.message, 120)
     );
     // A person picking this up faces the same choice the model did, and has
@@ -196,8 +196,8 @@ pub fn phase_of(reason: StopReason) -> RunPhase {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::computer::types::{ClickTarget, DesktopAction, MouseButton};
-    use crate::computer::ActionResult;
+    use crate::types::{ClickTarget, DesktopAction, MouseButton};
+    use crate::ActionResult;
 
     fn record(step: usize, verified: StepVerification, message: &str) -> StepRecord {
         StepRecord {
@@ -253,7 +253,7 @@ mod tests {
     async fn a_missed_click_says_where_it_aimed() {
         let run = ComputerRun::new("r1", "g");
         let mut missed = record(0, StepVerification::Unverifiable, "clicked");
-        missed.aim_missed = Some(crate::computer::Rect::new(12, 24, 64, 64));
+        missed.aim_missed = Some(crate::Rect::new(12, 24, 64, 64));
         let note = note_for(&run, &[missed], "stuck", StopReason::NeedHelp);
 
         assert_eq!(note.tried.len(), 1);

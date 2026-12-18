@@ -37,8 +37,8 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use tracing::{info, warn};
 
-use crate::computer::screen_recorder::{RecorderConfig, ScreenRecorder, StreamingEncoder};
-use crate::computer::VideoFrame;
+use crate::screen_recorder::{RecorderConfig, ScreenRecorder, StreamingEncoder};
+use crate::VideoFrame;
 
 /// How often the supervisor asks whether the recording is still going.
 ///
@@ -111,7 +111,7 @@ impl std::fmt::Display for CaptureError {
 /// this check exists so `record_start` can say "no" immediately instead of
 /// spawning a supervisor that will fail five seconds later.
 pub async fn encoder_available() -> bool {
-    crate::computer::screen_recorder::resolve_or_download_ffmpeg()
+    crate::screen_recorder::resolve_or_download_ffmpeg()
         .await
         .is_ok()
 }
@@ -128,7 +128,7 @@ pub async fn encoder_available() -> bool {
 /// stop" — when the recording it belongs to stops, whoever stopped it — and no
 /// second place that can forget to.
 pub async fn start_capture(
-    recording: Arc<crate::planner::workflow::Recording>,
+    recording: Arc<dyn crate::paths::RecordingSession>,
     session: u64,
     name: Option<String>,
     dir: PathBuf,
@@ -198,7 +198,7 @@ pub struct CaptureCreator {
     encoder: Option<StreamingEncoder>,
     rx: mpsc::Receiver<VideoFrame>,
     path: PathBuf,
-    recording: Arc<crate::planner::workflow::Recording>,
+    recording: Arc<dyn crate::paths::RecordingSession>,
     session: u64,
 }
 
@@ -285,7 +285,7 @@ impl CaptureCreator {
 }
 
 /// Where a recording's video lives.
-pub fn video_dir(paths: &crate::dirs::SyscityPaths) -> PathBuf {
+pub fn video_dir<P: crate::paths::WorkspacePaths + ?Sized>(paths: &P) -> PathBuf {
     paths.artifacts_dir().join("computer-recordings")
 }
 

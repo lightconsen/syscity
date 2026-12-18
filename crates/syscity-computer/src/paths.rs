@@ -23,3 +23,39 @@ pub fn ms_timestamp() -> u128 {
         .unwrap_or_default()
         .as_millis()
 }
+
+/// Filesystem roots needed by adapters that write temporary capture files or
+/// place recording videos.
+pub trait WorkspacePaths: Send + Sync {
+    /// Directory staging workspace files under.
+    fn workspace_data_dir(&self) -> PathBuf;
+    /// Directory holding generated artifacts.
+    fn artifacts_dir(&self) -> PathBuf;
+}
+
+impl WorkspacePaths for PathBuf {
+    fn workspace_data_dir(&self) -> PathBuf {
+        self.clone()
+    }
+
+    fn artifacts_dir(&self) -> PathBuf {
+        self.join("artifacts")
+    }
+}
+
+impl<T: WorkspacePaths + ?Sized> WorkspacePaths for std::sync::Arc<T> {
+    fn workspace_data_dir(&self) -> PathBuf {
+        (**self).workspace_data_dir()
+    }
+
+    fn artifacts_dir(&self) -> PathBuf {
+        (**self).artifacts_dir()
+    }
+}
+
+/// Status of a workflow recording, needed by the video supervisor to stop when
+/// the recording ends.
+pub trait RecordingSession: Send + Sync {
+    /// Id of the recording in progress, or `None` once it has stopped.
+    fn session_id(&self) -> Option<u64>;
+}

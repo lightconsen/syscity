@@ -38,14 +38,17 @@ if no section matches, the release falls back to auto-generated notes.
   execution control (`ExecutionController`/`RuntimeState`), desktop approval
   task-local (`DesktopGrant`), the page actor seam, rule-based failure
   reflection, rollback snapshots, system monitoring, the headless adapter,
-  and the macOS/Linux/Windows platform adapters (with macOS hit-test and
-  permission helpers) now live in an independent crate; `syscity::computer::*`
-  re-exports them unchanged. Platform tools are reached through the
-  `PlatformBackend` seam, implemented in syscity by `RegistryPlatformBackend`
-  over `ToolRegistry`; root-only pieces stay injected through seams
-  (`ReadBackOcr` for OCR read-back, `VisionConfigLike` for vision config).
-  CI and `scripts/ci-check.sh` run the crate's tests with and without
-  `vision`.
+  macOS/Linux/Windows platform adapters (with macOS hit-test and permission
+  helpers), the AT-SPI2 reader, remote SSH control adapter, OSWorld HTTP
+  remote desktop adapter, image budget, recording supervisor, run budget,
+  run registry, handoff notes, and replay preflight now live in an
+  independent crate; `syscity::computer::*` re-exports them unchanged.
+  Platform tools are reached through the `PlatformBackend` seam implemented by
+  root `RegistryPlatformBackend` over `ToolRegistry`; root-only pieces stay
+  injected through seams (`ReadBackOcr`, `VisionConfigLike`,
+  `WorkspacePaths`/`RecordingSession`, and `RunBudgetConfig` re-exported by
+  root config). CI and `scripts/ci-check.sh` run the crate's tests with and
+  without `vision`.
 
 ### Removed
 

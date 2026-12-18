@@ -20,10 +20,12 @@ ToolRegistry ──→ CapabilitySet ──→ xdotool / SendKeys / AXUIElement
   screenshot encoder, screen recorder, watch/watch registry, perception hub,
   wait helpers, session/use-loop orchestration, execution control, desktop
   approval grant, page actor seam, reflection, rollback, system monitor,
-  headless adapter, macOS/Linux/Windows platform adapters and the
-  `PlatformBackend` tool-execution seam); re-exported here as
-  `syscity::computer::*`. Root-only concerns are injected through seams such
-  as `ReadBackOcr`, `VisionConfigLike`, and `RegistryPlatformBackend` over
+  headless adapter, macOS/Linux/Windows platform adapters, `PlatformBackend`
+  tool-execution seam, remote SSH and OSWorld HTTP desktop adapters, image
+  budget, recording supervisor, run budget/registry, handoff notes and replay
+  preflight); re-exported here as `syscity::computer::*`. Root-only concerns
+  are injected through seams such as `ReadBackOcr`, `VisionConfigLike`,
+  `WorkspacePaths`/`RecordingSession`, and `RegistryPlatformBackend` over
   `ToolRegistry`.
 - **`ComputerAdapter` trait** — Cross-platform adapter for desktop perception and action
 - **`types.rs`** — Core types: `DesktopAction`, `Screenshot`, `UiElement`, `Rect`, `Point`, etc.

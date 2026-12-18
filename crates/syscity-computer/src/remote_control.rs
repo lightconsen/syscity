@@ -9,10 +9,10 @@
 //! ```rust,no_run
 //! use std::sync::Arc;
 //!
-//! use syscity::computer::remote_control::{
+//! use syscity_computer::remote_control::{
 //!     RemoteControlAdapter, RemoteControlConfig, RemoteProtocol,
 //! };
-//! use syscity::computer::ComputerAdapter;
+//! use syscity_computer::ComputerAdapter;
 //!
 //! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
 //! let config = RemoteControlConfig {
@@ -25,7 +25,7 @@
 //!     ..Default::default()
 //! };
 //! // The adapter resolves its workspace staging dir against this root.
-//! let paths = Arc::new(syscity::dirs::SyscityPaths::from_env());
+//! let paths = Arc::new(std::path::PathBuf::from("/tmp/syscity"));
 //! let adapter = RemoteControlAdapter::new(config, paths).await?;
 //! let screenshot = adapter.screenshot(None).await?;
 //! # Ok(())
@@ -40,9 +40,9 @@ use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tracing::{info, warn};
 
-use crate::computer::element_index::{parse_element_id, ActionTarget, ResolveError, SnapshotCache};
-use crate::computer::screenshot_encoder::maybe_encode_screenshot;
-use crate::computer::{
+use crate::element_index::{parse_element_id, ActionTarget, ResolveError, SnapshotCache};
+use crate::screenshot_encoder::maybe_encode_screenshot;
+use crate::{
     ActionResult, ClickTarget, ComputerAdapter, ComputerError, DesktopAction, MouseButton, Point,
     Rect, Result, Screenshot, Tri, UiElement, WaitCondition,
 };
@@ -152,7 +152,7 @@ pub struct RemoteControlAdapter {
     config: RemoteControlConfig,
     remote_os: RemoteOs,
     /// Layout root the workspace staging directory resolves against.
-    paths: std::sync::Arc<crate::dirs::SyscityPaths>,
+    paths: std::sync::Arc<dyn crate::paths::WorkspacePaths>,
     /// Trees handed to callers, so an element id can be resolved back to the
     /// element it named. Without this the ids in the outline are empty and the
     /// only thing a caller can aim at is a coordinate — which is what made a
@@ -378,7 +378,7 @@ fn linux_tool_takes_a_region(tool: &str) -> bool {
 /// bright cursor-line would be reported blank and refused — a false refusal is
 /// worse than the cost of one pass over a decoded frame that was just decoded
 /// anyway.
-#[cfg(feature = "image")]
+#[cfg(feature = "vision")]
 fn is_blank_frame(img: &image::DynamicImage) -> bool {
     let img = img.to_rgb8();
     let (width, height) = img.dimensions();
@@ -397,7 +397,7 @@ impl RemoteControlAdapter {
     /// unreachable or SSH authentication fails.
     pub async fn new(
         config: RemoteControlConfig,
-        paths: std::sync::Arc<crate::dirs::SyscityPaths>,
+        paths: std::sync::Arc<dyn crate::paths::WorkspacePaths>,
     ) -> Result<Self> {
         let mut adapter = Self {
             config,
@@ -417,7 +417,7 @@ impl RemoteControlAdapter {
     /// Create without probing (useful in tests).
     pub fn new_unchecked(
         config: RemoteControlConfig,
-        paths: std::sync::Arc<crate::dirs::SyscityPaths>,
+        paths: std::sync::Arc<dyn crate::paths::WorkspacePaths>,
     ) -> Self {
         Self {
             config,
@@ -646,7 +646,7 @@ impl RemoteControlAdapter {
                 let files_dir = self.paths.workspace_data_dir().join("files");
                 let _ = std::fs::create_dir_all(&files_dir);
                 let temp_path =
-                    files_dir.join(format!("remote_{}.png", crate::utils::ms_timestamp()));
+                    files_dir.join(format!("remote_{}.png", crate::paths::ms_timestamp()));
                 if let Err(e) = tokio::fs::write(&temp_path, &raw_bytes).await {
                     tracing::warn!("Failed to write temp file '{}': {}", temp_path.display(), e);
                 }
@@ -665,7 +665,7 @@ impl RemoteControlAdapter {
                     }
                 }
 
-                #[cfg(feature = "image")]
+                #[cfg(feature = "vision")]
                 let (width, height, blank) = if let Ok(img) = image::load_from_memory(&final_bytes)
                 {
                     let blank = is_blank_frame(&img);
@@ -673,7 +673,7 @@ impl RemoteControlAdapter {
                 } else {
                     (0, 0, false)
                 };
-                #[cfg(not(feature = "image"))]
+                #[cfg(not(feature = "vision"))]
                 let (width, height, blank) = (0, 0, false);
 
                 if blank {
@@ -727,7 +727,7 @@ impl RemoteControlAdapter {
             .paths
             .workspace_data_dir()
             .join("files")
-            .join(format!("remote_{}.png", crate::utils::ms_timestamp()));
+            .join(format!("remote_{}.png", crate::paths::ms_timestamp()));
         if let Err(e) = tokio::fs::write(&temp_path, &raw_bytes).await {
             tracing::warn!("Failed to write temp file '{}': {}", temp_path.display(), e);
         }
@@ -744,7 +744,7 @@ impl RemoteControlAdapter {
 
         let base64 =
             base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &final_bytes);
-        #[cfg(feature = "image")]
+        #[cfg(feature = "vision")]
         let (width, height) = {
             match image::load_from_memory(&final_bytes) {
                 Ok(img) => {
@@ -763,7 +763,7 @@ impl RemoteControlAdapter {
                 Err(_) => (0, 0),
             }
         };
-        #[cfg(not(feature = "image"))]
+        #[cfg(not(feature = "vision"))]
         let (width, height) = (0, 0);
 
         Ok(Screenshot::new(base64, width, height))
@@ -801,7 +801,7 @@ impl RemoteControlAdapter {
                 .paths
                 .workspace_data_dir()
                 .join("files")
-                .join(format!("remote_{}.png", crate::utils::ms_timestamp()));
+                .join(format!("remote_{}.png", crate::paths::ms_timestamp()));
             if let Err(e) = tokio::fs::write(&temp_path, &decoded).await {
                 tracing::warn!("Failed to write temp file '{}': {}", temp_path.display(), e);
             }
@@ -820,7 +820,7 @@ impl RemoteControlAdapter {
             b64.to_string()
         };
 
-        #[cfg(feature = "image")]
+        #[cfg(feature = "vision")]
         let (width, height) = {
             if let Ok(bytes) =
                 base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &final_b64)
@@ -834,7 +834,7 @@ impl RemoteControlAdapter {
                 (0, 0)
             }
         };
-        #[cfg(not(feature = "image"))]
+        #[cfg(not(feature = "vision"))]
         let (width, height) = (0, 0);
 
         Ok(Screenshot::new(final_b64, width, height))
@@ -956,7 +956,7 @@ public class SCMouse {{
                         "-e",
                         &format!(
                             "tell application \"System Events\" to keystroke \"{}\"",
-                            crate::computer::platform::common::apple_script_escape(text)
+                            crate::platform_common::apple_script_escape(text)
                         ),
                     ],
                 )
@@ -986,12 +986,12 @@ public class SCMouse {{
         let joined = match self.remote_os {
             RemoteOs::Linux => keys
                 .iter()
-                .map(|k| crate::computer::evdev_key_name(k))
+                .map(|k| crate::evdev_key_name(k))
                 .collect::<Vec<_>>()
                 .join("+"),
             RemoteOs::Macos => keys
                 .iter()
-                .map(|k| match crate::computer::canonical_key(k) {
+                .map(|k| match crate::canonical_key(k) {
                     "enter" => "return".to_string(),
                     "escape" => "esc".to_string(),
                     other => other.to_string(),
@@ -1000,7 +1000,7 @@ public class SCMouse {{
                 .join("+"),
             RemoteOs::Windows => keys
                 .iter()
-                .map(|k| match crate::computer::canonical_key(k) {
+                .map(|k| match crate::canonical_key(k) {
                     "enter" => "~".to_string(),
                     "space" => " ".to_string(),
                     other => other.to_string(),
@@ -1067,7 +1067,7 @@ public class SCMouse {{
         // that reaches a terminal's text area, is what makes the ids in the
         // outline name a control in *any* window. Sharing the script with the
         // local readers means both sides report completeness identically.
-        let py_script = crate::computer::platform::atspi::desktop_python_script(UI_TREE_DEPTH);
+        let py_script = crate::atspi::desktop_python_script(UI_TREE_DEPTH);
         let output = self.run_remote("python3", &["-c", &py_script]).await;
         if let Ok(out) = output {
             if out.status.success() {
@@ -1078,9 +1078,7 @@ public class SCMouse {{
                         .and_then(|v| v.as_str())
                         .filter(|s| !s.is_empty())
                         .map(String::from);
-                    if let Some(element) =
-                        crate::computer::ui_element_from_accessibility_json(&tree)
-                    {
+                    if let Some(element) = crate::ui_element_from_accessibility_json(&tree) {
                         return Ok(self.snapshots.store(vec![element], app).await.roots);
                     }
                 }
@@ -1257,8 +1255,8 @@ impl ComputerAdapter for RemoteControlAdapter {
         }
     }
 
-    async fn display_geometry(&self) -> Result<crate::computer::display::DisplayGeometry> {
-        use crate::computer::display;
+    async fn display_geometry(&self) -> Result<crate::display::DisplayGeometry> {
+        use crate::display;
         // The displays belong to the remote host; probing this machine would
         // describe the wrong screen. Ask the remote side and parse with the
         // same parsers the local probes use, so a remote desktop gets the same
@@ -1318,7 +1316,7 @@ impl ComputerAdapter for RemoteControlAdapter {
             }
             // Unknown OS: the honest answer is "unknown", and callers must not
             // convert coordinates on a guess.
-            RemoteOs::Unknown => Ok(crate::computer::display::DisplayGeometry::default()),
+            RemoteOs::Unknown => Ok(crate::display::DisplayGeometry::default()),
         }
     }
 
@@ -1704,6 +1702,10 @@ impl ComputerAdapter for RemoteControlAdapter {
 mod tests {
     use super::*;
 
+    fn test_paths() -> std::sync::Arc<dyn crate::paths::WorkspacePaths> {
+        std::sync::Arc::new(std::path::PathBuf::from("/tmp"))
+    }
+
     #[test]
     fn test_remote_os_from_uname() {
         assert_eq!(RemoteOs::from_uname("Linux"), RemoteOs::Linux);
@@ -1727,10 +1729,8 @@ mod tests {
 
     #[test]
     fn test_remote_control_adapter_debug() {
-        let adapter = RemoteControlAdapter::new_unchecked(
-            RemoteControlConfig::default(),
-            crate::dirs::paths(),
-        );
+        let adapter =
+            RemoteControlAdapter::new_unchecked(RemoteControlConfig::default(), test_paths());
         let debug = format!("{:?}", adapter);
         assert!(debug.contains("RemoteControlAdapter"));
     }
@@ -1749,7 +1749,7 @@ mod tests {
                 ssh_extra_args: vec!["-o".to_string(), "Compression=yes".to_string()],
                 connect_timeout: Duration::from_secs(5),
             },
-            crate::dirs::paths(),
+            test_paths(),
         );
 
         let cmd = adapter.ssh_cmd();
@@ -1960,7 +1960,7 @@ mod tests {
     /// A machine that is up with no session logged in answers every capture
     /// with one flat colour. Returning it as a screenshot is how a run decides
     /// against a screen that holds nothing and then clicks into it.
-    #[cfg(feature = "image")]
+    #[cfg(feature = "vision")]
     #[test]
     fn a_flat_frame_is_blank_and_any_content_is_not() {
         let flat = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
@@ -2018,7 +2018,7 @@ mod tests {
     }
 
     fn adapter() -> RemoteControlAdapter {
-        RemoteControlAdapter::new_unchecked(RemoteControlConfig::default(), crate::dirs::paths())
+        RemoteControlAdapter::new_unchecked(RemoteControlConfig::default(), test_paths())
     }
 
     /// A stored snapshot's path id resolves to the element it named, with the

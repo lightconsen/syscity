@@ -665,24 +665,7 @@ pub struct VisionConfig {
     pub timeout_secs: u64,
 }
 
-/// Ceilings for a single computer-use run.
-///
-/// These exist because the default shape of a loop — 30 steps, one model call
-/// and one full-screen image each — is expensive enough that an ungoverned run
-/// can spend a day's budget in minutes without anyone being able to say
-/// afterwards where it went. The counters are per *run*, not per request: the
-/// existing eight-image cap limits one request, so a thirty-step run satisfies
-/// it every single step and still attaches thirty images.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RunBudgetConfig {
-    /// Maximum model calls in one run. Slightly above `max_steps` so a retry
-    /// has room.
-    #[serde(default = "default_max_calls_per_run")]
-    pub max_calls_per_run: usize,
-    /// Maximum images attached across the whole run.
-    #[serde(default = "default_max_images_per_run")]
-    pub max_images_per_run: usize,
-}
+pub use syscity_computer::run_budget::RunBudgetConfig;
 
 fn default_screenshot_max_width() -> u32 {
     1024
@@ -716,14 +699,6 @@ fn default_vision_timeout_secs() -> u64 {
     10
 }
 
-fn default_max_calls_per_run() -> usize {
-    40
-}
-
-fn default_max_images_per_run() -> usize {
-    15
-}
-
 impl Default for VisionConfig {
     fn default() -> Self {
         Self {
@@ -733,15 +708,6 @@ impl Default for VisionConfig {
             model_dir: String::new(),
             ocr: default_ocr_preset(),
             timeout_secs: default_vision_timeout_secs(),
-        }
-    }
-}
-
-impl Default for RunBudgetConfig {
-    fn default() -> Self {
-        Self {
-            max_calls_per_run: default_max_calls_per_run(),
-            max_images_per_run: default_max_images_per_run(),
         }
     }
 }

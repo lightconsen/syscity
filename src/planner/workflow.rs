@@ -685,6 +685,12 @@ struct RecordingSession {
     recorder: WorkflowRecorder,
 }
 
+impl syscity_computer::paths::RecordingSession for Recording {
+    fn session_id(&self) -> Option<u64> {
+        Recording::session_id(self)
+    }
+}
+
 impl Recording {
     pub fn new() -> Self {
         Self::default()

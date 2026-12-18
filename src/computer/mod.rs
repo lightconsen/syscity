@@ -22,17 +22,9 @@ use crate::tools::ToolRegistry;
 
 pub mod driver;
 pub mod failure;
-pub mod handoff;
-pub mod image_budget;
-pub mod recording;
 /// Clients for a desktop that lives on another machine — the benchmark
 /// harnesses (OSWorld, Cua Bench) own the VM and this side drives it.
-pub mod remote;
-pub mod remote_control;
-pub mod replay_preflight;
-pub mod run_budget;
 pub mod run_executor;
-pub mod run_registry;
 pub mod run_store;
 // The vision module itself is always compiled: its heavy ONNX/OCR
 // submodules are feature-gated internally, while `screen_state` (used by
@@ -42,8 +34,6 @@ pub mod vision;
 mod registry_backend;
 
 pub mod platform;
-
-pub use remote_control::{RemoteControlAdapter, RemoteControlConfig, RemoteProtocol};
 
 pub use syscity_computer::*;
 

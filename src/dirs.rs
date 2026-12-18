@@ -373,6 +373,16 @@ pub struct InvalidProfile {
     pub reason: &'static str,
 }
 
+impl syscity_computer::paths::WorkspacePaths for SyscityPaths {
+    fn workspace_data_dir(&self) -> PathBuf {
+        SyscityPaths::workspace_data_dir(self)
+    }
+
+    fn artifacts_dir(&self) -> PathBuf {
+        SyscityPaths::artifacts_dir(self)
+    }
+}
+
 impl std::fmt::Display for InvalidProfile {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "invalid profile name {:?}: {}", self.name, self.reason)

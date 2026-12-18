@@ -1,6 +1,6 @@
 //! Shrinking a screenshot for the *model's* context, not for a network link.
 //!
-//! [`crate::computer::screenshot_encoder`] already resizes screenshots, but its
+//! [`crate::screenshot_encoder`] already resizes screenshots, but its
 //! axis is bandwidth: it asks [`NetworkCondition`] how far the image has to
 //! travel and picks resolution and quality from that. On a local machine the
 //! answer is `Local` — 1920 px, PNG, quality 90 — because a loopback link
@@ -22,8 +22,11 @@
 //! that feature the file is returned untouched, which the caller can see from
 //! the returned [`EncodedImage`] rather than having to guess.
 
+#[cfg(feature = "vision")]
 use std::path::PathBuf;
 
+#[cfg(feature = "vision")]
+use crate::ComputerError;
 use serde::{Deserialize, Serialize};
 
 /// Ceiling and format for images handed to the model.
@@ -120,7 +123,7 @@ mod inner {
     /// format is where most of the size difference is for a UI screenshot.
     pub fn encode(png: &[u8], limit: &ImageLimit) -> crate::Result<EncodedImage> {
         let img = image::load_from_memory(png)
-            .map_err(|e| crate::error::SyscityError::Internal(format!("decode screenshot: {e}")))?;
+            .map_err(|e| ComputerError::Other(format!("decode screenshot: {e}")))?;
         let src_w = img.width();
         let wants_resize = src_w > limit.max_width;
 
@@ -136,7 +139,7 @@ mod inner {
         if limit.format == "png" {
             out_img
                 .write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
-                .map_err(|e| crate::error::SyscityError::Internal(format!("encode png: {e}")))?;
+                .map_err(|e| ComputerError::Other(format!("encode png: {e}")))?;
         } else {
             // JPEG has no alpha channel. Composite transparent pixels over
             // white rather than simply dropping alpha, which would turn a
@@ -158,7 +161,7 @@ mod inner {
                 image::codecs::jpeg::JpegEncoder::new_with_quality(&mut cursor, limit.jpeg_quality);
             encoder
                 .encode(rgb.as_raw(), rgb.width(), rgb.height(), image::ExtendedColorType::Rgb8)
-                .map_err(|e| crate::error::SyscityError::Internal(format!("encode jpeg: {e}")))?;
+                .map_err(|e| ComputerError::Other(format!("encode jpeg: {e}")))?;
         }
 
         Ok(EncodedImage {
@@ -178,9 +181,8 @@ mod inner {
         path: &std::path::Path,
         limit: &ImageLimit,
     ) -> crate::Result<(PathBuf, EncodedImage)> {
-        let bytes = std::fs::read(path).map_err(|e| crate::error::SyscityError::Storage {
-            context: format!("read screenshot {}", path.display()),
-            details: e.to_string(),
+        let bytes = std::fs::read(path).map_err(|e| {
+            ComputerError::Other(format!("read screenshot {}: {}", path.display(), e))
         })?;
         let encoded = encode(&bytes, limit)?;
         Ok((path.to_path_buf(), encoded))
@@ -287,7 +289,7 @@ mod tests {
     /// bandwidth encoder's most expensive setting, or the wrong axis is back.
     #[test]
     fn the_default_is_not_the_bandwidth_encoder_local_setting() {
-        let local = crate::computer::screenshot_encoder::NetworkCondition::Local;
+        let local = crate::screenshot_encoder::NetworkCondition::Local;
         assert!(ImageLimit::default().max_width < local.max_width());
         assert_eq!(ImageLimit::default().format, "jpeg");
         assert_ne!(local.preferred_format(), ImageLimit::default().format);

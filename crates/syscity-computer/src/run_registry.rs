@@ -22,9 +22,8 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
 
-use crate::acp::config::RuntimeState;
-use crate::acp::ExecutionController;
-use crate::computer::run_budget::{RunSummary, StopReason};
+use crate::control::{ExecutionController, RuntimeState};
+use crate::run_budget::{RunSummary, StopReason};
 
 /// How many finished runs the registry keeps.
 ///
@@ -292,7 +291,7 @@ pub fn finalize(
     cancelled: bool,
     stop_reason: StopReason,
     steps: usize,
-    budget: &crate::computer::run_budget::RunBudget,
+    budget: &crate::run_budget::RunBudget,
 ) {
     state.step = steps;
     state.phase = if cancelled {

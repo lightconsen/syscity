@@ -20,7 +20,39 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::RunBudgetConfig;
+/// Ceilings for a single computer-use run.
+///
+/// The counters are per run, not per request: the eight-image cap limits one
+/// request, while a thirty-step run attaches one image per step.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct RunBudgetConfig {
+    /// Maximum model calls in one run. Slightly above `max_steps` so a retry
+    /// has room.
+    #[serde(default = "default_max_calls_per_run")]
+    pub max_calls_per_run: usize,
+    /// Maximum images attached across the whole run.
+    #[serde(default = "default_max_images_per_run")]
+    pub max_images_per_run: usize,
+}
+
+/// Default model-call ceiling for one run.
+pub fn default_max_calls_per_run() -> usize {
+    40
+}
+
+/// Default image-attachment ceiling for one run.
+pub fn default_max_images_per_run() -> usize {
+    15
+}
+
+impl Default for RunBudgetConfig {
+    fn default() -> Self {
+        Self {
+            max_calls_per_run: default_max_calls_per_run(),
+            max_images_per_run: default_max_images_per_run(),
+        }
+    }
+}
 
 /// Why a run ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -427,7 +459,7 @@ pub struct PerceptionInputs {
     /// to re-read a screen that will answer the same way — while the scan that
     /// could have looked was never asked to.
     ///
-    /// [`UiElement::tree_is_complete`]: crate::computer::types::UiElement::tree_is_complete
+    /// [`UiElement::tree_is_complete`]: crate::types::UiElement::tree_is_complete
     pub tree_unread: bool,
     /// The previous step's verification, if there was one.
     pub last_verified: Option<bool>,

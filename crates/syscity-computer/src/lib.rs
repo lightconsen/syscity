@@ -15,6 +15,7 @@ pub use ocr::{OcrText, ReadBackOcr};
 pub use page::{PageAction, PageActor, PageTarget};
 pub use perception::{PerceptionConfig, PerceptionHub};
 pub use platform_common::{has_display_server, has_wayland, has_x11};
+pub use remote_control::{RemoteControlAdapter, RemoteControlConfig, RemoteProtocol};
 pub use rollback::{RollbackManager, Snapshot};
 pub use screen_recorder::{
     resolve_or_download_ffmpeg, RecorderConfig, Rect as RecorderRect, ScreenRecorder, StreamSink,
@@ -27,13 +28,16 @@ pub use verification::{VerificationConfig, VerificationCriteria, VerificationEng
 
 pub mod app_scope;
 pub mod approval;
+pub mod atspi;
 pub mod backend;
 pub mod budget;
 pub mod control;
 pub mod describe;
 pub mod display;
 pub mod element_index;
+pub mod handoff;
 pub mod headless;
+pub mod image_budget;
 pub mod keys;
 pub mod ocr;
 pub mod page;
@@ -46,8 +50,14 @@ pub mod platform_linux;
 pub mod platform_macos;
 #[cfg(target_os = "windows")]
 pub mod platform_windows;
+pub mod recording;
 pub mod reflection;
+pub mod remote;
+pub mod remote_control;
+pub mod replay_preflight;
 pub mod rollback;
+pub mod run_budget;
+pub mod run_registry;
 pub mod screen_recorder;
 pub mod screen_state;
 pub mod screenshot_encoder;

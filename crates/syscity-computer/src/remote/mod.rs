@@ -21,7 +21,7 @@
 
 use std::time::Duration;
 
-use crate::computer::Result;
+use crate::Result;
 
 pub mod osworld;
 
@@ -79,7 +79,7 @@ impl Transport {
             .timeout(config.request_timeout)
             .build()
             .map_err(|e| {
-                crate::computer::ComputerError::ToolFailed(format!(
+                crate::ComputerError::ToolFailed(format!(
                     "could not build the remote desktop HTTP client: {e}"
                 ))
             })?;
@@ -118,9 +118,7 @@ impl Transport {
         }
 
         let response = request.send().await.map_err(|e| {
-            crate::computer::ComputerError::ToolFailed(format!(
-                "remote desktop {method} {path} failed: {e}"
-            ))
+            crate::ComputerError::ToolFailed(format!("remote desktop {method} {path} failed: {e}"))
         })?;
 
         let status = response.status();
@@ -130,7 +128,7 @@ impl Transport {
             .and_then(|value| value.to_str().ok())
             .map(str::to_string);
         let bytes = response.bytes().await.map_err(|e| {
-            crate::computer::ComputerError::ToolFailed(format!(
+            crate::ComputerError::ToolFailed(format!(
                 "remote desktop {method} {path}: could not read the response: {e}"
             ))
         })?;
@@ -144,7 +142,7 @@ impl Transport {
                 .chars()
                 .take(300)
                 .collect::<String>();
-            return Err(crate::computer::ComputerError::ToolFailed(format!(
+            return Err(crate::ComputerError::ToolFailed(format!(
                 "remote desktop {method} {path} returned HTTP {status}: {first_line}"
             )));
         }
@@ -156,7 +154,7 @@ impl Transport {
 /// Parse a JSON body, with a message that says which endpoint lied.
 pub(crate) fn parse_json(path: &str, bytes: &[u8]) -> Result<serde_json::Value> {
     serde_json::from_slice(bytes).map_err(|e| {
-        crate::computer::ComputerError::ToolFailed(format!(
+        crate::ComputerError::ToolFailed(format!(
             "remote desktop {path} did not return JSON: {e} (body: {})",
             String::from_utf8_lossy(bytes)
                 .chars()

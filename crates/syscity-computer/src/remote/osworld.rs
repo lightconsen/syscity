@@ -19,11 +19,9 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use serde_json::{json, Value};
 
-use crate::computer::element_index::{parse_element_id, ActionTarget, ResolveError, SnapshotCache};
-use crate::computer::remote::{
-    envelope_error, parse_json, string_field, RemoteDesktopConfig, Transport,
-};
-use crate::computer::{
+use crate::element_index::{parse_element_id, ActionTarget, ResolveError, SnapshotCache};
+use crate::remote::{envelope_error, parse_json, string_field, RemoteDesktopConfig, Transport};
+use crate::{
     canonical_key, ActionResult, ClickTarget, ComputerAdapter, ComputerError, DesktopAction,
     DisplayGeometry, DisplayInfo, MouseButton, Rect, Result, Screenshot, ScrollDirection, Tri,
     UiElement, WaitCondition,
@@ -54,7 +52,7 @@ pub trait ActionSink: Send + Sync {
 pub struct OsworldDesktop {
     transport: Transport,
     /// Trees handed to callers, so an element id can be resolved back to the
-    /// element it named. See [`crate::computer::element_index`].
+    /// element it named. See [`crate::element_index`].
     snapshots: SnapshotCache,
     /// Last capture, reused only until an action invalidates it.
     shot: tokio::sync::Mutex<Option<(Instant, Screenshot)>>,
@@ -919,7 +917,7 @@ fn action_name(action: &DesktopAction) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::computer::Point;
+    use crate::Point;
 
     const TREE: &str = r#"<desktop-frame role="desktop frame" name="Desktop"
         x="0" y="0" width="1280" height="800">
