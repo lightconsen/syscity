@@ -21,7 +21,7 @@ ToolRegistry ──→ CapabilitySet ──→ xdotool / SendKeys / AXUIElement
   wait helpers, session/use-loop orchestration, execution control, desktop
   approval grant, page actor seam, reflection, rollback, system monitor,
   headless adapter, macOS/Linux/Windows platform adapters, `PlatformBackend`
-  tool-execution seam, remote SSH and OSWorld HTTP desktop adapters, image
+  tool-execution seam, shared platform screen-verdict rules, remote SSH and OSWorld HTTP desktop adapters, image
   budget, recording supervisor, run budget/registry, run checkpoint store,
   failure/badcase records, handoff notes, replay preflight, and the
   optional-`vision` OCR/OmniParser/model-download pipeline); re-exported here

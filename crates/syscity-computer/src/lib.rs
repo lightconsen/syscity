@@ -49,6 +49,7 @@ pub mod platform_common;
 pub mod platform_linux;
 #[cfg(target_os = "macos")]
 pub mod platform_macos;
+pub mod platform_screen;
 #[cfg(target_os = "windows")]
 pub mod platform_windows;
 pub mod recording;

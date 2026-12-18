@@ -39,7 +39,7 @@ if no section matches, the release falls back to auto-generated notes.
   task-local (`DesktopGrant`), the page actor seam, rule-based failure
   reflection, rollback snapshots, system monitoring, the headless adapter,
   macOS/Linux/Windows platform adapters (with macOS hit-test and permission
-  helpers), the AT-SPI2 reader, remote SSH control adapter, OSWorld HTTP
+  helpers), shared platform screen-verdict rules, the AT-SPI2 reader, remote SSH control adapter, OSWorld HTTP
   remote desktop adapter, image budget, recording supervisor, run budget,
   run registry, run checkpoints/`RunStore`, failure/badcase records,
   handoff notes, replay preflight, and the optional-vision model downloader,
