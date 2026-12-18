@@ -81,3 +81,14 @@ pub fn default_computer_runs_dir() -> PathBuf {
     };
     base.join("computer-runs")
 }
+
+/// Default directory for downloaded vision models (`<base>/models/vision`).
+pub fn default_vision_model_dir() -> PathBuf {
+    let base = match std::env::var_os("SYSCITY_HOME") {
+        Some(value) if !value.is_empty() => PathBuf::from(value),
+        _ => dirs::home_dir()
+            .unwrap_or_else(|| PathBuf::from("/tmp"))
+            .join(".syscity"),
+    };
+    base.join("models").join("vision")
+}

@@ -13,11 +13,9 @@
 //! Download from: https://hf-mirror.com/onnx-community/OmniParser-icon_detect_640x640
 
 use super::{DetectedElement, Rect};
-use crate::computer::types::Screenshot;
-use crate::computer::vision::{
-    decode_screenshot, image_to_nchw_tensor, normalize_image, resize_with_pad,
-};
-use crate::error::SyscityError;
+use crate::types::Screenshot;
+use crate::vision::{decode_screenshot, image_to_nchw_tensor, normalize_image, resize_with_pad};
+use crate::ComputerError;
 
 /// OmniParser-based UI element detector.
 #[derive(Debug)]
@@ -70,9 +68,8 @@ const CLASS_ROLES: [&str; 10] = [
 impl OmniParserDetector {
     /// Create a detector from an ONNX model file.
     pub fn new(model_path: &str) -> crate::Result<Self> {
-        let model = super::cpu_session(model_path).map_err(|e| {
-            SyscityError::Internal(format!("Failed to load OmniParser model: {}", e))
-        })?;
+        let model = super::cpu_session(model_path)
+            .map_err(|e| ComputerError::Other(format!("Failed to load OmniParser model: {}", e)))?;
 
         Ok(Self {
             model,
@@ -90,7 +87,7 @@ impl OmniParserDetector {
     pub async fn new_auto() -> crate::Result<Self> {
         let paths = super::resolve_or_download_vision_models().await?;
         let path = paths.omniparser.to_str().ok_or_else(|| {
-            SyscityError::Validation("omniparser model path is not valid UTF-8".into())
+            ComputerError::Other("omniparser model path is not valid UTF-8".into())
         })?;
         Self::new(path)
     }
@@ -132,15 +129,13 @@ impl OmniParserDetector {
             image_to_nchw_tensor(normalized, self.input_size as usize, self.input_size as usize)?;
 
         let input = ort::value::Tensor::from_array(input_tensor)
-            .map_err(|e| SyscityError::Internal(format!("Tensor creation failed: {}", e)))?;
+            .map_err(|e| ComputerError::Other(format!("Tensor creation failed: {}", e)))?;
 
         let output = {
             let outputs = self
                 .model
                 .run(ort::inputs!["images" => input])
-                .map_err(|e| {
-                    SyscityError::Internal(format!("Detection inference failed: {}", e))
-                })?;
+                .map_err(|e| ComputerError::Other(format!("Detection inference failed: {}", e)))?;
 
             // YOLO outputs are typically named "output0" or similar.
             let output_name = outputs
@@ -148,12 +143,12 @@ impl OmniParserDetector {
                 .next()
                 .map(|(name, _)| name.to_string())
                 .ok_or_else(|| {
-                    SyscityError::Internal("Detection model produced no outputs".to_string())
+                    ComputerError::Other("Detection model produced no outputs".to_string())
                 })?;
 
             outputs[output_name.as_str()]
                 .try_extract_array::<f32>()
-                .map_err(|e| SyscityError::Internal(format!("Tensor extraction failed: {}", e)))?
+                .map_err(|e| ComputerError::Other(format!("Tensor extraction failed: {}", e)))?
                 .to_owned()
         };
 
@@ -213,10 +208,7 @@ impl OmniParserDetector {
         // YOLO features dimension: 4 (bbox) + num_classes (typically 1-80).
         // The features dimension is always ≤ 85; anchors is typically 8400.
         if shape.len() != 3 {
-            return Err(SyscityError::Internal(format!(
-                "Unexpected YOLO output shape: {:?}",
-                shape
-            )));
+            return Err(ComputerError::Other(format!("Unexpected YOLO output shape: {:?}", shape)));
         }
 
         let is_transposed = shape[1] <= 85; // small dim → features at dim 1
@@ -354,12 +346,10 @@ impl OmniParserDetector {
     }
 
     /// Convert DetectedElement list to the canonical UiElement format.
-    pub fn to_ui_elements(
-        detected: Vec<DetectedElement>,
-    ) -> Vec<crate::computer::types::UiElement> {
+    pub fn to_ui_elements(detected: Vec<DetectedElement>) -> Vec<crate::types::UiElement> {
         detected
             .into_iter()
-            .map(|d| crate::computer::types::UiElement {
+            .map(|d| crate::types::UiElement {
                 id: String::new(),
                 role: d.role,
                 label: d.label,
@@ -368,8 +358,8 @@ impl OmniParserDetector {
                 // A detector saw a box on screen; it cannot say whether the
                 // control accepts input. Claiming `enabled` would turn a
                 // guess into a pre-check that passes.
-                enabled: crate::computer::types::Tri::Unknown,
-                focused: crate::computer::types::Tri::Unknown,
+                enabled: crate::types::Tri::Unknown,
+                focused: crate::types::Tri::Unknown,
                 actions: None,
                 children: vec![],
                 children_count: None,

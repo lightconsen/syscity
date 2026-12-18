@@ -16,13 +16,14 @@
 //! The engine is process-wide and lazily initialized: loading the ONNX models
 //! costs seconds, and a single mutex also serializes inference.
 
+use crate::ComputerError;
 use std::path::Path;
 use std::sync::OnceLock;
 
 use super::model_download::OcrPreset;
 use super::ocr_rapid::RapidOcr;
-use crate::computer::types::{Rect, Screenshot};
-pub use crate::computer::{OcrText, ReadBackOcr};
+use crate::types::{Rect, Screenshot};
+pub use crate::{OcrText, ReadBackOcr};
 
 /// Root OCR-backed implementation of the driver crate's [`ReadBackOcr`] seam.
 #[derive(Debug)]
@@ -75,7 +76,7 @@ async fn engine() -> crate::Result<RapidOcr> {
         &super::model_download::shared_settings().model_dir(),
     )
     .await
-    .map_err(|e| crate::error::SyscityError::Internal(format!("OCR models: {}", e)))?;
+    .map_err(|e| ComputerError::Other(format!("OCR models: {}", e)))?;
     RapidOcr::new(
         paths.det.to_str().ok_or_else(|| not_utf8("det"))?,
         paths.rec.to_str().ok_or_else(|| not_utf8("rec"))?,
@@ -86,8 +87,8 @@ async fn engine() -> crate::Result<RapidOcr> {
     )
 }
 
-fn not_utf8(which: &str) -> crate::error::SyscityError {
-    crate::error::SyscityError::Validation(format!("OCR {which} model path is not UTF-8"))
+fn not_utf8(which: &str) -> ComputerError {
+    ComputerError::Other(format!("OCR {which} model path is not UTF-8"))
 }
 
 /// Initialize the shared engine from models that are **already installed**.
@@ -99,7 +100,7 @@ async fn engine_installed(model_dir: &str) -> crate::Result<RapidOcr> {
     let preset = super::model_download::configured_preset();
     let Some((det, rec, dict)) = super::model_download::ocr_model_paths_for(model_dir, preset)
     else {
-        return Err(crate::error::SyscityError::Internal(format!(
+        return Err(ComputerError::Other(format!(
             "no OCR models ({}) under {}",
             preset.key(),
             super::model_download::vision_model_dir(model_dir).display()
@@ -116,9 +117,7 @@ async fn engine_installed(model_dir: &str) -> crate::Result<RapidOcr> {
     // thread so the runtime keeps serving other steps while it happens.
     tokio::task::spawn_blocking(move || RapidOcr::new(&det, &rec, &dict))
         .await
-        .map_err(|e| {
-            crate::error::SyscityError::Internal(format!("the OCR model load task failed: {e}"))
-        })?
+        .map_err(|e| ComputerError::Other(format!("the OCR model load task failed: {e}")))?
 }
 
 /// Reorder blocks into reading order: line by line, left to right.
@@ -126,7 +125,7 @@ async fn engine_installed(model_dir: &str) -> crate::Result<RapidOcr> {
 /// [`RapidOcr::detect_text`] sorts by `y` only, which interleaves the columns
 /// of a table onto separate lines. Bucketing by the height of the smallest
 /// block groups text that shares a baseline while staying a total order.
-fn sort_reading_order(blocks: &mut [crate::computer::vision::TextBlock]) {
+fn sort_reading_order(blocks: &mut [crate::vision::TextBlock]) {
     let row_height = blocks
         .iter()
         .map(|b| b.bounds.height.max(1))
@@ -145,14 +144,10 @@ fn sort_reading_order(blocks: &mut [crate::computer::vision::TextBlock]) {
 /// asking "what does this image say" wants, and they are waiting on the answer.
 pub async fn ocr_image_file(path: &Path) -> crate::Result<OcrText> {
     let bytes = tokio::fs::read(path).await.map_err(|e| {
-        crate::error::SyscityError::Internal(format!("Cannot read image {}: {}", path.display(), e))
+        ComputerError::Other(format!("Cannot read image {}: {}", path.display(), e))
     })?;
     let (width, height) = image::image_dimensions(path).map_err(|e| {
-        crate::error::SyscityError::Internal(format!(
-            "Cannot decode image {}: {}",
-            path.display(),
-            e
-        ))
+        ComputerError::Other(format!("Cannot decode image {}: {}", path.display(), e))
     })?;
 
     let base64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &bytes);
@@ -181,10 +176,10 @@ pub async fn ocr_image_file(path: &Path) -> crate::Result<OcrText> {
 /// failed session). Empty text is different: the detector ran and found
 /// nothing, which is what an empty field looks like.
 ///
-/// [`CoordinateSpace::screen_rect_to_image`]: crate::computer::display::CoordinateSpace::screen_rect_to_image
+/// [`CoordinateSpace::screen_rect_to_image`]: crate::display::CoordinateSpace::screen_rect_to_image
 pub async fn ocr_screenshot(
     screenshot: &Screenshot,
-    crop: Option<crate::computer::types::Rect>,
+    crop: Option<crate::types::Rect>,
     model_dir: &str,
 ) -> crate::Result<OcrText> {
     // Crop first, engine second. A box that shares no pixels with the frame
@@ -212,9 +207,7 @@ async fn read_with(
     screenshot: &Screenshot,
 ) -> crate::Result<OcrText> {
     let Some((_, ocr)) = guard.as_mut() else {
-        return Err(crate::error::SyscityError::Internal(
-            "OCR engine is not initialized".to_string(),
-        ));
+        return Err(ComputerError::Other("OCR engine is not initialized".to_string()));
     };
 
     let mut blocks = ocr.detect_text(screenshot).await?;
@@ -244,7 +237,7 @@ async fn read_with(
 /// detector was already given rather than a second decode path.
 fn crop_screenshot(
     screenshot: &Screenshot,
-    rect: crate::computer::types::Rect,
+    rect: crate::types::Rect,
 ) -> crate::Result<Option<Screenshot>> {
     let decoded = super::preprocess::decode_screenshot(screenshot)?;
     let Some(cropped) = super::preprocess::crop_clamped(&decoded, rect) else {
@@ -253,9 +246,7 @@ fn crop_screenshot(
     let mut png = std::io::Cursor::new(Vec::new());
     cropped
         .write_to(&mut png, image::ImageFormat::Png)
-        .map_err(|e| {
-            crate::error::SyscityError::Internal(format!("Cannot encode the crop: {e}"))
-        })?;
+        .map_err(|e| ComputerError::Other(format!("Cannot encode the crop: {e}")))?;
     let base64 =
         base64::Engine::encode(&base64::engine::general_purpose::STANDARD, png.into_inner());
     Ok(Some(Screenshot::new(base64, cropped.width(), cropped.height())))
@@ -264,8 +255,8 @@ fn crop_screenshot(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::computer::types::Rect;
-    use crate::computer::vision::TextBlock;
+    use crate::types::Rect;
+    use crate::vision::TextBlock;
 
     fn block(text: &str, x: i32, y: i32, height: u32) -> TextBlock {
         TextBlock {
@@ -310,7 +301,7 @@ mod tests {
         // A 200×100 frame with the field at (20, 10) 80×20. The crop the
         // read-back hands the recognizer is that box and only that box — the
         // rest of the screen is exactly what must not be read.
-        let frame = crate::computer::vision::preprocess::crop_clamped(
+        let frame = crate::vision::preprocess::crop_clamped(
             &image::DynamicImage::new_rgb8(200, 100),
             Rect::new(20, 10, 80, 20),
         )
@@ -323,9 +314,8 @@ mod tests {
         // A control wider than the display, or one mid-scroll: the part that
         // exists is still worth reading.
         let image = image::DynamicImage::new_rgb8(200, 100);
-        let clipped =
-            crate::computer::vision::preprocess::crop_clamped(&image, Rect::new(150, 80, 100, 100))
-                .expect("the overlapping part");
+        let clipped = crate::vision::preprocess::crop_clamped(&image, Rect::new(150, 80, 100, 100))
+            .expect("the overlapping part");
         assert_eq!((clipped.width(), clipped.height()), (50, 20));
     }
 
@@ -335,15 +325,10 @@ mod tests {
         // cannot answer a question about it, and reading the whole screen
         // would answer with the wrong field's text.
         let image = image::DynamicImage::new_rgb8(200, 100);
-        assert!(crate::computer::vision::preprocess::crop_clamped(
-            &image,
-            Rect::new(300, 300, 80, 20)
-        )
-        .is_none());
         assert!(
-            crate::computer::vision::preprocess::crop_clamped(&image, Rect::new(10, 10, 0, 0))
-                .is_none()
+            crate::vision::preprocess::crop_clamped(&image, Rect::new(300, 300, 80, 20)).is_none()
         );
+        assert!(crate::vision::preprocess::crop_clamped(&image, Rect::new(10, 10, 0, 0)).is_none());
     }
 
     #[test]
@@ -428,15 +413,15 @@ mod tests {
             base64::Engine::encode(&base64::engine::general_purpose::STANDARD, png.into_inner());
         let shot = Screenshot::new(base64, 400, 200);
 
-        if crate::computer::vision::model_download::ocr_model_paths_for(
+        if crate::vision::model_download::ocr_model_paths_for(
             "",
-            crate::computer::vision::model_download::DEFAULT_OCR_PRESET,
+            crate::vision::model_download::DEFAULT_OCR_PRESET,
         )
         .is_none()
         {
             eprintln!(
                 "SKIPPED a_cropped_frame_reads_nothing_from_outside_the_box: no OCR models under {}",
-                crate::computer::vision::model_download::vision_model_dir("").display()
+                crate::vision::model_download::vision_model_dir("").display()
             );
             return;
         }

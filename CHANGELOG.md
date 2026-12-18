@@ -42,8 +42,12 @@ if no section matches, the release falls back to auto-generated notes.
   helpers), the AT-SPI2 reader, remote SSH control adapter, OSWorld HTTP
   remote desktop adapter, image budget, recording supervisor, run budget,
   run registry, run checkpoints/`RunStore`, failure/badcase records,
-  handoff notes, and replay preflight now live in an independent crate;
-  `syscity::computer::*` re-exports them unchanged. Platform tools are
+  handoff notes, replay preflight, and the optional-vision model downloader,
+  OCR (`RapidOcr`/`ocr_file`), OmniParser detector and preprocessing modules
+  now live in an independent crate; `syscity::computer::*` re-exports them
+  unchanged. Vision model settings accept the `VisionConfigLike` trait
+  (`model_dir`/`mode`/`ocr`), and the `check-ort-cpu-pin.sh` guard now points
+  at the crate's single `cpu_session()` helper. Platform tools are
   reached through the `PlatformBackend` seam implemented by root
   `RegistryPlatformBackend` over `ToolRegistry`; root-only pieces stay
   injected through seams (`ReadBackOcr`, `VisionConfigLike`,

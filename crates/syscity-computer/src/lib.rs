@@ -71,6 +71,7 @@ pub mod tree_render;
 pub mod types;
 pub mod use_loop;
 pub mod verification;
+pub mod vision;
 pub mod wait;
 pub mod watch;
 pub mod watch_registry;

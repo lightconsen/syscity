@@ -8470,6 +8470,8 @@ dependencies = [
  "dirs 7.0.0",
  "hex",
  "image",
+ "ndarray",
+ "ort",
  "regex",
  "reqwest 0.12.28",
  "roxmltree 0.21.2",

@@ -13,9 +13,9 @@
 //! [`super::resolve_or_download_vision_models`] fetches them on first use.
 
 use super::{Rect, TextBlock};
-use crate::computer::types::Screenshot;
-use crate::computer::vision::{decode_screenshot, image_to_nchw_tensor, normalize_image};
-use crate::error::SyscityError;
+use crate::types::Screenshot;
+use crate::vision::{decode_screenshot, image_to_nchw_tensor, normalize_image};
+use crate::ComputerError;
 
 /// RapidOCR engine using ONNX Runtime.
 ///
@@ -53,11 +53,10 @@ impl RapidOcr {
     /// and decoding them with a guessed alphabet produces confident garbage.
     pub fn new(det_path: &str, rec_path: &str, dict_path: &str) -> crate::Result<Self> {
         let dict = Self::load_dict(dict_path)?;
-        let det_model = super::cpu_session(det_path).map_err(|e| {
-            SyscityError::Internal(format!("Failed to load detection model: {}", e))
-        })?;
+        let det_model = super::cpu_session(det_path)
+            .map_err(|e| ComputerError::Other(format!("Failed to load detection model: {}", e)))?;
         let rec_model = super::cpu_session(rec_path).map_err(|e| {
-            SyscityError::Internal(format!("Failed to load recognition model: {}", e))
+            ComputerError::Other(format!("Failed to load recognition model: {}", e))
         })?;
 
         Ok(Self {
@@ -84,15 +83,15 @@ impl RapidOcr {
         let det = paths
             .det
             .to_str()
-            .ok_or_else(|| SyscityError::Validation("det model path is not valid UTF-8".into()))?;
+            .ok_or_else(|| ComputerError::Other("det model path is not valid UTF-8".into()))?;
         let rec = paths
             .rec
             .to_str()
-            .ok_or_else(|| SyscityError::Validation("rec model path is not valid UTF-8".into()))?;
+            .ok_or_else(|| ComputerError::Other("rec model path is not valid UTF-8".into()))?;
         let dict = paths
             .rec_dict
             .to_str()
-            .ok_or_else(|| SyscityError::Validation("dict path is not valid UTF-8".into()))?;
+            .ok_or_else(|| ComputerError::Other("dict path is not valid UTF-8".into()))?;
         Self::new(det, rec, dict)
     }
 
@@ -162,15 +161,13 @@ impl RapidOcr {
 
         let input_tensor = image_to_nchw_tensor(normalized, target_w as usize, target_h as usize)?;
         let input = ort::value::Tensor::from_array(input_tensor)
-            .map_err(|e| SyscityError::Internal(format!("Tensor creation failed: {}", e)))?;
+            .map_err(|e| ComputerError::Other(format!("Tensor creation failed: {}", e)))?;
 
         let prob_map = {
             let outputs = self
                 .det_model
                 .run(ort::inputs!["x" => input])
-                .map_err(|e| {
-                    SyscityError::Internal(format!("Detection inference failed: {}", e))
-                })?;
+                .map_err(|e| ComputerError::Other(format!("Detection inference failed: {}", e)))?;
 
             // DBNet outputs a probability map. The exact output name depends on the ONNX
             // export; common names are "output" or "sigmoid_0.tmp_0".
@@ -179,12 +176,12 @@ impl RapidOcr {
                 .next()
                 .map(|(name, _)| name.to_string())
                 .ok_or_else(|| {
-                    SyscityError::Internal("Detection model produced no outputs".to_string())
+                    ComputerError::Other("Detection model produced no outputs".to_string())
                 })?;
 
             outputs[output_name.as_str()]
                 .try_extract_array::<f32>()
-                .map_err(|e| SyscityError::Internal(format!("Tensor extraction failed: {}", e)))?
+                .map_err(|e| ComputerError::Other(format!("Tensor extraction failed: {}", e)))?
                 .to_owned()
         };
 
@@ -195,7 +192,7 @@ impl RapidOcr {
         } else if shape.len() == 3 {
             (shape[1], shape[2])
         } else {
-            return Err(SyscityError::Internal(format!(
+            return Err(ComputerError::Other(format!(
                 "Unexpected detection output shape: {:?}",
                 shape
             )));
@@ -362,7 +359,7 @@ impl RapidOcr {
         let input_tensor = image_to_nchw_tensor(normalized, new_w as usize, new_h as usize)?;
 
         let input = ort::value::Tensor::from_array(input_tensor)
-            .map_err(|e| SyscityError::Internal(format!("Tensor creation failed: {}", e)))?;
+            .map_err(|e| ComputerError::Other(format!("Tensor creation failed: {}", e)))?;
 
         // Greedy CTC decoding. The scoped block releases the borrow on
         // `self.rec_model` before the dictionary lookup below needs `self`.
@@ -372,7 +369,7 @@ impl RapidOcr {
                 .rec_model
                 .run(ort::inputs!["x" => input])
                 .map_err(|e| {
-                    SyscityError::Internal(format!("Recognition inference failed: {}", e))
+                    ComputerError::Other(format!("Recognition inference failed: {}", e))
                 })?;
 
             let output_name = outputs
@@ -380,12 +377,12 @@ impl RapidOcr {
                 .next()
                 .map(|(name, _)| name.to_string())
                 .ok_or_else(|| {
-                    SyscityError::Internal("Recognition model produced no outputs".to_string())
+                    ComputerError::Other("Recognition model produced no outputs".to_string())
                 })?;
 
             let output = outputs[output_name.as_str()]
                 .try_extract_array::<f32>()
-                .map_err(|e| SyscityError::Internal(format!("Tensor extraction failed: {}", e)))?;
+                .map_err(|e| ComputerError::Other(format!("Tensor extraction failed: {}", e)))?;
 
             // CRNN output shape: [T, 1, num_classes] or [1, T, num_classes]
             let shape = output.shape();
@@ -394,7 +391,7 @@ impl RapidOcr {
             } else if shape.len() == 3 {
                 (shape[1], shape[2])
             } else {
-                return Err(SyscityError::Internal(format!(
+                return Err(ComputerError::Other(format!(
                     "Unexpected recognition output shape: {:?}",
                     shape
                 )));
@@ -406,7 +403,7 @@ impl RapidOcr {
             // to a different model — and decoding with it would return
             // fragments of the right characters rather than nothing.
             if num_classes != dict_len + 1 && num_classes != dict_len + 2 {
-                return Err(SyscityError::Internal(format!(
+                return Err(ComputerError::Other(format!(
                     "OCR dictionary has {} entries but the recognition model emits {} classes",
                     dict_len, num_classes
                 )));
@@ -464,11 +461,11 @@ impl RapidOcr {
     /// Read the dictionary file the recognition model was trained with.
     fn load_dict(path: &str) -> crate::Result<Vec<char>> {
         let raw = std::fs::read_to_string(path).map_err(|e| {
-            SyscityError::Internal(format!("Failed to read OCR dictionary {}: {}", path, e))
+            ComputerError::Other(format!("Failed to read OCR dictionary {}: {}", path, e))
         })?;
         let dict = Self::parse_dict(&raw);
         if dict.is_empty() {
-            return Err(SyscityError::Internal(format!("OCR dictionary {} is empty", path)));
+            return Err(ComputerError::Other(format!("OCR dictionary {} is empty", path)));
         }
         Ok(dict)
     }

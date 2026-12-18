@@ -2,17 +2,17 @@
 
 use base64::Engine;
 
-use crate::computer::types::Screenshot;
-use crate::error::SyscityError;
+use crate::types::Screenshot;
+use crate::ComputerError;
 
 /// Decode a base64-encoded PNG screenshot into a `DynamicImage`.
 pub fn decode_screenshot(screenshot: &Screenshot) -> crate::Result<image::DynamicImage> {
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(&screenshot.base64)
-        .map_err(|e| SyscityError::Internal(format!("Base64 decode failed: {}", e)))?;
+        .map_err(|e| ComputerError::Other(format!("Base64 decode failed: {}", e)))?;
 
     image::load_from_memory(&bytes)
-        .map_err(|e| SyscityError::Internal(format!("Image decode failed: {}", e)))
+        .map_err(|e| ComputerError::Other(format!("Image decode failed: {}", e)))
 }
 
 /// Crop a rectangle out of a decoded image, clamped to what the image holds.
@@ -26,7 +26,7 @@ pub fn decode_screenshot(screenshot: &Screenshot) -> crate::Result<image::Dynami
 #[cfg(feature = "vision")]
 pub fn crop_clamped(
     img: &image::DynamicImage,
-    rect: crate::computer::types::Rect,
+    rect: crate::types::Rect,
 ) -> Option<image::DynamicImage> {
     let (width, height) = (img.width(), img.height());
     let x0 = rect.x.max(0).min(width as i32) as u32;
@@ -105,7 +105,7 @@ pub fn image_to_nchw_tensor(
     height: usize,
 ) -> crate::Result<ndarray::Array4<f32>> {
     if data.len() != width * height * 3 {
-        return Err(SyscityError::Internal(format!(
+        return Err(ComputerError::Other(format!(
             "Data length {} does not match expected {} ({}x{}x3)",
             data.len(),
             width * height * 3,

@@ -185,6 +185,10 @@ pub trait VisionConfigLike {
     fn mode(&self) -> &str;
     /// Configured local model directory, possibly empty.
     fn model_dir(&self) -> &str;
+    /// Configured OCR recognition preset spelling.
+    fn ocr(&self) -> &str {
+        ""
+    }
 }
 
 impl ReadBack {

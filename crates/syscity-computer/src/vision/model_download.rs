@@ -87,20 +87,20 @@ impl VisionSettings {
     }
 
     /// Settings as `[computer.vision]` says.
-    pub fn from_config(config: &crate::config::VisionConfig) -> Self {
-        let settings = Self::new(config.model_dir.clone(), config.mode.clone());
-        *settings.ocr.write().unwrap_or_else(|e| e.into_inner()) = config.ocr.clone();
+    pub fn from_config<C: crate::session::VisionConfigLike + ?Sized>(config: &C) -> Self {
+        let settings = Self::new(config.model_dir(), config.mode());
+        *settings.ocr.write().unwrap_or_else(|e| e.into_inner()) = config.ocr().to_string();
         settings
     }
 
     /// Adopt a new `[computer.vision]` (a config edit, a hot reload).
-    pub fn replace(&self, config: &crate::config::VisionConfig) {
+    pub fn replace<C: crate::session::VisionConfigLike + ?Sized>(&self, config: &C) {
         *self
             .configured_dir
             .write()
-            .unwrap_or_else(|e| e.into_inner()) = config.model_dir.clone();
-        *self.mode.write().unwrap_or_else(|e| e.into_inner()) = config.mode.clone();
-        *self.ocr.write().unwrap_or_else(|e| e.into_inner()) = config.ocr.clone();
+            .unwrap_or_else(|e| e.into_inner()) = config.model_dir().to_string();
+        *self.mode.write().unwrap_or_else(|e| e.into_inner()) = config.mode().to_string();
+        *self.ocr.write().unwrap_or_else(|e| e.into_inner()) = config.ocr().to_string();
     }
 
     /// The configured model directory, empty for the default location.
@@ -151,7 +151,7 @@ pub fn shared_settings() -> &'static VisionSettings {
 /// loaders follow a setting that changed after they were built. The settings
 /// object itself is a `OnceLock` and is never replaced: the readers hold a
 /// `&'static`, and the fields behind it are the part that changes.
-pub fn install_settings(config: &crate::config::VisionConfig) {
+pub fn install_settings<C: crate::session::VisionConfigLike + ?Sized>(config: &C) {
     let settings = shared_settings();
     // The first install must carry the startup value rather than install an
     // empty one and then replace it — a reader between the two calls would see
@@ -179,13 +179,7 @@ pub fn vision_model_dir(configured: &str) -> PathBuf {
     // a layout root (a bare tool invocation, a unit test) must not be turned
     // into a panic just for asking where the models are. With no root, the
     // historical `~/.syscity` answer stands.
-    match crate::dirs::installed_paths() {
-        Some(paths) => paths.models_dir().join("vision"),
-        None => {
-            let base = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/tmp"));
-            base.join(".syscity").join("models").join("vision")
-        }
-    }
+    crate::paths::default_vision_model_dir()
 }
 
 /// RapidOCR text detection (DBNet) model.
@@ -445,7 +439,7 @@ pub fn local_models_present_for(configured_dir: &str, preset: OcrPreset) -> Loca
 /// it a path that does not exist turns "this rung is unavailable" into a load
 /// error in the middle of a step.
 ///
-/// [`RapidOcr::new`]: crate::computer::vision::ocr_rapid::RapidOcr::new
+/// [`RapidOcr::new`]: crate::vision::ocr_rapid::RapidOcr::new
 pub fn ocr_model_paths(configured_dir: &str) -> Option<(PathBuf, PathBuf, PathBuf)> {
     ocr_model_paths_for(configured_dir, DEFAULT_OCR_PRESET)
 }
@@ -474,7 +468,7 @@ pub fn ocr_model_paths_for(
 ///
 /// Follows the shared settings, like [`resolve_or_download_vision_models`]:
 /// the files fetched are the configured preset's, not the default's.
-pub async fn resolve_or_download_ocr_models() -> crate::computer::Result<OcrModelPaths> {
+pub async fn resolve_or_download_ocr_models() -> crate::Result<OcrModelPaths> {
     let settings = shared_settings();
     let preset = OcrPreset::parse(&settings.ocr_preset()).unwrap_or(DEFAULT_OCR_PRESET);
     resolve_or_download_ocr_models_for(preset, &settings.model_dir()).await
@@ -484,12 +478,12 @@ pub async fn resolve_or_download_ocr_models() -> crate::computer::Result<OcrMode
 pub async fn resolve_or_download_ocr_models_for(
     preset: OcrPreset,
     configured_dir: &str,
-) -> crate::computer::Result<OcrModelPaths> {
+) -> crate::Result<OcrModelPaths> {
     let dir = vision_model_dir(configured_dir);
 
     // Ensure data directory exists
     tokio::fs::create_dir_all(&dir).await.map_err(|e| {
-        crate::computer::ComputerError::Other(format!(
+        crate::ComputerError::Other(format!(
             "Cannot create model data dir {}: {}",
             dir.display(),
             e
@@ -512,8 +506,8 @@ pub async fn resolve_or_download_ocr_models_for(
 /// `screen_ocr` and the phone bridge — fetches the model the configuration
 /// names rather than the default one.
 ///
-/// [`RapidOcr::new_auto`]: crate::computer::vision::ocr_rapid::RapidOcr::new_auto
-pub async fn resolve_or_download_vision_models() -> crate::computer::Result<VisionModelPaths> {
+/// [`RapidOcr::new_auto`]: crate::vision::ocr_rapid::RapidOcr::new_auto
+pub async fn resolve_or_download_vision_models() -> crate::Result<VisionModelPaths> {
     let settings = shared_settings();
     let configured_dir = settings.model_dir();
     let preset = OcrPreset::parse(&settings.ocr_preset()).unwrap_or(DEFAULT_OCR_PRESET);
@@ -521,7 +515,7 @@ pub async fn resolve_or_download_vision_models() -> crate::computer::Result<Visi
 
     // Ensure data directory exists
     tokio::fs::create_dir_all(&dir).await.map_err(|e| {
-        crate::computer::ComputerError::Other(format!(
+        crate::ComputerError::Other(format!(
             "Cannot create model data dir {}: {}",
             dir.display(),
             e
@@ -558,7 +552,7 @@ async fn resolve_single_model(
     model_dir: &Path,
     filename: &str,
     url: &str,
-) -> crate::computer::Result<PathBuf> {
+) -> crate::Result<PathBuf> {
     let path = model_dir.join(filename);
 
     // Already exists on disk — but only trust a plausible non-empty file; a
@@ -583,14 +577,14 @@ async fn resolve_single_model(
         estimated_size(filename)
     );
     let data = download_bytes(url).await?;
-    plausible_model_payload(filename, &data).map_err(crate::computer::ComputerError::Other)?;
+    plausible_model_payload(filename, &data).map_err(crate::ComputerError::Other)?;
 
     // Write to a sibling temp file and rename into place: an interrupted or
     // truncated write must not leave a file that `exists()` accepts forever.
     let tmp = model_dir.join(format!(".{filename}.tmp-{}", uuid::Uuid::new_v4()));
     if let Err(e) = tokio::fs::write(&tmp, &data).await {
         let _ = tokio::fs::remove_file(&tmp).await;
-        return Err(crate::computer::ComputerError::Other(format!(
+        return Err(crate::ComputerError::Other(format!(
             "Failed to write model '{}' to {}: {}",
             filename,
             path.display(),
@@ -599,7 +593,7 @@ async fn resolve_single_model(
     }
     if let Err(e) = tokio::fs::rename(&tmp, &path).await {
         let _ = tokio::fs::remove_file(&tmp).await;
-        return Err(crate::computer::ComputerError::Other(format!(
+        return Err(crate::ComputerError::Other(format!(
             "Failed to install model '{}' at {}: {}",
             filename,
             path.display(),
@@ -620,7 +614,7 @@ async fn resolve_single_model_mirrored(
     model_dir: &Path,
     filename: &str,
     urls: &[&str],
-) -> crate::computer::Result<PathBuf> {
+) -> crate::Result<PathBuf> {
     let mut first_error = None;
     for url in urls {
         match resolve_single_model(model_dir, filename, url).await {
@@ -634,7 +628,7 @@ async fn resolve_single_model_mirrored(
     }
     match first_error {
         Some(e) => Err(e),
-        None => Err(crate::computer::ComputerError::Other(format!(
+        None => Err(crate::ComputerError::Other(format!(
             "No download URL configured for '{}'",
             filename
         ))),
@@ -655,21 +649,19 @@ async fn resolve_single_model_mirrored(
 /// `read_timeout` is the right knob: it bounds one read, and the clock
 /// restarts on every successful read, so a slow link finishes at any speed
 /// while a connection that has died fails in half a minute instead of hanging.
-async fn download_bytes(url: &str) -> crate::computer::Result<Vec<u8>> {
+async fn download_bytes(url: &str) -> crate::Result<Vec<u8>> {
     let response = reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(15))
         .read_timeout(std::time::Duration::from_secs(30))
         .user_agent("syscity/0.1")
         .build()
-        .map_err(|e| crate::computer::ComputerError::Other(format!("HTTP client: {}", e)))?
+        .map_err(|e| crate::ComputerError::Other(format!("HTTP client: {}", e)))?
         .get(url)
         .send()
         .await
-        .map_err(|e| {
-            crate::computer::ComputerError::Other(format!("Download failed ({}): {}", url, e))
-        })?;
+        .map_err(|e| crate::ComputerError::Other(format!("Download failed ({}): {}", url, e)))?;
     if !response.status().is_success() {
-        return Err(crate::computer::ComputerError::Other(format!(
+        return Err(crate::ComputerError::Other(format!(
             "Download returned HTTP {} for {}",
             response.status(),
             url
@@ -679,7 +671,7 @@ async fn download_bytes(url: &str) -> crate::computer::Result<Vec<u8>> {
         .bytes()
         .await
         .map(|b| b.to_vec())
-        .map_err(|e| crate::computer::ComputerError::Other(format!("Download body: {}", e)))
+        .map_err(|e| crate::ComputerError::Other(format!("Download body: {}", e)))
 }
 
 /// Rough size estimate for display purposes.
@@ -832,10 +824,27 @@ mod tests {
         assert_eq!(settings.ocr_preset(), DEFAULT_OCR_PRESET.key());
         assert!(!settings.disabled());
 
-        let mut config = crate::config::VisionConfig::default();
-        config.model_dir = "/tmp/models".to_string();
-        config.mode = "off".to_string();
-        config.ocr = OcrPreset::PpOcrV3Ch.key().to_string();
+        struct TestVisionConfig {
+            model_dir: String,
+            mode: String,
+            ocr: String,
+        }
+        impl crate::session::VisionConfigLike for TestVisionConfig {
+            fn mode(&self) -> &str {
+                &self.mode
+            }
+            fn model_dir(&self) -> &str {
+                &self.model_dir
+            }
+            fn ocr(&self) -> &str {
+                &self.ocr
+            }
+        }
+        let config = TestVisionConfig {
+            model_dir: "/tmp/models".to_string(),
+            mode: "off".to_string(),
+            ocr: OcrPreset::PpOcrV3Ch.key().to_string(),
+        };
         settings.replace(&config);
         assert_eq!(settings.model_dir(), "/tmp/models");
         assert_eq!(settings.ocr_preset(), "ppocrv3-ch");

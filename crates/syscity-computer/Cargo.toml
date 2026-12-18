@@ -14,6 +14,8 @@ base64 = "0.23"
 chrono = "0.4"
 dirs = "7.0"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"], optional = true }
+ndarray = { version = "0.17", optional = true }
+ort = { version = "2.0.0-rc.15", optional = true }
 hex = "0.4"
 reqwest = { version = "0.12", features = ["json", "rustls-tls", "stream", "blocking", "multipart"], default-features = false }
 regex = "1"
@@ -30,7 +32,7 @@ uuid = { version = "1.6", features = ["v4", "serde"] }
 
 [features]
 default = []
-vision = ["dep:image"]
+vision = ["dep:image", "dep:ndarray", "dep:ort"]
 
 [dev-dependencies]
 axum = "0.7"

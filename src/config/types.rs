@@ -1364,4 +1364,8 @@ impl crate::computer::session::VisionConfigLike for VisionConfig {
     fn model_dir(&self) -> &str {
         &self.model_dir
     }
+
+    fn ocr(&self) -> &str {
+        &self.ocr
+    }
 }
