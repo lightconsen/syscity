@@ -15,7 +15,6 @@ use crate::tools::ToolRegistry;
 /// `windows_clipboard`, and `windows_powershell` tools.
 pub struct WindowsComputerAdapter {
     registry: Arc<ToolRegistry>,
-    file_watcher: tokio::sync::Mutex<Option<crate::computer::FileWatcher>>,
     /// Trees handed to callers, so an element id can be resolved back to the
     /// element it named. See [`crate::computer::element_index`].
     snapshots: SnapshotCache,
@@ -25,7 +24,6 @@ impl WindowsComputerAdapter {
     pub fn new(registry: Arc<ToolRegistry>) -> Self {
         Self {
             registry,
-            file_watcher: tokio::sync::Mutex::new(None),
             snapshots: SnapshotCache::new(8),
         }
     }

@@ -32,6 +32,12 @@ if no section matches, the release falls back to auto-generated notes.
 
 ### Fixed
 
+- **P2 follow-ups**: tree-budget priority now ranks by area visible inside
+  the display layout (mostly off-screen windows no longer outrank smaller
+  visible ones); the `computer` tool description only advertises implemented
+  actions; removed the unused Windows adapter file-watcher field; added a
+  shared wait-loop regression test.
+
 - **Verification/adapter cleanup**: removed the unused
   `VerificationEngine::execute_with_verification` retry/reflection path (the
   session path only uses `verify`); `VerificationCriteria::UiTreeContains` now

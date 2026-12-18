@@ -171,7 +171,7 @@ impl Tool for ComputerTool {
     }
 
     fn description(&self) -> &str {
-        r#"Perform desktop automation operations: capture screenshots, move and click the mouse, type text, press keyboard shortcuts, scroll, drag, manage windows, launch applications, read UI accessibility trees, query system status, list/kill processes, test network connectivity, list firewall rules, manage file watchers, and browse files.
+        r#"Perform desktop automation operations: capture screenshots, move and click the mouse, type text, press keyboard shortcuts, scroll, drag, manage windows, launch applications, read UI accessibility trees, query system status, and list/kill/restart processes.
 
 Use the `action` parameter to choose the operation. Each action uses its own set of parameters — see the action enum descriptions for details.
 

@@ -133,7 +133,7 @@ pub fn prune(roots: &[UiElement], geometry: &DisplayGeometry) -> (Vec<UiElement>
     indexed.sort_by_key(|(_, folded, root)| {
         // Folded roots say one line and never need to be first; a window
         // nobody can see is not the window the person is typing into.
-        (*folded, priority_rank(root))
+        (*folded, priority_rank(root, geometry))
     });
     // Count the roots whose position actually changed, not the ones whose rank
     // merely differs: a two-window swap is one promotion and one demotion, and
@@ -155,14 +155,16 @@ pub fn prune(roots: &[UiElement], geometry: &DisplayGeometry) -> (Vec<UiElement>
 /// app's window frame and its focused child both do), and within "not focused"
 /// the largest visible area wins, because that is the window with the most to
 /// show.
-fn priority_rank(root: &UiElement) -> u64 {
+fn priority_rank(root: &UiElement, geometry: &DisplayGeometry) -> u64 {
     let focused = root.focused.known() == Some(true) || subtree_has_focus(root);
-    // Descending area: a bigger window sorts earlier. A window with no measured
-    // geometry sorts *below* a measured one of any size — not knowing where a
-    // window is is not evidence that it is the big one.
+    // Descending *visible* area: the intersection with the display layout,
+    // not the full reported bounds. A mostly off-screen window is not the
+    // window with the most to show. A window with no measured geometry sorts
+    // *below* a measured one of any size — not knowing where a window is is
+    // not evidence that it is the big one.
     let size = match root.bounds {
         Some(b) => {
-            let area = u64::from(b.width).saturating_mul(u64::from(b.height));
+            let area = visible_area(b, geometry);
             u64::from(u32::MAX) - area.min(u64::from(u32::MAX))
         }
         None => u64::from(u32::MAX),
@@ -174,6 +176,31 @@ fn priority_rank(root: &UiElement) -> u64 {
         // every possible pair of windows.
         size + u64::from(u32::MAX) + 1
     }
+}
+
+/// Area of `bounds` that lies inside at least one display (display rectangles
+/// are treated as disjoint, as they normally are). Saturates at u32::MAX.
+fn visible_area(bounds: Rect, geometry: &DisplayGeometry) -> u64 {
+    let mut total = 0u64;
+    for display in &geometry.displays {
+        let d = display.rect();
+        let left = bounds.x.max(d.x);
+        let top = bounds.y.max(d.y);
+        let right = bounds
+            .x
+            .saturating_add(bounds.width as i32)
+            .min(d.x.saturating_add(d.width as i32));
+        let bottom = bounds
+            .y
+            .saturating_add(bounds.height as i32)
+            .min(d.y.saturating_add(d.height as i32));
+        if right > left && bottom > top {
+            total = total.saturating_add(
+                u64::from((right - left) as u32) * u64::from((bottom - top) as u32),
+            );
+        }
+    }
+    total
 }
 
 /// Whether any descendant holds focus.
@@ -521,5 +548,15 @@ mod tests {
             "ordering alone must carry the main window into a tight budget: {}",
             outline.text
         );
+    }
+
+    /// A huge window mostly off-screen must not outrank a smaller fully
+    /// visible window: ranking uses visible area, not raw reported bounds.
+    #[test]
+    fn a_mostly_offscreen_window_does_not_outrank_a_visible_one() {
+        let partial = window("mostly offscreen", Some(Rect::new(1900, 0, 1000, 1080)), vec![]);
+        let visible = window("visible", Some(Rect::new(0, 0, 400, 400)), vec![]);
+        let (ordered, _) = prune(&[partial, visible], &display());
+        assert_eq!(ordered[0].label.as_deref(), Some("visible"));
     }
 }

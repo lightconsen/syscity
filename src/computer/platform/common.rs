@@ -591,6 +591,30 @@ mod audit_tests {
         assert!(!preview_chars("短", 10).contains("..."));
     }
 
+    #[tokio::test]
+    async fn shared_wait_loop_handles_file_exists_and_process_exit() {
+        use crate::computer::types::WaitCondition;
+        let host = crate::computer::headless::HeadlessComputerAdapter::new();
+        let file = tempfile::NamedTempFile::new().expect("temp file");
+        let path = file.path().to_string_lossy().to_string();
+        assert!(wait_for_condition(
+            &host,
+            &WaitCondition::FileExists { path },
+            std::time::Duration::from_millis(200),
+        )
+        .await
+        .expect("wait"));
+        assert!(wait_for_condition(
+            &host,
+            &WaitCondition::ProcessExited {
+                name: "syscity-no-such-process-xyz".to_string(),
+            },
+            std::time::Duration::from_secs(1),
+        )
+        .await
+        .expect("wait"));
+    }
+
     #[test]
     fn ui_tree_contains_walks_descendants() {
         let leaf = UiElement {
