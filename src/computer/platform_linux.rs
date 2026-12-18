@@ -52,35 +52,14 @@ impl ComputerAdapter for X11ComputerAdapter {
         } else {
             serde_json::json!({})
         };
-
-        let result = self
-            .registry
-            .execute("linux_x11_accessibility", args, &crate::tools::ToolContext::default())
-            .await
-            .ok_or_else(|| ComputerError::ToolFailed("accessibility tool not found".to_string()))?
-            .map_err(|e| ComputerError::ToolFailed(e.to_string()))?;
-
-        if !result.success {
-            // A pyatspi run that timed out is not a missing AT-SPI bridge:
-            // the tree was too deep or the bus too slow, and a shallower read
-            // may work. Reporting both alike told callers to enable an
-            // accessibility bus that was already running.
-            let message = result.error.clone().unwrap_or_default();
-            return Err(crate::computer::accessibility_read_error(
-                result.data.as_ref(),
-                &message,
-                false,
-            ));
-        }
-
-        let elements = crate::computer::parse_accessibility_elements(result.data.as_ref());
-        let app_name = result
-            .data
-            .as_ref()
-            .and_then(|d| d.get("app"))
-            .and_then(|v| v.as_str())
-            .map(String::from);
-
+        let data = crate::computer::platform::common::accessibility_via_tool(
+            &self.registry,
+            "linux_x11_accessibility",
+            args,
+        )
+        .await?;
+        let elements = crate::computer::parse_accessibility_elements(Some(&data));
+        let app_name = data.get("app").and_then(|v| v.as_str()).map(String::from);
         // The returned ids are only resolvable because the tree is cached.
         Ok(self.snapshots.store(elements, app_name).await.roots)
     }
@@ -707,37 +686,14 @@ impl ComputerAdapter for WaylandComputerAdapter {
         } else {
             serde_json::json!({})
         };
-
-        let result = self
-            .registry
-            .execute("linux_wayland_accessibility", args, &crate::tools::ToolContext::default())
-            .await
-            .ok_or_else(|| ComputerError::ToolFailed("accessibility tool not found".to_string()))?
-            .map_err(|e| ComputerError::ToolFailed(e.to_string()))?;
-
-        // A failed read is a failure, not an empty tree. The tool now reports
-        // "could not read" rather than "nothing here", and collapsing that
-        // back to `Ok(vec![])` would restore the lie one layer down: every
-        // caller that reads an empty tree as "a desktop with no controls"
-        // would be misled again, including the run loop's decision to fall
-        // back to a screenshot.
-        if !result.success {
-            let message = result.error.clone().unwrap_or_default();
-            return Err(crate::computer::accessibility_read_error(
-                result.data.as_ref(),
-                &message,
-                false,
-            ));
-        }
-
-        let elements = crate::computer::parse_accessibility_elements(result.data.as_ref());
-        let app_name = result
-            .data
-            .as_ref()
-            .and_then(|d| d.get("app"))
-            .and_then(|v| v.as_str())
-            .map(String::from);
-
+        let data = crate::computer::platform::common::accessibility_via_tool(
+            &self.registry,
+            "linux_wayland_accessibility",
+            args,
+        )
+        .await?;
+        let elements = crate::computer::parse_accessibility_elements(Some(&data));
+        let app_name = data.get("app").and_then(|v| v.as_str()).map(String::from);
         // The returned ids are only resolvable because the tree is cached.
         Ok(self.snapshots.store(elements, app_name).await.roots)
     }

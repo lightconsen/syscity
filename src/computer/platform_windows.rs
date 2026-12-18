@@ -87,35 +87,14 @@ impl ComputerAdapter for WindowsComputerAdapter {
         } else {
             serde_json::json!({})
         };
-
-        let result = self
-            .registry
-            .execute("windows_accessibility", args, &crate::tools::ToolContext::default())
-            .await
-            .ok_or_else(|| ComputerError::ToolFailed("accessibility tool not found".to_string()))?
-            .map_err(|e| ComputerError::ToolFailed(e.to_string()))?;
-
-        if !result.success {
-            // A PowerShell run that timed out is not a missing permission:
-            // the tree was too deep or the machine too slow, and a shallower
-            // read may work. Reporting both alike sent callers to the
-            // Windows accessibility settings for a tree that was merely big.
-            let message = result.error.clone().unwrap_or_default();
-            return Err(crate::computer::accessibility_read_error(
-                result.data.as_ref(),
-                &message,
-                false,
-            ));
-        }
-
-        let elements = crate::computer::parse_accessibility_elements(result.data.as_ref());
-        let app_name = result
-            .data
-            .as_ref()
-            .and_then(|d| d.get("app"))
-            .and_then(|v| v.as_str())
-            .map(String::from);
-
+        let data = crate::computer::platform::common::accessibility_via_tool(
+            &self.registry,
+            "windows_accessibility",
+            args,
+        )
+        .await?;
+        let elements = crate::computer::parse_accessibility_elements(Some(&data));
+        let app_name = data.get("app").and_then(|v| v.as_str()).map(String::from);
         // The returned ids are only resolvable because the tree is cached.
         Ok(self.snapshots.store(elements, app_name).await.roots)
     }

@@ -97,45 +97,18 @@ impl ComputerAdapter for MacosComputerAdapter {
         } else {
             serde_json::json!({ "action": "tree" })
         };
-
-        let result = self
-            .registry
-            .execute("macos_accessibility", args, &crate::tools::ToolContext::default())
-            .await
-            .ok_or_else(|| ComputerError::ToolFailed("accessibility tool not found".to_string()))?
-            .map_err(|e| ComputerError::ToolFailed(e.to_string()))?;
-
-        if !result.success {
-            // A read that timed out and a read the OS refused are different
-            // failures: one is retryable with more time, the other is not
-            // retryable at all until a human grants the permission. Reporting
-            // both as `AccessibilityDenied` sent callers to the permission
-            // pane for a tree that was merely too deep.
-            let message = result.error.clone().unwrap_or_default();
-            return Err(crate::computer::accessibility_read_error(
-                result.data.as_ref(),
-                &message,
-                false,
-            ));
-        }
-
-        let elements: Vec<UiElement> = result
-            .data
-            .as_ref()
-            .and_then(|d| {
-                d.get("elements")?
-                    .as_array()
-                    .map(|arr| arr.iter().filter_map(ui_element_from_macos_json).collect())
-            })
+        let data = crate::computer::platform::common::accessibility_via_tool(
+            &self.registry,
+            "macos_accessibility",
+            args,
+        )
+        .await?;
+        let elements: Vec<UiElement> = data
+            .get("elements")
+            .and_then(|v| v.as_array())
+            .map(|arr| arr.iter().filter_map(ui_element_from_macos_json).collect())
             .unwrap_or_default();
-
-        let app_name = result
-            .data
-            .as_ref()
-            .and_then(|d| d.get("app"))
-            .and_then(|v| v.as_str())
-            .map(String::from);
-
+        let app_name = data.get("app").and_then(|v| v.as_str()).map(String::from);
         // Store the tree before returning it: the ids in the returned elements
         // are the ones a caller can hand back to `execute`.
         Ok(self.snapshots.store(elements, app_name).await.roots)

@@ -732,3 +732,31 @@ pub(crate) async fn screenshot_via_tool(
     }
     Ok(screenshot_from_tool_data(result.data.as_ref()))
 }
+
+/// Run an accessibility platform tool and return its `data` payload.
+///
+/// Handles the missing-tool error and the shared accessibility error mapping
+/// (`accessibility_read_error`, including the data carried by settings/timeout
+/// failures) once for the macOS, Windows, X11 and Wayland adapters.
+pub(crate) async fn accessibility_via_tool(
+    registry: &crate::tools::ToolRegistry,
+    tool: &str,
+    args: serde_json::Value,
+) -> crate::computer::Result<serde_json::Value> {
+    let result = registry
+        .execute(tool, args, &crate::tools::ToolContext::default())
+        .await
+        .ok_or_else(|| {
+            crate::computer::ComputerError::ToolFailed("accessibility tool not found".to_string())
+        })?
+        .map_err(|e| crate::computer::ComputerError::ToolFailed(e.to_string()))?;
+    if !result.success {
+        let message = result.error.clone().unwrap_or_default();
+        return Err(crate::computer::accessibility_read_error(
+            result.data.as_ref(),
+            &message,
+            false,
+        ));
+    }
+    Ok(result.data.unwrap_or(serde_json::Value::Null))
+}

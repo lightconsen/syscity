@@ -32,6 +32,12 @@ if no section matches, the release falls back to auto-generated notes.
 
 ### Fixed
 
+- **Verification/adapter cleanup**: removed the unused
+  `VerificationEngine::execute_with_verification` retry/reflection path (the
+  session path only uses `verify`); `VerificationCriteria::UiTreeContains` now
+  walks nested trees; shared `accessibility_via_tool` handles accessibility
+  tool invocation/error mapping for macOS/Windows/X11/Wayland.
+
 - **P2 adapter deduplication**: `WaitHost`/`wait_for_condition` now owns the
   poll loop and most wait conditions for every desktop adapter;
   `resolve_snapshot_target` and `screenshot_via_tool` replace duplicated
