@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 pub mod capabilities;
 pub mod file_lock;
+pub mod ios;
 pub mod sdk;
 pub mod target_lock;
 

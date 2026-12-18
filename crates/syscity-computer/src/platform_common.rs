@@ -306,3 +306,30 @@ pub async fn run_action_tool(
     }
     Ok(crate::ActionResult::success(result.output))
 }
+
+/// Check whether a command answers on PATH.
+pub fn has_command(cmd: &str) -> bool {
+    std::process::Command::new(cmd)
+        .arg("--version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+/// Run a command and return (status, stdout, stderr).
+pub async fn run_cmd(
+    cmd: &str,
+    args: &[&str],
+) -> std::io::Result<(std::process::ExitStatus, String, String)> {
+    let out = tokio::process::Command::new(cmd)
+        .args(args)
+        .output()
+        .await?;
+    Ok((
+        out.status,
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    ))
+}

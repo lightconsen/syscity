@@ -125,4 +125,7 @@ bridge_platform_tool!(
     syscity_computer::platform_tools::linux::service_manager::ServiceManagerTool,
     syscity_computer::platform_tools::linux::system_inspect::SystemInspectTool,
     syscity_computer::platform_tools::linux::user_manager::UserManagerTool,
+    syscity_computer::platform_tools::ios::IdeviceIdTool,
+    syscity_computer::platform_tools::ios::IdeviceScreenshotTool,
+    syscity_computer::platform_tools::ios::IdeviceInstallerTool,
 );
