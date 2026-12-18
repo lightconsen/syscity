@@ -188,11 +188,10 @@ impl ComputerAdapter for MacosComputerAdapter {
                 info!("[macOS adapter] Screenshot ActionResult built in {:?}", _t_exec.elapsed());
                 Ok(ActionResult::success("screenshot captured").with_data(data))
             }
-            DesktopAction::Click { target, button: _ } => {
+            DesktopAction::Click { target, button } => {
                 let (x, y) = self.resolve_click_point(target).await?;
-                let script =
-                    format!(r#"tell application "System Events" to click at {{ {}, {} }}"#, x, y);
-                let run = self.run_script(script, None).await?;
+                let script = mouse_click_script(x, y, button, 1);
+                let run = self.run_script(script, Some("JavaScript")).await?;
                 if !run.success {
                     return Err(ComputerError::ToolFailed(format!(
                         "the click at ({x}, {y}) did not run: {}",
@@ -201,17 +200,10 @@ impl ComputerAdapter for MacosComputerAdapter {
                 }
                 Ok(ActionResult::success(format!("clicked at ({x}, {y})")))
             }
-            DesktopAction::DoubleClick { target, button: _ } => {
+            DesktopAction::DoubleClick { target, button } => {
                 let (x, y) = self.resolve_click_point(target).await?;
-                let script = format!(
-                    r#"tell application "System Events"
-    click at {{ {}, {} }}
-    delay 0.05
-    click at {{ {}, {} }}
-end tell"#,
-                    x, y, x, y
-                );
-                let run = self.run_script(script, None).await?;
+                let script = mouse_click_script(x, y, button, 2);
+                let run = self.run_script(script, Some("JavaScript")).await?;
                 if !run.success {
                     return Err(ComputerError::ToolFailed(format!(
                         "the double click at ({x}, {y}) did not run: {}",
@@ -323,23 +315,45 @@ end tell"#,
                 Ok(action_result)
             }
             DesktopAction::CloseWindow { title_pattern } => {
-                let args = serde_json::json!({ "action": "close_window", "app": title_pattern });
-                let result = self
-                    .registry
-                    .execute("macos_desktop_control", args, &crate::tools::ToolContext::default())
-                    .await
-                    .ok_or_else(|| {
-                        ComputerError::ToolFailed("desktop control not found".to_string())
-                    })?
-                    .map_err(|e| ComputerError::ToolFailed(e.to_string()))?;
-                if !result.success {
+                // The old path sent `title_pattern` as an *app* name to
+                // desktop control, which activated that "application" and
+                // pressed Cmd+W. Find the window by title across processes and
+                // press its own close button instead.
+                let pattern = apple_script_escape(&title_pattern);
+                let script = format!(
+                    r#"tell application "System Events"
+    set _hit to false
+    repeat with _p in (every application process)
+        try
+            repeat with _w in (windows of _p)
+                if (name of _w as string) contains "{}" then
+                    try
+                        perform action "AXPress" of (button 1 of _w)
+                    on error
+                        click button 1 of _w
+                    end try
+                    set _hit to true
+                    exit repeat
+                end if
+            end repeat
+        end try
+        if _hit then exit repeat
+    end repeat
+    if _hit then return "closed"
+    error "no window contains the title pattern"
+end tell"#,
+                    pattern
+                );
+                let run = self.run_script(script, None).await?;
+                if !run.success {
                     return Err(ComputerError::ToolFailed(format!(
-                        "could not close {:?}: {}",
+                        "could not close a window matching {:?}: {}",
                         title_pattern,
-                        result.error.unwrap_or_default()
+                        run.error
+                            .unwrap_or_else(|| "the script did not run".to_string())
                     )));
                 }
-                Ok(ActionResult::success(result.output))
+                Ok(ActionResult::success(format!("closed the window matching {:?}", title_pattern)))
             }
             DesktopAction::Type { text, .. } => {
                 let args = serde_json::json!({ "action": "type", "text": text });
@@ -923,13 +937,11 @@ end tell"#,
             let matched = match &condition {
                 WaitCondition::UiTreeContains { role, label } => {
                     let tree = self.read_ui_tree(None).await?;
-                    tree.iter().any(|e| {
-                        e.role == *role
-                            && label
-                                .as_ref()
-                                .map(|l| e.label.as_ref().map(|el| el.contains(l)).unwrap_or(false))
-                                .unwrap_or(true)
-                    })
+                    crate::computer::platform::common::ui_tree_contains(
+                        &tree,
+                        role,
+                        label.as_deref(),
+                    )
                 }
                 WaitCondition::WindowTitleContains { pattern } => {
                     let script = r#"tell application "System Events" to return name of first process whose frontmost is true"#;
@@ -948,10 +960,16 @@ end tell"#,
                         _ => false,
                     }
                 }
+                WaitCondition::ProcessExited { name } => {
+                    crate::computer::platform::common::process_exited(name).await
+                }
+                WaitCondition::ScreenshotStable { max_pixel_diff, .. } => {
+                    crate::computer::platform::common::screenshot_is_stable(self, *max_pixel_diff)
+                        .await
+                }
                 WaitCondition::FileExists { path } => {
                     tokio::fs::try_exists(path).await.unwrap_or(false)
                 }
-                _ => false,
             };
 
             if matched {
@@ -1281,6 +1299,41 @@ fn desktop_action_name(action: &DesktopAction) -> &'static str {
     }
 }
 
+/// JXA that posts a mouse click at `(x, y)` with a real button and click
+/// state. AppleScript's `click at` only produces a left click and ignores the
+/// button argument; posting CoreGraphics events carries right/middle buttons
+/// and double clicks.
+fn mouse_click_script(x: i32, y: i32, button: crate::computer::MouseButton, clicks: u32) -> String {
+    let (down, up, button_code) = match button {
+        crate::computer::MouseButton::Left => {
+            ("kCGEventLeftMouseDown", "kCGEventLeftMouseUp", "kCGMouseButtonLeft")
+        }
+        crate::computer::MouseButton::Right => {
+            ("kCGEventRightMouseDown", "kCGEventRightMouseUp", "kCGMouseButtonRight")
+        }
+        crate::computer::MouseButton::Middle => {
+            ("kCGEventOtherMouseDown", "kCGEventOtherMouseUp", "kCGMouseButtonCenter")
+        }
+    };
+    format!(
+        r#"ObjC.import('CoreGraphics');
+ObjC.import('Foundation');
+var point = {{x: {x}, y: {y}}};
+function post(kind) {{
+    var event = $.CGEventCreateMouseEvent(null, kind, point, $.{button_code});
+    $.CGEventPost($.kCGHIDEventTap, event);
+}}
+post($.kCGEventMouseMoved);
+for (var click = 1; click <= {clicks}; click++) {{
+    post($.${down});
+    $.NSThread.sleepForTimeInterval(0.02);
+    post($.${up});
+    if (click < {clicks}) $.NSThread.sleepForTimeInterval(0.05);
+}}
+"clicked {clicks} time(s) at {x},{y}";"#
+    )
+}
+
 /// JXA that moves the pointer to a point without pressing anything.
 ///
 /// Core Graphics is the only place macOS exposes a bare pointer move: System
@@ -1417,6 +1470,18 @@ result;"#,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_click_carries_the_requested_button_and_click_count() {
+        let right = mouse_click_script(10, 20, crate::computer::MouseButton::Right, 1);
+        assert!(right.contains("kCGEventRightMouseDown"), "{right}");
+        assert!(right.contains("kCGMouseButtonRight"), "{right}");
+        assert!(right.contains("clicks = 1") || right.contains("click <= 1"), "{right}");
+        let middle = mouse_click_script(10, 20, crate::computer::MouseButton::Middle, 1);
+        assert!(middle.contains("kCGEventOtherMouseDown"), "{middle}");
+        let double = mouse_click_script(10, 20, crate::computer::MouseButton::Left, 2);
+        assert!(double.contains("click <= 2"), "{double}");
+    }
 
     #[test]
     fn a_background_press_never_activates_the_app() {

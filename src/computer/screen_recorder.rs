@@ -129,6 +129,28 @@ async fn download_bytes(url: &str) -> crate::computer::Result<Vec<u8>> {
         .map_err(|e| crate::computer::ComputerError::Other(format!("Download body: {}", e)))
 }
 
+/// Reject empty bodies and HTML error pages before handing bytes to an
+/// archive extractor. A full cryptographic checksum would need a pinned
+/// release manifest; this at least stops the common captive-portal/error-page
+/// response from being treated as an archive.
+#[cfg(desktop_os)]
+fn ensure_plausible_download(data: &[u8]) -> crate::computer::Result<()> {
+    if data.len() < 1024 {
+        return Err(crate::computer::ComputerError::Other(format!(
+            "download is implausibly small ({} bytes)",
+            data.len()
+        )));
+    }
+    let head = String::from_utf8_lossy(&data[..data.len().min(512)]);
+    let trimmed = head.trim_start().to_ascii_lowercase();
+    if trimmed.starts_with('<') || trimmed.contains("<!doctype html") || trimmed.contains("<html") {
+        return Err(crate::computer::ComputerError::Other(
+            "download returned an HTML page instead of an archive".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// Download a static ffmpeg binary for the current platform.
 #[cfg(target_os = "macos")]
 async fn download_ffmpeg(dest: &Path) -> crate::computer::Result<()> {
@@ -138,6 +160,7 @@ async fn download_ffmpeg(dest: &Path) -> crate::computer::Result<()> {
 
     let url = "https://evermeet.cx/ffmpeg/get/ffmpeg/zip";
     let data = download_bytes(url).await?;
+    ensure_plausible_download(&data)?;
 
     let cursor = std::io::Cursor::new(data);
     let mut archive = ZipArchive::new(cursor)
@@ -156,9 +179,27 @@ async fn download_ffmpeg(dest: &Path) -> crate::computer::Result<()> {
             entry.read_to_end(&mut buf).map_err(|e| {
                 crate::computer::ComputerError::Other(format!("Read zip entry: {}", e))
             })?;
-            std::fs::write(dest, &buf).map_err(|e| {
-                crate::computer::ComputerError::Other(format!("Write {}: {}", dest.display(), e))
+            if buf.len() < 1024 {
+                return Err(crate::computer::ComputerError::Other(format!(
+                    "ffmpeg binary in archive is implausibly small ({} bytes)",
+                    buf.len()
+                )));
+            }
+            // Write a sibling temp and rename so a truncated write cannot be
+            // mistaken for a complete cached binary.
+            let tmp = dest.with_extension(format!("tmp-{}", uuid::Uuid::new_v4()));
+            std::fs::write(&tmp, &buf).map_err(|e| {
+                crate::computer::ComputerError::Other(format!("Write {}: {}", tmp.display(), e))
             })?;
+            set_executable(&tmp)?;
+            if let Err(e) = std::fs::rename(&tmp, dest) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(crate::computer::ComputerError::Other(format!(
+                    "Install {}: {}",
+                    dest.display(),
+                    e
+                )));
+            }
             extracted = true;
             break;
         }
@@ -178,6 +219,7 @@ async fn download_ffmpeg(dest: &Path) -> crate::computer::Result<()> {
 async fn download_ffmpeg(dest: &Path) -> crate::computer::Result<()> {
     let url = "https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-amd64-static.tar.xz";
     let data = download_bytes(url).await?;
+    ensure_plausible_download(&data)?;
 
     let parent = dest.parent().ok_or_else(|| {
         crate::computer::ComputerError::Other(format!("{} has no parent directory", dest.display()))
@@ -239,6 +281,7 @@ async fn download_ffmpeg(dest: &Path) -> crate::computer::Result<()> {
 
     let url = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip";
     let data = download_bytes(url).await?;
+    ensure_plausible_download(&data)?;
 
     let parent = dest.parent().ok_or_else(|| {
         crate::computer::ComputerError::Other(format!("{} has no parent directory", dest.display()))
@@ -441,7 +484,12 @@ impl ScreenRecorder {
         let sink = self.stream_sink.clone();
 
         let handle = tokio::spawn(async move {
+            let running_for_exit = running.clone();
             if let Err(e) = run_ffmpeg_capture(config, buffer, running, ffmpeg_bin, sink).await {
+                // Reset the flag on a failed start/exit: leaving it true made
+                // the recorder permanently reject every later `start()` with
+                // "already running".
+                running_for_exit.store(false, Ordering::SeqCst);
                 warn!("Screen recorder capture loop exited: {}", e);
             }
         });
@@ -455,12 +503,13 @@ impl ScreenRecorder {
     pub async fn stop(&mut self) -> crate::computer::Result<()> {
         self.running.store(false, Ordering::SeqCst);
 
-        if let Some(handle) = self.capture_task.take() {
-            if tokio::time::timeout(Duration::from_secs(2), handle)
+        if let Some(mut handle) = self.capture_task.take() {
+            if tokio::time::timeout(Duration::from_secs(2), &mut handle)
                 .await
                 .is_err()
             {
-                warn!("Screen recorder capture task did not stop within 2s timeout");
+                handle.abort();
+                warn!("Screen recorder capture task did not stop within 2s; aborted");
             }
         }
 
@@ -1042,9 +1091,22 @@ impl StreamingEncoder {
         // Dropping the pipe is the signal ffmpeg waits for.
         drop(self.stdin.take());
 
-        let status = self.child.wait().await.map_err(|e| {
-            crate::computer::ComputerError::Other(format!("waiting for the encoder: {e}"))
-        })?;
+        let status = match tokio::time::timeout(Duration::from_secs(10), self.child.wait()).await {
+            Ok(Ok(status)) => status,
+            Ok(Err(e)) => {
+                return Err(crate::computer::ComputerError::Other(format!(
+                    "waiting for the encoder: {e}"
+                )))
+            }
+            Err(_) => {
+                let _ = self.child.kill().await;
+                return Err(crate::computer::ComputerError::Other(format!(
+                    "the recording encoder did not finish within 10s after closing input; {} \
+                     may be incomplete",
+                    self.path.display()
+                )));
+            }
+        };
         if !status.success() {
             return Err(crate::computer::ComputerError::Other(format!(
                 "the recorder exited {status} after {} frames; {} is incomplete",

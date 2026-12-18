@@ -60,18 +60,25 @@ $bmp.Dispose()
                 r#"
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
-$proc = Get-Process | Where-Object {{ $_.MainWindowTitle -like '*{title}*' }} | Select-Object -First 1
-if ($proc -eq $null) {{ Write-Error "Window not found"; exit 1 }}
-$rect = New-Object System.Drawing.Rectangle
-$rect.X = $proc.MainWindowHandle | % {{
-    $r = New-Object System.Drawing.Rectangle
-    [void][System.Runtime.InteropServices.Marshal]::GetObjectForIUnknown($_)
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public class WinRect {{
+    public struct RECT {{ public int Left; public int Top; public int Right; public int Bottom; }}
+    [DllImport("user32.dll")]
+    public static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
 }}
-# Fallback: screenshot full screen
-$bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
-$bmp = New-Object System.Drawing.Bitmap($bounds.Width, $bounds.Height)
+"@
+$proc = Get-Process | Where-Object {{ $_.MainWindowTitle -like '*{title}*' }} | Select-Object -First 1
+if ($proc -eq $null -or $proc.MainWindowHandle -eq 0) {{ Write-Error "Window not found"; exit 1 }}
+$rect = New-Object WinRect+RECT
+if (-not [WinRect]::GetWindowRect($proc.MainWindowHandle, [ref]$rect)) {{ Write-Error "Cannot read window bounds"; exit 1 }}
+$w = $rect.Right - $rect.Left
+$h = $rect.Bottom - $rect.Top
+if ($w -le 0 -or $h -le 0) {{ Write-Error "Invalid window bounds"; exit 1 }}
+$bmp = New-Object System.Drawing.Bitmap($w, $h)
 $g = [System.Drawing.Graphics]::FromImage($bmp)
-$g.CopyFromScreen($bounds.Location, [System.Drawing.Point]::Empty, $bounds.Size)
+$g.CopyFromScreen($rect.Left, $rect.Top, 0, 0, (New-Object System.Drawing.Size($w, $h)))
 $bmp.Save('{path}')
 $g.Dispose()
 $bmp.Dispose()
@@ -279,6 +286,18 @@ mod tests {
         let script = ScreenshotTool::capture_script(&args, "C:\\o.png");
         assert!(script.contains("Rectangle(0, 0, 10, 10)"), "{script}");
         assert!(!script.contains("Untitled"), "{script}");
+    }
+
+    /// A window request reads the window's real rectangle and copies it; the
+    /// old script built an unused handle expression and fell back to the full
+    /// screen while reporting a window capture.
+    #[test]
+    fn a_window_capture_reads_its_rectangle() {
+        let args = serde_json::json!({"window": "Calculator"});
+        let script = ScreenshotTool::capture_script(&args, "C:\\o.png");
+        assert!(script.contains("GetWindowRect"), "{script}");
+        assert!(script.contains("CopyFromScreen($rect.Left, $rect.Top"), "{script}");
+        assert!(!script.contains("Fallback: screenshot full screen"), "{script}");
     }
 
     /// With neither, the whole screen is copied — unchanged behaviour.

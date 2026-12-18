@@ -638,13 +638,11 @@ impl ComputerAdapter for X11ComputerAdapter {
             let matched = match &condition {
                 WaitCondition::UiTreeContains { role, label } => {
                     let tree = self.read_ui_tree(None).await?;
-                    tree.iter().any(|e| {
-                        e.role == *role
-                            && label
-                                .as_ref()
-                                .map(|l| e.label.as_ref().map(|el| el.contains(l)).unwrap_or(false))
-                                .unwrap_or(true)
-                    })
+                    crate::computer::platform::common::ui_tree_contains(
+                        &tree,
+                        role,
+                        label.as_deref(),
+                    )
                 }
                 WaitCondition::WindowTitleContains { pattern } => {
                     let args = serde_json::json!({ "action": "list_windows" });
@@ -672,10 +670,23 @@ impl ComputerAdapter for X11ComputerAdapter {
                         _ => false,
                     }
                 }
+                WaitCondition::ProcessExited { name } => {
+                    crate::computer::platform::common::process_exited(name).await
+                }
+                WaitCondition::ScreenshotStable { max_pixel_diff, .. } => {
+                    crate::computer::platform::common::screenshot_is_stable(self, *max_pixel_diff)
+                        .await
+                }
+                WaitCondition::ProcessExited { name } => {
+                    crate::computer::platform::common::process_exited(name).await
+                }
+                WaitCondition::ScreenshotStable { max_pixel_diff, .. } => {
+                    crate::computer::platform::common::screenshot_is_stable(self, *max_pixel_diff)
+                        .await
+                }
                 WaitCondition::FileExists { path } => {
                     tokio::fs::try_exists(path).await.unwrap_or(false)
                 }
-                _ => false,
             };
 
             if matched {
@@ -1222,13 +1233,11 @@ impl ComputerAdapter for WaylandComputerAdapter {
             let matched = match &condition {
                 WaitCondition::UiTreeContains { role, label } => {
                     let tree = self.read_ui_tree(None).await?;
-                    tree.iter().any(|e| {
-                        e.role == *role
-                            && label
-                                .as_ref()
-                                .map(|l| e.label.as_ref().map(|el| el.contains(l)).unwrap_or(false))
-                                .unwrap_or(true)
-                    })
+                    crate::computer::platform::common::ui_tree_contains(
+                        &tree,
+                        role,
+                        label.as_deref(),
+                    )
                 }
                 WaitCondition::WindowTitleContains { pattern } => {
                     // Wayland restricts window title introspection; fall back to
@@ -1255,7 +1264,6 @@ impl ComputerAdapter for WaylandComputerAdapter {
                 WaitCondition::FileExists { path } => {
                     tokio::fs::try_exists(path).await.unwrap_or(false)
                 }
-                _ => false,
             };
 
             if matched {
@@ -1346,6 +1354,9 @@ pub async fn create(registry: Arc<ToolRegistry>) -> Result<Box<dyn ComputerAdapt
     } else if crate::computer::has_x11() {
         Ok(Box::new(X11ComputerAdapter::new(registry)))
     } else {
-        Ok(Box::new(super::HeadlessComputerAdapter::new()))
+        // No display server: actually start an Xvfb virtual display. The
+        // bare constructor has `virtual_display: None`, which made every GUI
+        // action fail with NoDisplay while the Xvfb implementation sat unused.
+        Ok(Box::new(super::HeadlessComputerAdapter::with_xvfb().await))
     }
 }

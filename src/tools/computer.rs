@@ -925,6 +925,7 @@ async fn build_tool_result(outcome: StepOutcome, action: &str) -> ToolExecutionR
         verification,
         settle_ms,
         budget,
+        timing,
         ..
     } = outcome;
 
@@ -1020,6 +1021,7 @@ async fn build_tool_result(outcome: StepOutcome, action: &str) -> ToolExecutionR
         if let Some(settle_ms) = settle_ms {
             obj.insert("settle_ms".to_string(), json!(settle_ms));
         }
+        obj.insert("timing".to_string(), serde_json::to_value(timing).unwrap_or_default());
         // What the step had and what it spent. A caller that sees a slow
         // step can tell "the desktop was slow" from "the ceiling was tight".
         if let Some(budget) = budget {

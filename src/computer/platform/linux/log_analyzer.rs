@@ -68,16 +68,17 @@ impl LogAnalyzerTool {
                     .map(|line| {
                         // Try to parse: "Jan 15 10:23:00 hostname service[level]: message"
                         // or systemd-style: "Jan 15 10:23:00 app[1234]: message"
-                        if line.len() < 20 {
+                        // Slice by checked char boundaries: a non-ASCII line
+                        // whose byte 15/16 lands inside a character must not
+                        // panic this parser.
+                        let (Some(ts), Some(rest)) = (line.get(..15), line.get(16..)) else {
                             return LogLine {
                                 timestamp: None,
                                 unit: None,
                                 level: None,
                                 message: line.to_string(),
                             };
-                        }
-                        let ts = &line[..15]; // "Jan 15 10:23:00"
-                        let rest = &line[16..];
+                        };
                         // Find first ':' to separate prefix from message
                         if let Some(pos) = rest.find(':') {
                             let prefix = &rest[..pos];
@@ -107,32 +108,51 @@ impl LogAnalyzerTool {
     }
 
     async fn grep_logs(pattern: &str, path: Option<&str>, lines: usize) -> Vec<LogLine> {
-        let cmd = if let Some(p) = path {
-            format!("grep -i '{}' {} | tail -n {}", pattern, p, lines)
+        // Run the programs directly with argv (no shell): `pattern` and `path`
+        // are caller-supplied, and interpolating them into `$SHELL -c` turned
+        // a search term into arbitrary command execution.
+        let result = if let Some(p) = path {
+            timeout(
+                Duration::from_secs(15),
+                Command::new("grep")
+                    .args(["-i", "--"])
+                    .arg(pattern)
+                    .arg(p)
+                    .output(),
+            )
+            .await
         } else {
-            format!("journalctl --no-pager | grep -i '{}' | tail -n {}", pattern, lines)
+            timeout(Duration::from_secs(15), Command::new("journalctl").arg("--no-pager").output())
+                .await
         };
 
-        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
-        let result =
-            timeout(Duration::from_secs(15), Command::new(&shell).arg("-c").arg(&cmd).output())
-                .await;
-
-        match result {
-            Ok(Ok(output)) => {
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                stdout
-                    .lines()
-                    .map(|line| LogLine {
-                        timestamp: None,
-                        unit: None,
-                        level: None,
-                        message: line.to_string(),
-                    })
-                    .collect()
-            }
-            _ => Vec::new(),
+        let Ok(Ok(output)) = result else {
+            return Vec::new();
+        };
+        if !output.status.success() && output.status.code() != Some(1) {
+            // grep exits 1 for "no matches"; any other failure is a real error
+            // and has no lines worth reporting.
+            return Vec::new();
         }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let needle = pattern.to_lowercase();
+        let mut matched: Vec<LogLine> = stdout
+            .lines()
+            // For the journalctl source the filter happens here rather than
+            // through a shell pipeline. grep already filtered its own lines;
+            // applying the same contains check is idempotent on those.
+            .filter(|line| line.to_lowercase().contains(&needle))
+            .map(|line| LogLine {
+                timestamp: None,
+                unit: None,
+                level: None,
+                message: line.to_string(),
+            })
+            .collect();
+        if matched.len() > lines {
+            matched = matched.split_off(matched.len() - lines);
+        }
+        matched
     }
 }
 
@@ -255,5 +275,27 @@ mod tests {
         let tool = LogAnalyzerTool::new();
         let schema = tool.parameters_schema();
         assert!(schema.get("properties").is_some());
+    }
+
+    /// The search pattern is passed to `grep` as an argv element, never
+    /// interpolated into a shell string.
+    #[tokio::test]
+    async fn search_treats_the_pattern_as_data_not_shell() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("log.txt");
+        tokio::fs::write(&path, "alpha beta\nneedle here\n")
+            .await
+            .expect("write");
+        let path = path.to_string_lossy().to_string();
+
+        let found = LogAnalyzerTool::grep_logs("needle", Some(&path), 10).await;
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].message.contains("needle"));
+
+        let marker = dir.path().join("injected");
+        let payload = format!("'; touch {}; echo '", marker.display());
+        let injected = LogAnalyzerTool::grep_logs(&payload, Some(&path), 10).await;
+        assert!(injected.is_empty());
+        assert!(!marker.exists(), "a shell metacharacter pattern executed a command");
     }
 }

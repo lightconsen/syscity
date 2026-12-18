@@ -161,7 +161,8 @@ impl Tool for X11AccessibilityTool {
             .as_u64()
             .map(|d| d.clamp(1, 16) as u32)
             .unwrap_or(3);
-        let read = atspi::read(max_depth).await;
+        let app = _args["app"].as_str().filter(|a| !a.trim().is_empty());
+        let read = atspi::read_app(max_depth, app).await;
 
         if read.ok {
             let json = read.tree.unwrap_or(Value::Null);

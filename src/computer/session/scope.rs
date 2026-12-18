@@ -249,20 +249,23 @@ impl ComputerSession {
     pub(super) async fn action_app(&self, action: &DesktopAction) -> Option<String> {
         match action {
             DesktopAction::LaunchApp { name, .. } => Some(name.clone()),
-            // A window action names its window, not its app: use the pattern
-            // as the best available answer. `title_pattern` is a glob, so a
-            // strict list may not match it — the refusal says so, and the
-            // caller can target an element instead.
-            DesktopAction::ActivateWindow { title_pattern }
-            | DesktopAction::CloseWindow { title_pattern }
-            | DesktopAction::GetWindowGeometry { title_pattern }
-            | DesktopAction::MoveWindow { title_pattern, .. }
-            | DesktopAction::ResizeWindow { title_pattern, .. }
-            | DesktopAction::MinimizeWindow { title_pattern }
-            | DesktopAction::MaximizeWindow { title_pattern } => Some(title_pattern.clone()),
-            // A process action names its target only when the caller gave a
-            // name; a pid identifies a process, not an app, so the boundary
-            // cannot place it and refuses rather than guesses.
+            // A window action names its window, not its app. `title_pattern`
+            // is a glob over titles, not an application name: treating it as
+            // the claimed app let `title_pattern: "Safari"` admit a different
+            // app's window whose title merely contains that text. Until an
+            // adapter can report the window's owning app, the claim is
+            // unresolved and the boundary refuses it rather than guessing.
+            DesktopAction::ActivateWindow { .. }
+            | DesktopAction::CloseWindow { .. }
+            | DesktopAction::GetWindowGeometry { .. }
+            | DesktopAction::MoveWindow { .. }
+            | DesktopAction::ResizeWindow { .. }
+            | DesktopAction::MinimizeWindow { .. }
+            | DesktopAction::MaximizeWindow { .. } => None,
+            // A process action names its target when the caller gave a
+            // process name; a pid identifies a process, not an app, so
+            // `action_app` returns `None` and the boundary refuses rather
+            // than guessing which app owns that pid.
             DesktopAction::KillProcess { name, .. }
             | DesktopAction::RestartProcess { name, .. }
             | DesktopAction::SetProcessPriority { name, .. } => name.clone(),

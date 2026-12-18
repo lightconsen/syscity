@@ -182,7 +182,11 @@ impl Tool for WaylandAccessibilityTool {
             .unwrap_or(3);
 
         info!("Querying Wayland accessibility tree via AT-SPI2 (depth {max_depth})");
-        let read = atspi::read(max_depth).await;
+        let app = args
+            .get("app")
+            .and_then(|v| v.as_str())
+            .filter(|a| !a.trim().is_empty());
+        let read = atspi::read_app(max_depth, app).await;
 
         if read.ok {
             let json = read.tree.unwrap_or(Value::Null);

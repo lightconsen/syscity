@@ -49,11 +49,12 @@ impl ComputerSession {
         &self,
         before: Option<&Screenshot>,
         budget: &StepBudget,
-    ) -> Option<ScreenState> {
-        let cfg = self.config.settle;
+    ) -> (Option<ScreenState>, bool) {
+        let cfg = self.settle_config();
         let floor = Duration::from_millis(cfg.min_window_ms);
 
         let mut shot = None;
+        let mut event_driven = false;
         if let Some(hub) = self.perception_hub() {
             let after_seq = hub.begin_action(before);
             // A ceiling even without a step budget: an attached hub whose
@@ -74,13 +75,17 @@ impl ComputerSession {
             shot = hub
                 .wait_quiet(after_seq, cfg.stable_threshold, floor, Some(deadline))
                 .await;
+            event_driven = shot.is_some();
             if shot.is_none() {
                 tracing::info!("perception hub produced no frame; falling back to polling");
             }
         }
         let shot = match shot {
             Some(shot) => shot,
-            None => self.poll_settle(before, budget).await?,
+            None => match self.poll_settle(before, budget).await {
+                Some(shot) => shot,
+                None => return (None, event_driven),
+            },
         };
 
         // The tree read is the other half of the post-action capture, and it
@@ -99,7 +104,19 @@ impl ComputerSession {
             tracing::info!("post-action tree read skipped: {}", e);
             Vec::new()
         });
-        Some(ScreenState::from_parts(tree, shot))
+        (Some(ScreenState::from_parts(tree, shot)), event_driven)
+    }
+
+    /// The effective settle settings: an attached hub's threshold and floor
+    /// govern the settle it drives, so the two sets of knobs cannot disagree.
+    fn settle_config(&self) -> SettleConfig {
+        let mut cfg = self.config.settle;
+        if let Some(hub) = self.perception_hub() {
+            let hub_cfg = hub.config();
+            cfg.stable_threshold = hub_cfg.stable_threshold;
+            cfg.min_window_ms = hub_cfg.min_window_ms;
+        }
+        cfg
     }
 
     /// The original sleep-and-poll settle loop, kept as the fallback for a
@@ -109,7 +126,7 @@ impl ComputerSession {
         before: Option<&Screenshot>,
         budget: &StepBudget,
     ) -> Option<Screenshot> {
-        let cfg = self.config.settle;
+        let cfg = self.settle_config();
         let mut previous = before.cloned();
         let mut settled_shot = None;
         let started = std::time::Instant::now();
@@ -207,18 +224,69 @@ impl ComputerSession {
     /// `Unverifiable` is not a pass and not a failure: it is the answer when
     /// no check could run.
     #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) async fn verify_step(
         &self,
         action: &DesktopAction,
-        _result: &ActionResult,
+        result: &ActionResult,
         tree_before: Option<&[UiElement]>,
         screenshot_before: Option<&Screenshot>,
         screenshot_after: Option<&Screenshot>,
         state_after: Option<&ScreenState>,
     ) -> crate::computer::Result<(StepVerification, Option<ScreenDiff>, Option<EffectHint>)> {
+        let budget = self.step_budget();
+        self.verify_step_with_budget(
+            action,
+            result,
+            tree_before,
+            screenshot_before,
+            screenshot_after,
+            state_after,
+            &budget,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn verify_step_with_budget(
+        &self,
+        action: &DesktopAction,
+        result: &ActionResult,
+        tree_before: Option<&[UiElement]>,
+        screenshot_before: Option<&Screenshot>,
+        screenshot_after: Option<&Screenshot>,
+        state_after: Option<&ScreenState>,
+        budget: &StepBudget,
+    ) -> crate::computer::Result<(StepVerification, Option<ScreenDiff>, Option<EffectHint>)> {
+        // A dispatch that returned an error result is not verified no matter
+        // what the action's kind usually means: callers used to ignore this
+        // argument and report a Wait/failed launch as Verified.
+        #[cfg(not(feature = "vision"))]
+        let _ = budget;
+        let dispatch_ok = result.success;
         match action {
-            DesktopAction::Screenshot { .. } => Ok((StepVerification::Verified, None, None)),
-            DesktopAction::Wait { .. } => Ok((StepVerification::Verified, None, None)),
+            DesktopAction::Screenshot { .. } => Ok((
+                if dispatch_ok {
+                    StepVerification::Verified
+                } else {
+                    StepVerification::Failed
+                },
+                None,
+                None,
+            )),
+            // A wait takes time; a successful call says the sleep returned for
+            // whatever duration it was given, not that the requested duration
+            // elapsed (a budget-capped wait is shortened before dispatch). It
+            // is therefore never a verification of the requested action.
+            DesktopAction::Wait { .. } => Ok((
+                if dispatch_ok {
+                    StepVerification::Unverifiable
+                } else {
+                    StepVerification::Failed
+                },
+                None,
+                None,
+            )),
             // The probe succeeded if the pointer moved, and that is the most
             // the step can claim. Whether the control reacted is written on
             // the *next* frame, which this step does not have — and it cannot
@@ -227,13 +295,23 @@ impl ComputerSession {
             // would say "the control responds" on the strength of the cursor
             // having arrived.
             DesktopAction::Hover { .. } => Ok((StepVerification::Unverifiable, None, None)),
-            DesktopAction::PointerMove { .. } => Ok((StepVerification::Verified, None, None)),
+            DesktopAction::PointerMove { .. } => Ok((
+                if dispatch_ok {
+                    StepVerification::Verified
+                } else {
+                    StepVerification::Failed
+                },
+                None,
+                None,
+            )),
             DesktopAction::LaunchApp { name, wait_for_ready, .. } => {
-                if *wait_for_ready {
+                if !dispatch_ok {
+                    Ok((StepVerification::Failed, None, None))
+                } else if *wait_for_ready {
                     self.verifier
                         .verify(
                             &VerificationCriteria::ProcessRunning { name: name.clone() },
-                            &ActionResult::success(""),
+                            result,
                             None,
                         )
                         .await
@@ -242,15 +320,22 @@ impl ComputerSession {
                     Ok((StepVerification::Unverifiable, None, None))
                 }
             }
-            DesktopAction::ActivateWindow { title_pattern } => self
-                .verifier
-                .verify(
-                    &VerificationCriteria::WindowTitleContains { pattern: title_pattern.clone() },
-                    &ActionResult::success(""),
-                    None,
-                )
-                .await
-                .map(|v| (StepVerification::from_checked(v), None, None)),
+            DesktopAction::ActivateWindow { title_pattern } => {
+                if !dispatch_ok {
+                    Ok((StepVerification::Failed, None, None))
+                } else {
+                    self.verifier
+                        .verify(
+                            &VerificationCriteria::WindowTitleContains {
+                                pattern: title_pattern.clone(),
+                            },
+                            result,
+                            None,
+                        )
+                        .await
+                        .map(|v| (StepVerification::from_checked(v), None, None))
+                }
+            }
             // Typing has a precise expected effect — the field's value — and
             // pixel diffing cannot see the difference between all of the text
             // and half of it. Use the tree when it carries values; fall back
@@ -272,7 +357,14 @@ impl ComputerSession {
                     // from: with no tree there is no box, and the change
                     // between the two frames is the only thing that names one.
                     if let Some(hint) = self
-                        .read_back_typed(text, action, tree_before, screenshot_before, state)
+                        .read_back_typed_with_budget(
+                            text,
+                            action,
+                            tree_before,
+                            screenshot_before,
+                            state,
+                            budget,
+                        )
                         .await
                     {
                         return Ok((hint.verification, None, Some(hint)));
@@ -364,6 +456,10 @@ impl ComputerSession {
             StepVerification::Unverifiable
         } else if changed {
             StepVerification::Verified
+        } else if diff.pixel.decode_failed {
+            // Neither frame could be decoded, so "no change" was never
+            // observed — the check did not run.
+            StepVerification::Unverifiable
         } else {
             StepVerification::Failed
         };

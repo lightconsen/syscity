@@ -283,6 +283,14 @@ $proc = Get-Process -Id $pid -ErrorAction SilentlyContinue
             "click" => {
                 let x = args.get("x").and_then(|v| v.as_i64()).unwrap_or(0);
                 let y = args.get("y").and_then(|v| v.as_i64()).unwrap_or(0);
+                let button = args.get("button").and_then(|v| v.as_u64()).unwrap_or(1);
+                // MOUSEEVENTF: left down/up 0x02/0x04, right 0x08/0x10,
+                // middle 0x20/0x40. The previous script always sent left.
+                let (down, up) = match button {
+                    3 => ("0x08", "0x10"),
+                    2 => ("0x20", "0x40"),
+                    _ => ("0x02", "0x04"),
+                };
                 let script = format!(
                     r#"
 Add-Type -AssemblyName System.Windows.Forms
@@ -291,8 +299,8 @@ Add-Type @"
 using System; using System.Runtime.InteropServices;
 public class Click {{ [DllImport("user32.dll")] public static extern void mouse_event(uint dwFlags, uint dx, uint dy, uint dwData, int dwExtraInfo); }}
 "@
-[Click]::mouse_event(0x02, 0, 0, 0, 0)
-[Click]::mouse_event(0x04, 0, 0, 0, 0)
+[Click]::mouse_event({down}, 0, 0, 0, 0)
+[Click]::mouse_event({up}, 0, 0, 0, 0)
 "#,
                     x, y
                 );
@@ -325,6 +333,12 @@ Add-Type -AssemblyName System.Windows.Forms
             "double_click" => {
                 let x = args.get("x").and_then(|v| v.as_i64()).unwrap_or(0);
                 let y = args.get("y").and_then(|v| v.as_i64()).unwrap_or(0);
+                let button = args.get("button").and_then(|v| v.as_u64()).unwrap_or(1);
+                let (down, up) = match button {
+                    3 => ("0x08", "0x10"),
+                    2 => ("0x20", "0x40"),
+                    _ => ("0x02", "0x04"),
+                };
                 let script = format!(
                     r#"
 Add-Type -AssemblyName System.Windows.Forms
@@ -333,11 +347,11 @@ Add-Type @"
 using System; using System.Runtime.InteropServices;
 public class Click {{ [DllImport("user32.dll")] public static extern void mouse_event(uint dwFlags, uint dx, uint dy, uint dwData, int dwExtraInfo); }}
 "@
-[Click]::mouse_event(0x02, 0, 0, 0, 0)
-[Click]::mouse_event(0x04, 0, 0, 0, 0)
+[Click]::mouse_event({down}, 0, 0, 0, 0)
+[Click]::mouse_event({up}, 0, 0, 0, 0)
 Start-Sleep -Milliseconds 50
-[Click]::mouse_event(0x02, 0, 0, 0, 0)
-[Click]::mouse_event(0x04, 0, 0, 0, 0)
+[Click]::mouse_event({down}, 0, 0, 0, 0)
+[Click]::mouse_event({up}, 0, 0, 0, 0)
 "#,
                     x, y
                 );
@@ -356,12 +370,21 @@ Start-Sleep -Milliseconds 50
                     .and_then(|v| v.as_str())
                     .unwrap_or("down");
                 let amount = args.get("amount").and_then(|v| v.as_u64()).unwrap_or(3);
-                let delta = if direction == "up" {
-                    120i64 * amount as i64
-                } else if direction == "down" {
-                    -120i64 * amount as i64
-                } else {
-                    0i64
+                let wheel_flag = match direction {
+                    "up" => 0x0800u32,
+                    "down" => 0x0800u32,
+                    "left" => 0x1000u32,
+                    "right" => 0x1000u32,
+                    other => {
+                        return Ok(ToolExecutionResult::error(format!(
+                            "Unknown scroll direction '{other}'; expected up/down/left/right"
+                        )));
+                    }
+                };
+                let delta: i64 = match direction {
+                    "up" | "right" => 120i64 * amount as i64,
+                    "down" | "left" => -120i64 * amount as i64,
+                    _ => 0,
                 };
                 let script = format!(
                     r#"
@@ -371,7 +394,7 @@ Add-Type @"
 using System; using System.Runtime.InteropServices;
 public class Click {{ [DllImport("user32.dll")] public static extern void mouse_event(uint dwFlags, uint dx, uint dy, uint dwData, int dwExtraInfo); }}
 "@
-[Click]::mouse_event(0x0800, 0, 0, {}, 0)
+[Click]::mouse_event({wheel_flag}, 0, 0, {}, 0)
 "#,
                     x, y, delta
                 );

@@ -15,6 +15,40 @@
 
 use crate::tools::process_runner::{ProcessError, ProcessRequest};
 
+/// Escape text for embedding inside an AppleScript string literal (the caller
+/// supplies the surrounding quotes). AppleScript treats both backslash and
+/// double-quote as string delimiters; an unescaped quote ends the literal and
+/// lets the rest of the text run as AppleScript.
+pub(crate) fn apple_script_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Render text as a PowerShell single-quoted string literal. Inside single
+/// quotes PowerShell does not expand variables or `$()` subexpressions; the
+/// only escape needed is doubling a single quote.
+pub(crate) fn powershell_literal(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "''"))
+}
+
+/// Character- (not byte-) bounded preview, safe for non-ASCII clipboard/log
+/// text. A byte slice at a fixed offset panics when a multi-byte character
+/// straddles it.
+pub(crate) fn preview_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() > max_chars {
+        format!("{}...", text.chars().take(max_chars).collect::<String>())
+    } else {
+        text.to_string()
+    }
+}
+
 /// Check whether a command answers on PATH.
 ///
 /// `--version` is the probe because every tool these sets drive accepts it and
@@ -444,5 +478,148 @@ mod tests {
         assert!(shot.base64.is_empty());
         assert_eq!((shot.width, shot.height), (0, 0));
         assert!(shot.digest.is_none(), "no bytes, nothing to name");
+    }
+}
+
+/// Whether any element in the tree (including nested children) matches the
+/// role, and the label substring when one was named.
+///
+/// `wait_for` used to scan only the top-level roots, so a button inside a
+/// window could never satisfy `UiTreeContains`: every such wait timed out.
+pub(crate) fn ui_tree_contains(
+    roots: &[crate::computer::types::UiElement],
+    role: &str,
+    label: Option<&str>,
+) -> bool {
+    fn walk(nodes: &[crate::computer::types::UiElement], role: &str, label: Option<&str>) -> bool {
+        nodes.iter().any(|element| {
+            let role_ok = element.role.eq_ignore_ascii_case(role);
+            let label_ok = match label {
+                None => true,
+                Some(needle) => element
+                    .label
+                    .as_deref()
+                    .is_some_and(|el| el.contains(needle)),
+            };
+            (role_ok && label_ok) || walk(&element.children, role, label)
+        })
+    }
+    walk(roots, role, label)
+}
+
+/// Whether a process with that exact name is no longer running.
+///
+/// Used by the `ProcessExited` wait condition, which no desktop adapter used
+/// to handle (it fell through to `false` and timed out every time).
+pub(crate) async fn process_exited(name: &str) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        // `tasklist` reports matching image names; an empty match means gone.
+        // The filter is passed as an argv element, not through a shell.
+        let filter = format!("IMAGENAME eq {name}");
+        let output = tokio::process::Command::new("tasklist")
+            .args(["/FI", &filter, "/NH"])
+            .output()
+            .await;
+        match output {
+            Ok(out) if out.status.success() => {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let exe = format!("{name}.exe");
+                let running = stdout.lines().any(|line| {
+                    let first = line.split_whitespace().next().unwrap_or("");
+                    first.eq_ignore_ascii_case(name) || first.eq_ignore_ascii_case(&exe)
+                });
+                !running
+            }
+            // `tasklist` failing is "could not say"; do not claim exited.
+            _ => false,
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let output = tokio::process::Command::new("pgrep")
+            .args(["-x", name])
+            .output()
+            .await;
+        match output {
+            Ok(out) => !out.status.success(),
+            Err(_) => false,
+        }
+    }
+}
+
+/// Whether two fresh captures agree within `max_pixel_diff` byte samples.
+///
+/// Shared by all adapters for `WaitCondition::ScreenshotStable`, which used to
+/// be unimplemented and always time out.
+pub(crate) async fn screenshot_is_stable(
+    adapter: &dyn crate::computer::ComputerAdapter,
+    max_pixel_diff: u32,
+) -> bool {
+    let Ok(first) = adapter.screenshot_fresh(None).await else {
+        return false;
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let Ok(second) = adapter.screenshot_fresh(None).await else {
+        return false;
+    };
+    let diff = crate::computer::verification::compute_screenshot_diff(&first, &second);
+    diff != u32::MAX && diff <= max_pixel_diff
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+    use crate::computer::types::{Rect, Tri, UiElement};
+
+    #[test]
+    fn apple_script_escape_handles_quotes_and_backslashes() {
+        assert_eq!(apple_script_escape(r#"a"b\c"#), r#"a\"b\\c"#);
+        assert_eq!(apple_script_escape("plain"), "plain");
+    }
+
+    #[test]
+    fn powershell_literal_does_not_interpolate() {
+        assert_eq!(powershell_literal("Bob's $(calc)"), "'Bob''s $(calc)'");
+    }
+
+    #[test]
+    fn preview_chars_is_utf8_safe() {
+        let text = "中文😀测试截断";
+        let preview = preview_chars(text, 4);
+        assert_eq!(preview, "中文😀测...");
+        assert!(!preview_chars("短", 10).contains("..."));
+    }
+
+    #[test]
+    fn ui_tree_contains_walks_descendants() {
+        let leaf = UiElement {
+            id: "leaf".to_string(),
+            role: "button".to_string(),
+            label: Some("Save changes".to_string()),
+            value: None,
+            bounds: Some(Rect::new(0, 0, 10, 10)),
+            enabled: Tri::Known(true),
+            focused: Tri::Known(false),
+            actions: None,
+            children: vec![],
+            children_count: Some(0),
+            truncated: false,
+        };
+        let root = UiElement {
+            id: "root".to_string(),
+            role: "window".to_string(),
+            label: None,
+            value: None,
+            bounds: None,
+            enabled: Tri::Known(true),
+            focused: Tri::Known(false),
+            actions: None,
+            children: vec![leaf],
+            children_count: Some(1),
+            truncated: false,
+        };
+        assert!(ui_tree_contains(&[root.clone()], "button", Some("Save")));
+        assert!(!ui_tree_contains(&[root], "button", Some("Discard")));
     }
 }

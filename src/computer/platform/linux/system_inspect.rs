@@ -220,16 +220,22 @@ impl SystemInspectTool {
     }
 
     pub async fn collect_logs(lines: usize, since: &str) -> Vec<LogEntry> {
-        let cmd = format!(
-            "journalctl --no-pager --since '{}' -n {} 2>/dev/null || echo ''",
-            shell_escape(since),
-            lines
-        );
-        let output = Self::run_cmd(&cmd, 10).await;
-        output
-            .as_deref()
-            .map(parse_journalctl_output)
-            .unwrap_or_default()
+        // Direct argv, not a shell string: `since` is caller-provided and the
+        // hand-rolled shell escaping was not valid inside POSIX single quotes.
+        let count = lines.to_string();
+        let result = timeout(
+            Duration::from_secs(10),
+            Command::new("journalctl")
+                .args(["--no-pager", "--since", since, "-n", &count])
+                .output(),
+        )
+        .await;
+        match result {
+            Ok(Ok(out)) if out.status.success() => {
+                parse_journalctl_output(&String::from_utf8_lossy(&out.stdout))
+            }
+            _ => Vec::new(),
+        }
     }
 }
 
@@ -515,20 +521,25 @@ fn parse_journalctl_output(output: &str) -> Vec<LogEntry> {
     for line in output.lines() {
         // journalctl default format: Mon Jan 15 10:23:00 UTC 2024 hostname unit[pid]:
         // message Simplified: try to find timestamp + unit + message
-        if line.len() > 30 {
-            let ts = &line[..24]; // Rough timestamp extraction
-            let rest = &line[24..];
-            let unit_msg: Vec<&str> = rest.splitn(2, ':').collect();
-            let (unit, msg) = if unit_msg.len() == 2 {
-                (unit_msg[0].trim().to_string(), unit_msg[1].trim().to_string())
-            } else {
-                (String::new(), rest.trim().to_string())
-            };
-            logs.push(LogEntry {
-                timestamp: ts.to_string(),
-                unit,
-                message: msg,
-            });
+        let parsed = if line.len() > 30 {
+            line.get(..24).zip(line.get(24..)).map(|(ts, rest)| {
+                let unit_msg: Vec<&str> = rest.splitn(2, ':').collect();
+                let (unit, msg) = if unit_msg.len() == 2 {
+                    (unit_msg[0].trim().to_string(), unit_msg[1].trim().to_string())
+                } else {
+                    (String::new(), rest.trim().to_string())
+                };
+                LogEntry {
+                    timestamp: ts.to_string(),
+                    unit,
+                    message: msg,
+                }
+            })
+        } else {
+            None
+        };
+        if let Some(entry) = parsed {
+            logs.push(entry);
         } else if !line.trim().is_empty() {
             logs.push(LogEntry {
                 timestamp: String::new(),
@@ -539,10 +550,6 @@ fn parse_journalctl_output(output: &str) -> Vec<LogEntry> {
     }
 
     logs
-}
-
-fn shell_escape(input: &str) -> String {
-    input.replace('"', "\\\"").replace('\'', "\\'")
 }
 
 #[cfg(test)]

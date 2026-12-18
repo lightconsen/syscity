@@ -185,9 +185,10 @@ impl PerceptionHub {
     pub fn publish_screenshot(&self, screenshot: Screenshot) -> FrameEvent {
         let previous = self.frame_tx.borrow().clone();
         let seq = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
-        let diff_pct = previous
-            .as_ref()
-            .map(|prev| pixel_diff(&prev.screenshot, &screenshot).change_percentage);
+        let diff_pct = previous.as_ref().and_then(|prev| {
+            let diff = pixel_diff(&prev.screenshot, &screenshot);
+            (!diff.decode_failed).then_some(diff.change_percentage)
+        });
         let stable = diff_pct.is_none_or(|pct| pct < self.config.stable_threshold);
         let event = FrameEvent {
             seq,
@@ -391,7 +392,7 @@ mod tests {
     use super::*;
 
     fn shot(tag: &str) -> Screenshot {
-        Screenshot::new(tag.to_string(), 100, 100)
+        Screenshot::test_frame(tag)
     }
 
     /// Two screenshots compare equal when their base64 is identical; a
@@ -438,7 +439,7 @@ mod tests {
             .await
             .expect("a frame");
         publisher.await.expect("publisher");
-        assert_eq!(settled.base64, "after-a");
+        assert_eq!(settled.base64, shot("after-a").base64);
         assert!(
             started.elapsed() < Duration::from_millis(190),
             "a visible change settles before the floor: {:?}",
@@ -471,7 +472,7 @@ mod tests {
             .await
             .expect("a frame");
         publisher.abort();
-        assert_eq!(settled.base64, "same");
+        assert_eq!(settled.base64, shot("same").base64);
         assert!(
             started.elapsed() >= Duration::from_millis(70),
             "an unchanged screen waits out the floor: {:?}",

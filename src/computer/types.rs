@@ -693,6 +693,56 @@ impl Screenshot {
     }
 }
 
+#[cfg(test)]
+impl Screenshot {
+    /// A real, decodable screenshot whose pixels vary deterministically with
+    /// `tag`. Tests that compare frames must feed the pixel-diff path valid
+    /// images (a tag string is not a PNG and is correctly rejected as
+    /// unreadable by the vision decoder).
+    pub(crate) fn test_frame(tag: &str) -> Self {
+        Self::test_frame_sized(tag, 64, 64)
+    }
+
+    /// A real, decodable `width × height` test frame whose solid colour is a
+    /// deterministic function of `tag`.
+    pub(crate) fn test_frame_sized(tag: &str, width: u32, height: u32) -> Self {
+        #[cfg(feature = "vision")]
+        {
+            use base64::Engine as _;
+            let mut h: u64 = 1469598103934665603;
+            for b in tag.bytes() {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(1099511628211);
+            }
+            let color = [
+                (h & 0xff) as u8,
+                ((h >> 8) & 0xff) as u8,
+                ((h >> 16) & 0xff) as u8,
+            ];
+            let img = image::RgbImage::from_pixel(width, height, image::Rgb(color));
+            let mut buf = Vec::new();
+            image::DynamicImage::ImageRgb8(img)
+                .write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
+                .expect("test PNG encodes");
+            Self::new(base64::engine::general_purpose::STANDARD.encode(&buf), width, height)
+        }
+        #[cfg(not(feature = "vision"))]
+        {
+            use base64::Engine as _;
+            let mut h: u64 = 1469598103934665603;
+            for b in tag.bytes() {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(1099511628211);
+            }
+            let bytes = [((h >> 8) & 0xff) as u8, ((h >> 16) & 0xff) as u8]
+                .into_iter()
+                .chain(tag.bytes())
+                .collect::<Vec<_>>();
+            Self::new(base64::engine::general_purpose::STANDARD.encode(&bytes), width, height)
+        }
+    }
+}
+
 /// Decode a base64 payload and return its content digest.
 ///
 /// Public because the driver needs the key for a `Screenshot` whose digest

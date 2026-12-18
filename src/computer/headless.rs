@@ -58,9 +58,26 @@ impl XvfbDisplay {
         for display_num in 99..=199u16 {
             let display = format!(":{}", display_num);
             match Self::try_start(display_num, width, height).await {
-                Ok(child) => {
-                    // Give Xvfb a moment to initialise.
+                Ok(mut child) => {
+                    // Give Xvfb a moment to initialise, then confirm it is
+                    // still alive: an already-used display exits immediately
+                    // and selecting it made every capture fail with a dead
+                    // display.
                     tokio::time::sleep(Duration::from_millis(300)).await;
+                    match child.try_wait() {
+                        Ok(Some(status)) => {
+                            tracing::debug!(
+                                "Xvfb on display {} exited immediately ({status})",
+                                display_num
+                            );
+                            continue;
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            tracing::debug!("Could not check Xvfb on display {}: {e}", display_num);
+                            continue;
+                        }
+                    }
                     return Ok(Self {
                         display_num,
                         display,
@@ -164,7 +181,10 @@ impl VirtualDisplay for XvfbDisplay {
                     &base64::engine::general_purpose::STANDARD,
                     &final_bytes,
                 );
-                return Ok(Screenshot::new(base64, self.width, self.height));
+                let (out_w, out_h) = region
+                    .map(|r| (r.width, r.height))
+                    .unwrap_or((self.width, self.height));
+                return Ok(Screenshot::new(base64, out_w, out_h));
             }
             Ok(output) => {
                 tracing::warn!(
@@ -187,9 +207,16 @@ impl VirtualDisplay for XvfbDisplay {
             return Err(ComputerError::ScreenshotFailed("xwd capture failed".to_string()));
         }
 
-        let mut child = tokio::process::Command::new("convert")
-            .arg("xwd:-")
-            .arg("png:-")
+        let mut convert_cmd = tokio::process::Command::new("convert");
+        convert_cmd.arg("xwd:-");
+        if let Some(r) = region {
+            convert_cmd
+                .arg("-crop")
+                .arg(format!("{}x{}+{}+{}", r.width, r.height, r.x, r.y))
+                .arg("+repage");
+        }
+        convert_cmd.arg("png:-");
+        let mut child = convert_cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -237,7 +264,10 @@ impl VirtualDisplay for XvfbDisplay {
         let base64 =
             base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &final_bytes);
 
-        Ok(Screenshot::new(base64, self.width, self.height))
+        let (out_w, out_h) = region
+            .map(|r| (r.width, r.height))
+            .unwrap_or((self.width, self.height));
+        Ok(Screenshot::new(base64, out_w, out_h))
     }
 
     async fn shutdown(&mut self) -> Result<()> {
@@ -573,27 +603,38 @@ impl ComputerAdapter for HeadlessComputerAdapter {
                         String::from_utf8_lossy(&output.stderr).to_string(),
                     ));
                 }
-                let output = tokio::process::Command::new("xdotool")
+                // Release Guard: after mousedown succeeds, always attempt the
+                // mouseup even if the move fails, or button 1 stays held for
+                // every later action.
+                let move_result = tokio::process::Command::new("xdotool")
                     .env("DISPLAY", display)
                     .args(["mousemove", &x2.to_string(), &y2.to_string()])
                     .output()
-                    .await
-                    .map_err(|e| ComputerError::ToolFailed(format!("xdotool: {}", e)))?;
-                if !output.status.success() {
-                    return Err(ComputerError::ToolFailed(
-                        String::from_utf8_lossy(&output.stderr).to_string(),
-                    ));
-                }
-                let output = tokio::process::Command::new("xdotool")
+                    .await;
+                let move_ok = matches!(&move_result, Ok(out) if out.status.success());
+                let up_result = tokio::process::Command::new("xdotool")
                     .env("DISPLAY", display)
                     .args(["mouseup", "1"])
                     .output()
-                    .await
-                    .map_err(|e| ComputerError::ToolFailed(format!("xdotool: {}", e)))?;
-                if !output.status.success() {
-                    return Err(ComputerError::ToolFailed(
-                        String::from_utf8_lossy(&output.stderr).to_string(),
-                    ));
+                    .await;
+                let up_ok = matches!(&up_result, Ok(out) if out.status.success());
+                if !move_ok || !up_ok {
+                    let detail = match (&move_result, &up_result) {
+                        (Err(e), _) | (_, Err(e)) => format!("xdotool: {e}"),
+                        (Ok(m), Ok(u)) => format!(
+                            "move: {}, up: {}",
+                            String::from_utf8_lossy(&m.stderr),
+                            String::from_utf8_lossy(&u.stderr)
+                        ),
+                    };
+                    return Err(ComputerError::ToolFailed(format!(
+                        "drag failed ({detail}){}",
+                        if up_ok {
+                            ""
+                        } else {
+                            "; mouse button release failed — it may still be held"
+                        }
+                    )));
                 }
                 Ok(ActionResult::success(format!("Dragged from {},{} to {},{}", x1, y1, x2, y2)))
             }
@@ -698,7 +739,18 @@ impl ComputerAdapter for HeadlessComputerAdapter {
                         .await;
                     matches!(output, Ok(out) if out.status.success())
                 }
-                _ => false,
+                WaitCondition::UiTreeContains { role, label } => {
+                    let tree = self.read_ui_tree(None).await?;
+                    crate::computer::platform::common::ui_tree_contains(
+                        &tree,
+                        role,
+                        label.as_deref(),
+                    )
+                }
+                WaitCondition::ScreenshotStable { max_pixel_diff, .. } => {
+                    crate::computer::platform::common::screenshot_is_stable(self, *max_pixel_diff)
+                        .await
+                }
             };
 
             if matched {

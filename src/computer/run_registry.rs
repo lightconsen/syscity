@@ -73,6 +73,10 @@ pub struct RunState {
     pub completed: Vec<String>,
     pub model_calls: usize,
     pub images_attached: usize,
+    /// Latency of the last model decision: time to first streamed token (when
+    /// streamed) and total decision time, in milliseconds.
+    pub last_first_token_ms: Option<u64>,
+    pub last_decision_ms: Option<u64>,
     pub phase: RunPhase,
     /// Set when the run ended.
     pub summary: Option<RunSummary>,
@@ -105,6 +109,8 @@ impl Default for RunState {
             completed: Vec::new(),
             model_calls: 0,
             images_attached: 0,
+            last_first_token_ms: None,
+            last_decision_ms: None,
             phase: RunPhase::Running,
             summary: None,
             vision: None,
@@ -172,6 +178,8 @@ impl ComputerRun {
             "completed_steps": state.completed,
             "model_calls": state.model_calls,
             "images_attached": state.images_attached,
+            "last_first_token_ms": state.last_first_token_ms,
+            "last_decision_ms": state.last_decision_ms,
             "summary": state.summary,
             "vision": state.vision,
             "message": state.message,

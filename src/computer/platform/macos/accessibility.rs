@@ -82,6 +82,7 @@ impl AccessibilityTool {
     /// recurse without bound, time out, and be reported as a missing
     /// accessibility permission.
     fn build_ui_tree_script(app_name: &str, max_depth: u32) -> String {
+        let header_name = app_name.replace(['\n', '\r'], " ");
         Self::tree_script(&format!(
             r#"tell application "System Events"
     tell application process "{}"
@@ -89,7 +90,22 @@ impl AccessibilityTool {
         set _indent to "  "
 
         repeat with _win in (get every window)
-            set _output to _output & "window|" & (name of _win) & "|enabled|" & (enabled of _win) & "|\n"
+            try
+                set _win_name to name of _win
+            on error
+                set _win_name to ""
+            end try
+            try
+                set _win_enabled to enabled of _win as string
+            on error
+                set _win_enabled to ""
+            end try
+            try
+                set _win_count to (count of (get every UI element of _win)) as string
+            on error
+                set _win_count to ""
+            end try
+            set _output to _output & "window|" & my clean(_win_name) & "||" & _win_enabled & "|||||" & _win_count & "||ok" & "\n"
             set _output to _output & my describe_elements(_win, _indent, 1, {max_depth})
         end repeat
 
@@ -97,7 +113,7 @@ impl AccessibilityTool {
     end tell
 end tell"#,
             Self::escape(app_name),
-            app_name
+            Self::escape(&header_name)
         ))
     }
 
@@ -115,7 +131,7 @@ end tell"#,
             r#"tell application "System Events"
     set _proc to first application process whose frontmost is true
     set _name to name of _proc
-    set _output to "app|" & _name & "\n"
+    set _output to "app|" & my clean(_name) & "\n"
 
     tell _proc
         repeat with _win in (get every window)
@@ -129,7 +145,13 @@ end tell"#,
             on error
                 set _win_enabled to ""
             end try
-            set _output to _output & "window|" & _win_name & "|enabled|" & _win_enabled & "|\n"
+            set _win_count to ""
+            try
+                set _win_count to (count of (get every UI element of _win)) as string
+            on error
+                set _win_count to ""
+            end try
+            set _output to _output & "window|" & my clean(_win_name) & "||" & _win_enabled & "|||||" & _win_count & "||ok" & "\n"
             set _output to _output & my describe_elements(_win, "  ", 1, {max_depth})
         end repeat
     end tell
@@ -157,6 +179,27 @@ end tell"#
     fn tree_script(header: &str) -> String {
         format!(
             r#"{header}
+
+-- Replace the column separator and line breaks inside a field. UI names
+-- and values are free text: an embedded `|` used to shift every later
+-- column, and a newline split one element across two rows.
+on clean(_value)
+    set _text to _value as string
+    set AppleScript's text item delimiters to "|"
+    set _parts to text items of _text
+    set AppleScript's text item delimiters to "/"
+    set _text to _parts as string
+    set AppleScript's text item delimiters to (ASCII character 10)
+    set _parts to text items of _text
+    set AppleScript's text item delimiters to " "
+    set _text to _parts as string
+    set AppleScript's text item delimiters to (ASCII character 13)
+    set _parts to text items of _text
+    set AppleScript's text item delimiters to " "
+    set _text to _parts as string
+    set AppleScript's text item delimiters to ""
+    return _text
+end clean
 
 on describe_elements(_container, _indent, _depth, _max_depth)
     tell application "System Events"
@@ -200,7 +243,9 @@ on describe_elements(_container, _indent, _depth, _max_depth)
                 -- Columns: role|name|value|enabled|position|size|identifier|
                 -- actions|children_count|focused|state. A cut node's value,
                 -- enabled, identifier, actions and focus were not read.
-                set _result to _result & _indent & _role & "|" & _name & "||||" & _pos & "|" & _sz & "||||" & _kids & "|cut" & "\n"
+                -- 11 columns, same layout as the normal row: the five
+                -- unread columns are empty and `cut` sits in the state column.
+                set _result to _result & _indent & my clean(_role) & "|" & my clean(_name) & "|||" & my clean(_pos) & "|" & my clean(_sz) & "|||" & _kids & "||cut" & "\n"
             end repeat
             return _result
         end if
@@ -264,7 +309,7 @@ on describe_elements(_container, _indent, _depth, _max_depth)
                     set _focused to ""
                 end try
 
-                set _result to _result & _indent & _role & "|" & _name & "|" & _value & "|" & _enabled & "|" & _pos & "|" & _sz & "|" & _idn & "|" & _acts & "|" & _kids & "|" & _focused & "|ok" & "\n"
+                set _result to _result & _indent & my clean(_role) & "|" & my clean(_name) & "|" & my clean(_value) & "|" & my clean(_enabled) & "|" & my clean(_pos) & "|" & my clean(_sz) & "|" & my clean(_idn) & "|" & my clean(_acts) & "|" & _kids & "|" & _focused & "|ok" & "\n"
                 set _result to _result & my describe_elements(_elem, _indent & "  ", _depth + 1, _max_depth)
             end repeat
         end try
@@ -397,10 +442,10 @@ end tell"#,
                 if content.starts_with("app|") {
                     return None;
                 }
-                // Split from both ends: the trailing columns are positional
-                // and known, while the name/value columns may themselves
-                // contain the separator. `role|name|value|enabled|position|
-                // size|identifier|actions|children_count|state`.
+                // The script's `clean` handler replaces `|` and line breaks
+                // inside free-text fields, so a fixed split is safe here:
+                // `role|name|value|enabled|position|size|identifier|actions|
+                // children_count|focused|state`.
                 let parts: Vec<&str> = content.split('|').collect();
                 if parts.len() < 2 {
                     return None;
@@ -764,6 +809,25 @@ mod tests {
         let elements = AccessibilityTool::parse_tree_output(&output);
         assert!(elements[0].truncated, "the root inherits the cut below it");
         assert!(elements[0].children[0].truncated);
+    }
+
+    /// The generated script must keep cut rows at eleven columns and route
+    /// free-text fields through `clean`, so `|` or a newline inside a name
+    /// cannot shift columns or split one node into two rows.
+    #[test]
+    fn the_tree_script_keeps_cut_rows_in_eleven_columns_and_sanitizes_fields() {
+        let script = AccessibilityTool::build_ui_tree_script("Safari", 3);
+        assert!(script.contains("on clean(_value)"), "{script}");
+        assert!(
+            script.contains(
+                r#"& "|||" & my clean(_pos) & "|" & my clean(_sz) & "|||" & _kids & "||cut""#
+            ),
+            "cut row layout drifted: {script}"
+        );
+        assert!(
+            script.contains(r#""window|" & my clean(_win_name) & "||" & _win_enabled & "|||||""#),
+            "window row must be 11 columns too: {script}"
+        );
     }
 
     /// A complete tree says so: the count matches what was read, and nothing

@@ -59,7 +59,7 @@ pub struct PinnedNote {
 ///
 /// Optional and defaulted to `None` so every construction site that does not
 /// measure a phase stays honest about not having measured it.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct StepTiming {
     /// Time spent capturing the step's baseline (screenshot and, when a diff
     /// will use it, the UI tree).
@@ -239,6 +239,10 @@ pub struct SessionConfig {
     /// session that was built before it. An empty list is no boundary, which is
     /// the default.
     pub allow_apps: crate::computer::app_scope::AppAllowlist,
+    /// Whether a step may act on a control the sensitive-UI scan flagged
+    /// (password/payment/destructive form). Off by default: such an action
+    /// is refused before dispatch unless the caller explicitly confirms it.
+    pub allow_sensitive_targets: bool,
     /// The tool whose approval covers this session's desktop work.
     ///
     /// A session is built by a caller that has already passed the gate — the
@@ -267,6 +271,7 @@ impl Default for SessionConfig {
             delivery: DeliveryMode::Foreground,
             step_budget: None,
             allow_apps: crate::computer::app_scope::AppAllowlist::default(),
+            allow_sensitive_targets: false,
             approved_by: String::new(),
             conversation_id: String::new(),
         }

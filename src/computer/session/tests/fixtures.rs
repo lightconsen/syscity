@@ -409,7 +409,7 @@ impl ComputerAdapter for LatePaintingAdapter {
         } else {
             "before-the-paint"
         };
-        let shot = Screenshot::new(frame.to_string(), 100, 100);
+        let shot = Screenshot::test_frame(frame);
         self.screens
             .lock()
             .expect("lock")

@@ -647,13 +647,11 @@ impl ComputerAdapter for WindowsComputerAdapter {
             let matched = match &condition {
                 WaitCondition::UiTreeContains { role, label } => {
                     let tree = self.read_ui_tree(None).await?;
-                    tree.iter().any(|e| {
-                        e.role == *role
-                            && label
-                                .as_ref()
-                                .map(|l| e.label.as_ref().map(|el| el.contains(l)).unwrap_or(false))
-                                .unwrap_or(true)
-                    })
+                    crate::computer::platform::common::ui_tree_contains(
+                        &tree,
+                        role,
+                        label.as_deref(),
+                    )
                 }
                 WaitCondition::WindowTitleContains { pattern } => {
                     let args = serde_json::json!({ "action": "list_windows" });
@@ -673,8 +671,8 @@ impl ComputerAdapter for WindowsComputerAdapter {
                 }
                 WaitCondition::ProcessRunning { name } => {
                     let script = format!(
-                        r#"Get-Process -Name "{}" -ErrorAction SilentlyContinue | Select-Object -First 1"#,
-                        name
+                        r#"Get-Process -Name {} -ErrorAction SilentlyContinue | Select-Object -First 1"#,
+                        crate::computer::platform::common::powershell_literal(name)
                     );
                     let args = serde_json::json!({ "script": script });
                     if let Some(Ok(result)) = self
@@ -687,10 +685,16 @@ impl ComputerAdapter for WindowsComputerAdapter {
                         false
                     }
                 }
+                WaitCondition::ProcessExited { name } => {
+                    crate::computer::platform::common::process_exited(name).await
+                }
+                WaitCondition::ScreenshotStable { max_pixel_diff, .. } => {
+                    crate::computer::platform::common::screenshot_is_stable(self, *max_pixel_diff)
+                        .await
+                }
                 WaitCondition::FileExists { path } => {
                     tokio::fs::try_exists(path).await.unwrap_or(false)
                 }
-                _ => false,
             };
 
             if matched {
@@ -782,48 +786,6 @@ impl WindowsComputerAdapter {
             Err(ComputerError::ToolFailed(message))
         }
     }
-}
-
-async fn run_tar_windows(args: &[String]) -> Result<ActionResult> {
-    let output = tokio::process::Command::new("tar")
-        .args(args)
-        .output()
-        .await
-        .map_err(|e| ComputerError::ToolFailed(format!("Failed to run tar: {}", e)))?;
-    if !output.status.success() {
-        return Ok(ActionResult::error(format!(
-            "tar failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        )));
-    }
-    Ok(ActionResult::success("Archive created".to_string()))
-}
-
-/// Invoke the windows_powershell tool via the adapter's registry.
-///
-/// This helper is standalone so compression helpers can call it without
-/// holding `&self`.
-async fn self_registry_execute_powershell(
-    args: serde_json::Value,
-) -> std::io::Result<std::process::Output> {
-    // The tool registry requires `&self`, which we don't have in free functions.
-    // Fallback to invoking `powershell` directly for compress/decompress scripts.
-    let script = args.get("script").and_then(|v| v.as_str()).unwrap_or("");
-    tokio::process::Command::new("powershell")
-        .args(["-NoProfile", "-Command", script])
-        .output()
-        .await
-}
-
-async fn edit_file(path: &str, search: &str, replace: &str) -> Result<ActionResult> {
-    let content = tokio::fs::read_to_string(path)
-        .await
-        .map_err(|e| ComputerError::Other(format!("Failed to read {}: {}", path, e)))?;
-    let new_content = content.replace(search, replace);
-    tokio::fs::write(path, new_content)
-        .await
-        .map_err(|e| ComputerError::Other(format!("Failed to write {}: {}", path, e)))?;
-    Ok(ActionResult::success(format!("Edited {}", path)))
 }
 
 /// Factory for Windows.

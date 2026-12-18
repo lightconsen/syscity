@@ -340,11 +340,9 @@ pub async fn detect_uncached() -> DisplayGeometry {
 }
 
 async fn run_probe(program: &str, args: &[&str]) -> Option<String> {
-    let output = tokio::time::timeout(
-        PROBE_TIMEOUT,
-        tokio::process::Command::new(program).args(args).output(),
-    )
-    .await;
+    let mut command = tokio::process::Command::new(program);
+    command.args(args).kill_on_drop(true);
+    let output = tokio::time::timeout(PROBE_TIMEOUT, command.output()).await;
     match output {
         Ok(Ok(out)) if out.status.success() => {
             Some(String::from_utf8_lossy(&out.stdout).into_owned())

@@ -335,7 +335,19 @@ impl Tool for CronManagerTool {
         };
 
         let message = format!("Cron '{}' completed", action_str);
-        Ok(ToolExecutionResult::success(message).with_data(data))
+        let succeeded = data
+            .get("success")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        if succeeded {
+            Ok(ToolExecutionResult::success(message).with_data(data))
+        } else {
+            let detail = data
+                .get("output")
+                .and_then(|v| v.as_str())
+                .unwrap_or("cron operation failed");
+            Ok(ToolExecutionResult::error(format!("{message}: {detail}")).with_data(data))
+        }
     }
 }
 

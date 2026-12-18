@@ -269,18 +269,33 @@ impl Tool for FirewallManagerTool {
         }
 
         let data = match action {
-            FirewallAction::List => {
-                let rules = match backend {
-                    FirewallBackend::Ufw => Self::do_list_ufw().await,
-                    _ => Self::do_list_iptables().await,
-                };
-                serde_json::json!({
-                    "action": "list",
-                    "backend": backend.as_str(),
-                    "count": rules.len(),
-                    "rules": rules,
-                })
-            }
+            FirewallAction::List => match backend {
+                FirewallBackend::Ufw => {
+                    let rules = Self::do_list_ufw().await;
+                    serde_json::json!({
+                        "action": "list",
+                        "backend": backend.as_str(),
+                        "count": rules.len(),
+                        "rules": rules,
+                    })
+                }
+                FirewallBackend::Iptables => {
+                    let rules = Self::do_list_iptables().await;
+                    serde_json::json!({
+                        "action": "list",
+                        "backend": backend.as_str(),
+                        "count": rules.len(),
+                        "rules": rules,
+                    })
+                }
+                other => {
+                    return Ok(ToolExecutionResult::error(format!(
+                        "Listing rules is not implemented for the {} backend; use `status` for \
+                         its state output or inspect it directly",
+                        other.as_str()
+                    )));
+                }
+            },
             FirewallAction::Status => {
                 let (success, output) = Self::do_status(backend).await;
                 serde_json::json!({
@@ -309,7 +324,20 @@ impl Tool for FirewallManagerTool {
 
         let message =
             format!("Firewall '{}' completed (backend: {})", action_str, backend.as_str());
-        Ok(ToolExecutionResult::success(message).with_data(data))
+        let succeeded = data
+            .get("success")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        if succeeded {
+            Ok(ToolExecutionResult::success(message).with_data(data))
+        } else {
+            let detail = data
+                .get("output")
+                .and_then(|v| v.as_str())
+                .or_else(|| data.get("message").and_then(|v| v.as_str()))
+                .unwrap_or("firewall operation refused or failed");
+            Ok(ToolExecutionResult::error(format!("{message}: {detail}")).with_data(data))
+        }
     }
 }
 

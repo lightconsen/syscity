@@ -51,11 +51,22 @@ impl NetworkCondition {
     /// take priority when set.  Falls back to `Normal` when no host is
     /// provided or the ping fails.
     pub fn auto_detect(probe_host: Option<&str>) -> Self {
-        // Env-var overrides take priority.
-        if std::env::var("SYSCITY_REMOTE_ENDPOINT").is_ok() {
+        // Env-var overrides take priority. Treat an explicit false/0/off as
+        // "not set" rather than letting `SYSCITY_LOCAL_MODE=0` force Local.
+        let flag = |name: &str| {
+            std::env::var(name)
+                .map(|v| {
+                    !matches!(
+                        v.trim().to_ascii_lowercase().as_str(),
+                        "" | "0" | "false" | "no" | "off"
+                    )
+                })
+                .unwrap_or(false)
+        };
+        if flag("SYSCITY_REMOTE_ENDPOINT") {
             return Self::Remote;
         }
-        if std::env::var("SYSCITY_LOCAL_MODE").is_ok() {
+        if flag("SYSCITY_LOCAL_MODE") {
             return Self::Local;
         }
         // Auto-detect via latency probe when a host is provided.
@@ -183,51 +194,49 @@ impl ScreenshotEncoder {
         input: &Path,
         network: NetworkCondition,
     ) -> crate::computer::Result<PathBuf> {
-        let out_path = input.with_extension("opt.jpg");
+        let format = network.preferred_format();
+        let is_png = format == "png";
+        let out_path = input.with_extension(if is_png { "opt.png" } else { "opt.jpg" });
         let max_w = network.max_width().to_string();
         let quality = network.jpeg_quality().to_string();
 
         let result = match self.backend {
             EncodeBackend::ImageMagick => {
-                Command::new("convert")
-                    .arg(input)
+                let mut cmd = Command::new("convert");
+                cmd.arg(input)
                     .arg("-resize")
-                    .arg(format!("{}x{}>", max_w, max_w))
-                    .arg("-quality")
-                    .arg(&quality)
-                    .arg("-strip")
-                    .arg(&out_path)
-                    .output()
-                    .await
+                    .arg(format!("{}x{}>", max_w, max_w));
+                if !is_png {
+                    cmd.arg("-quality").arg(&quality);
+                }
+                cmd.arg("-strip").arg(&out_path).output().await
             }
             EncodeBackend::Ffmpeg => {
-                Command::new("ffmpeg")
-                    .arg("-y")
+                let mut cmd = Command::new("ffmpeg");
+                cmd.arg("-y")
                     .arg("-i")
                     .arg(input)
                     .arg("-vf")
-                    .arg(format!("scale=min({},iw):-1", max_w))
-                    .arg("-q:v")
-                    .arg(format!("{}", (100 - network.jpeg_quality()) / 10 + 1))
-                    .arg(&out_path)
-                    .output()
-                    .await
+                    .arg(format!("scale=min({},iw):-1", max_w));
+                if !is_png {
+                    cmd.arg("-q:v")
+                        .arg(format!("{}", (100 - network.jpeg_quality()) / 10 + 1));
+                } else {
+                    cmd.arg("-c:v").arg("png");
+                }
+                cmd.arg(&out_path).output().await
             }
             EncodeBackend::Sips => {
-                Command::new("sips")
-                    .arg("-Z")
+                let mut cmd = Command::new("sips");
+                cmd.arg("-Z")
                     .arg(&max_w)
                     .arg("-s")
                     .arg("format")
-                    .arg("jpeg")
-                    .arg("-s")
-                    .arg("formatOptions")
-                    .arg(&quality)
-                    .arg(input)
-                    .arg("--out")
-                    .arg(&out_path)
-                    .output()
-                    .await
+                    .arg(format);
+                if !is_png {
+                    cmd.arg("-s").arg("formatOptions").arg(&quality);
+                }
+                cmd.arg(input).arg("--out").arg(&out_path).output().await
             }
         };
 

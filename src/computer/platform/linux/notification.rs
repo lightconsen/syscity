@@ -104,16 +104,13 @@ impl NotificationTool {
 
     async fn do_listen(duration_secs: u64, max_count: usize) -> Vec<NotificationEntry> {
         // Best-effort: use dbus-monitor to watch the Notifications interface.
-        // notify-send itself does not support listening.
-        let dbus_cmd =
-            "dbus-monitor \"interface='org.freedesktop.Notifications'\" 2>/dev/null".to_string();
-
-        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
-        let child_result = timeout(
-            Duration::from_secs(duration_secs),
-            Command::new(&shell).arg("-c").arg(&dbus_cmd).output(),
-        )
-        .await;
+        // Run it with argv, not through `$SHELL -c`; the filter is a constant
+        // here, but there is no reason to give the shell a parsing job.
+        let mut command = Command::new("dbus-monitor");
+        command
+            .arg("interface='org.freedesktop.Notifications'")
+            .kill_on_drop(true);
+        let child_result = timeout(Duration::from_secs(duration_secs), command.output()).await;
 
         let output = match child_result {
             Ok(Ok(out)) => String::from_utf8_lossy(&out.stdout).to_string(),
@@ -123,63 +120,70 @@ impl NotificationTool {
             }
         };
 
-        let mut entries = Vec::new();
-        let mut current_app = String::new();
-        let mut current_summary = String::new();
-        let mut current_body = String::new();
-        let mut current_urgency = "normal".to_string();
+        parse_notify_output(&output, max_count)
+    }
+}
 
-        for line in output.lines() {
-            let trimmed = line.trim();
+/// Parse dbus-monitor output for `org.freedesktop.Notifications.Notify` calls.
+///
+/// D-Bus `Notify` string arguments in order are: app_name, app_icon, summary,
+/// body. The previous parser filled app, summary, body from the first three
+/// strings, so the icon name was reported as the summary and the body was
+/// dropped. Urgency is a hint inside the later dictionary, not the first
+/// argument; read the `byte`/`int32` value after an `urgency` entry.
+fn parse_notify_output(output: &str, max_count: usize) -> Vec<NotificationEntry> {
+    let mut entries = Vec::new();
+    let mut in_notify = false;
+    let mut strings: Vec<String> = Vec::new();
+    let mut urgency = "normal".to_string();
 
-            // dbus-monitor output for Notify method:
-            //   string "app-name"
-            //   uint32 0
-            //   string "icon"
-            //   string "summary"
-            //   string "body"
-            //   ...
-            if trimmed.starts_with("string \"") {
-                if let Some(val) = extract_quoted_string(trimmed) {
-                    if current_app.is_empty() {
-                        current_app = val;
-                    } else if current_summary.is_empty() {
-                        current_summary = val;
-                    } else if current_body.is_empty() {
-                        current_body = val;
-                    }
-                }
-            } else if trimmed.starts_with("int32 ") || trimmed.starts_with("uint32 ") {
-                // urgency hint sometimes appears as variant int32 N
-                if trimmed.contains("int32 2") {
-                    current_urgency = "critical".to_string();
-                } else if trimmed.contains("int32 0") {
-                    current_urgency = "low".to_string();
-                }
-            }
-
-            // End of a Notify call — push entry when we see the method return
-            if trimmed.starts_with("method return") && !current_app.is_empty() {
+    let flush =
+        |entries: &mut Vec<NotificationEntry>, strings: &mut Vec<String>, urgency: &mut String| {
+            if strings.len() >= 4 && !strings[0].is_empty() {
                 entries.push(NotificationEntry {
-                    app_name: current_app.clone(),
-                    summary: current_summary.clone(),
-                    body: current_body.clone(),
-                    urgency: current_urgency.clone(),
+                    app_name: strings[0].clone(),
+                    summary: strings[2].clone(),
+                    body: strings[3].clone(),
+                    urgency: urgency.clone(),
                 });
+            }
+            strings.clear();
+            *urgency = "normal".to_string();
+        };
 
-                if entries.len() >= max_count {
-                    break;
-                }
-
-                current_app.clear();
-                current_summary.clear();
-                current_body.clear();
-                current_urgency = "normal".to_string();
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed.contains("member=Notify") {
+            in_notify = true;
+            strings.clear();
+            urgency = "normal".to_string();
+            continue;
+        }
+        if !in_notify {
+            continue;
+        }
+        if trimmed.starts_with("string \"") {
+            if let Some(val) = extract_quoted_string(trimmed) {
+                strings.push(val);
+            }
+        } else if trimmed.contains("int32 ") || trimmed.contains("byte ") {
+            let value = trimmed.split_whitespace().last().unwrap_or("");
+            match value {
+                "2" => urgency = "critical".to_string(),
+                "0" => urgency = "low".to_string(),
+                "1" => urgency = "normal".to_string(),
+                _ => {}
+            }
+        } else if trimmed.starts_with("method return") {
+            flush(&mut entries, &mut strings, &mut urgency);
+            in_notify = false;
+            if entries.len() >= max_count {
+                break;
             }
         }
-
-        entries
     }
+    entries.truncate(max_count);
+    entries
 }
 
 fn extract_quoted_string(line: &str) -> Option<String> {
@@ -334,5 +338,28 @@ mod tests {
         assert_eq!(extract_quoted_string(r#"  string "my-app" "#), Some("my-app".to_string()));
         assert_eq!(extract_quoted_string(r#"string """#), Some("".to_string()));
         assert_eq!(extract_quoted_string("no quotes"), None);
+    }
+
+    #[test]
+    fn notify_signal_maps_app_icon_summary_body_in_order() {
+        let monitor = r#"method call time=1 sender=:1.5 member=Notify
+   string "nm-applet"
+   uint32 42
+   string "network-wireless"
+   string "Wi-Fi"
+   string "Connected to Office"
+   array []
+   dict entry(
+      string "urgency"
+      variant             byte 2
+   )
+method return time=2
+"#;
+        let entries = parse_notify_output(monitor, 10);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].app_name, "nm-applet");
+        assert_eq!(entries[0].summary, "Wi-Fi");
+        assert_eq!(entries[0].body, "Connected to Office");
+        assert_eq!(entries[0].urgency, "critical");
     }
 }

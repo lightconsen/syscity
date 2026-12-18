@@ -54,21 +54,6 @@ impl PruneReport {
     }
 }
 
-/// Whether two rectangles share a non-empty area.
-///
-/// A zero-width or zero-height element never overlaps anything: it occupies no
-/// space on screen, so it cannot be what the person is looking at.
-fn overlaps(a: Rect, b: Rect) -> bool {
-    if a.width == 0 || a.height == 0 || b.width == 0 || b.height == 0 {
-        return false;
-    }
-    let ax2 = a.x.saturating_add(a.width as i32);
-    let ay2 = a.y.saturating_add(a.height as i32);
-    let bx2 = b.x.saturating_add(b.width as i32);
-    let by2 = b.y.saturating_add(b.height as i32);
-    a.x < bx2 && b.x < ax2 && a.y < by2 && b.y < ay2
-}
-
 /// Whether an element is entirely outside every display.
 ///
 /// `true` only when the geometry was read *and* it excludes every display.
@@ -84,7 +69,7 @@ pub fn is_offscreen(bounds: Option<Rect>, geometry: &DisplayGeometry) -> bool {
     !geometry
         .displays
         .iter()
-        .any(|display| overlaps(bounds, display.rect()))
+        .any(|display| bounds.overlaps(&display.rect()))
 }
 
 /// Count an element's descendants, for the "N children omitted" line.

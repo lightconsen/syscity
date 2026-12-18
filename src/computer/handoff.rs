@@ -56,7 +56,7 @@ impl HandoffNote {
             }
         }
         if !self.tried.is_empty() {
-            out.push_str("Tried and failed:\n");
+            out.push_str("Tried and failed (or could not be confirmed):\n");
             for line in &self.tried {
                 out.push_str(&format!("  {line}\n"));
             }
@@ -86,7 +86,20 @@ pub fn note_for(
         }
     }
 
-    let stuck_at = if let Some(last) = history.last() {
+    // Where the run actually got stuck: a NeedHelp stop points at the failed
+    // step when there is one, not merely at whatever step happens to be last
+    // (which can be a later verified success). Ceiling/cancel stops naturally
+    // describe the last step reached.
+    let anchor = if matches!(stop_reason, StopReason::NeedHelp) {
+        history
+            .iter()
+            .rev()
+            .find(|record| record.verification == StepVerification::Failed)
+            .or(history.last())
+    } else {
+        history.last()
+    };
+    let stuck_at = if let Some(last) = anchor {
         format!(
             "step {} — {} ({})",
             last.step + 1,
@@ -295,7 +308,7 @@ mod tests {
         let text = note_for(&run, &history, "stuck", StopReason::NeedHelp).render();
         assert!(text.contains("open the calculator"), "{text}");
         assert!(text.contains("Done (1 steps)"), "{text}");
-        assert!(text.contains("Tried and failed"), "{text}");
+        assert!(text.contains("Tried and failed (or could not be confirmed)"), "{text}");
         assert!(text.contains("Where: step 2"), "{text}");
         assert!(text.contains("Next:"), "{text}");
     }

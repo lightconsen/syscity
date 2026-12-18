@@ -424,7 +424,19 @@ impl Tool for PackageManagerTool {
         };
 
         let message = format!("Package '{}' completed (backend: {})", action_str, backend.as_str());
-        Ok(ToolExecutionResult::success(message).with_data(data))
+        let succeeded = data
+            .get("success")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        if succeeded {
+            Ok(ToolExecutionResult::success(message).with_data(data))
+        } else {
+            let detail = data
+                .get("output")
+                .and_then(|v| v.as_str())
+                .unwrap_or("package operation failed");
+            Ok(ToolExecutionResult::error(format!("{message}: {detail}")).with_data(data))
+        }
     }
 }
 

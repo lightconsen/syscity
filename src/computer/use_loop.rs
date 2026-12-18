@@ -260,12 +260,14 @@ pub struct ComputerUseLoop {
 struct CaptureGuard {
     stop: tokio::sync::watch::Sender<bool>,
     handle: tokio::task::JoinHandle<()>,
+    session: Arc<ComputerSession>,
 }
 
 impl Drop for CaptureGuard {
     fn drop(&mut self) {
         self.stop.send_replace(true);
         self.handle.abort();
+        self.session.detach_perception();
     }
 }
 
@@ -323,7 +325,11 @@ impl ComputerUseLoop {
         let adapter = self.adapter.clone();
         let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
         let handle = tokio::spawn(crate::computer::perception::capture_loop(adapter, hub, stop_rx));
-        Some(CaptureGuard { stop: stop_tx, handle })
+        Some(CaptureGuard {
+            stop: stop_tx,
+            handle,
+            session: self.session.clone(),
+        })
     }
 
     /// Wait out a pause, or report a cancellation, without consuming a step.
@@ -401,6 +407,22 @@ impl ComputerUseLoop {
         self
     }
 
+    /// Cap every step's wall-clock time (each call gets a fresh budget of
+    /// this size). Without one, a hung adapter call can hold a run forever.
+    pub fn with_step_budget(mut self, budget: std::time::Duration) -> Self {
+        self.session_config.step_budget = Some(budget);
+        self.rebuild_session();
+        self
+    }
+
+    /// Explicitly allow acting on controls the sensitive-UI scan flags.
+    /// Off by default; a caller sets this only after a person confirmed.
+    pub fn with_sensitive_targets_allowed(mut self, allowed: bool) -> Self {
+        self.session_config.allow_sensitive_targets = allowed;
+        self.rebuild_session();
+        self
+    }
+
     /// Paths to snapshot before each action (directories or files).
     pub fn with_snapshot_paths(mut self, paths: Vec<String>) -> Self {
         self.session_config.snapshot_paths = paths;
@@ -468,6 +490,15 @@ impl ComputerUseLoop {
         // field "the region this and every later capture uses", which is the
         // mode the paragraph above rules out.
         let mut next_region: Option<crate::computer::Rect> = None;
+        // Steers are instructions for the rest of the run, not for one look:
+        // they stay in the decision prompt across steps and are not dropped
+        // when a screen change discards the in-flight decision.
+        let mut active_steers: Vec<String> = Vec::new();
+        const MAX_ACTIVE_STEERS: usize = 16;
+        // A screen that keeps animating would otherwise re-decide forever,
+        // paying a model call each time without advancing `step`.
+        let mut stale_discards: usize = 0;
+        const MAX_STALE_DISCARDS: usize = 5;
 
         // A run is a task: failure counters and memory start clean — unless
         // this *is* a continued task, in which case the counters are the
@@ -518,7 +549,7 @@ impl ComputerUseLoop {
             //    `take` is what makes a close-up one-shot: the region answers
             //    this capture and is gone, so the next iteration captures the
             //    whole screen unless the model asks again.
-            let capture_region = next_region.take();
+            let capture_region = next_region.take().or(self.config.screenshot_region);
             // A hub attached and still producing frames already holds a newer
             // frame than a fresh capture would take; use it when it is fresh
             // and the step wants the whole screen. A close-up or a quiet hub
@@ -544,11 +575,13 @@ impl ComputerUseLoop {
             };
 
             // 2. Plan — ask the decision maker what to do.
-            let steers = self
-                .execution_controller
-                .as_ref()
-                .map(|ctrl| ctrl.drain_steers())
-                .unwrap_or_default();
+            if let Some(ctrl) = self.execution_controller.as_ref() {
+                active_steers.extend(ctrl.drain_steers());
+                if active_steers.len() > MAX_ACTIVE_STEERS {
+                    let excess = active_steers.len() - MAX_ACTIVE_STEERS;
+                    active_steers.drain(..excess);
+                }
+            }
             let state = LoopState {
                 step,
                 goal: goal.to_string(),
@@ -559,7 +592,7 @@ impl ComputerUseLoop {
                 last_error: last_error.clone(),
                 consecutive_failures,
                 capture_region,
-                steers,
+                steers: active_steers.clone(),
             };
 
             // The decision can be interrupted: cancel stops the loop without
@@ -597,7 +630,10 @@ impl ComputerUseLoop {
                 }
             };
             let decision = match waited {
-                DecisionWait::Ready(res) => res?,
+                DecisionWait::Ready(res) => {
+                    stale_discards = 0;
+                    res?
+                }
                 DecisionWait::Cancelled => {
                     let final_screenshot = self.fallback_screenshot().await;
                     return Ok(LoopResult {
@@ -609,7 +645,23 @@ impl ComputerUseLoop {
                     });
                 }
                 DecisionWait::Stale => {
-                    // No step consumed: re-observe and ask again.
+                    // No step consumed: re-observe and ask again, but do not
+                    // spin forever on a continuously animating screen.
+                    stale_discards += 1;
+                    if stale_discards >= MAX_STALE_DISCARDS {
+                        let final_screenshot = self.fallback_screenshot().await;
+                        return Ok(LoopResult {
+                            success: false,
+                            steps_taken: step,
+                            history,
+                            final_screenshot,
+                            message: format!(
+                                "The screen kept changing while deciding ({stale_discards} \
+                                 attempts); stopped without acting so the next decision sees \
+                                 a settled screen"
+                            ),
+                        });
+                    }
                     continue;
                 }
             };
@@ -819,6 +871,13 @@ impl ComputerUseLoop {
                 Ok(outcome) => {
                     let verification = outcome.verification;
                     let sensitive = outcome.sensitive_target;
+                    // An adapter can dispatch and return an `ActionResult` with
+                    // `success: false`. For an unobserved batch action that
+                    // lands as Unverifiable, which the checks below do not
+                    // treat as a failure — but it is still a failed action and
+                    // the rest of the batch was planned on a screen it did not
+                    // produce.
+                    let action_failed = !outcome.result.success;
                     // A refusal is `Unverifiable` on purpose — nothing was
                     // delivered, so nothing failed, and a run of refusals must
                     // not trip the rollback threshold. But it *ends the batch*
@@ -841,6 +900,10 @@ impl ComputerUseLoop {
                         StepVerification::Failed => Some(false),
                         StepVerification::Unverifiable => None,
                     };
+                    if action_failed {
+                        *last_verified = Some(false);
+                        *last_error = Some(outcome.result.message.clone());
+                    }
                     if outcome.rolled_back {
                         tracing::warn!("step rolled back automatically");
                     }
@@ -1833,7 +1896,7 @@ mod tests {
         ) -> crate::computer::Result<Screenshot> {
             self.captures
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Ok(Screenshot::new("AAAA".to_string(), 100, 100))
+            Ok(Screenshot::test_frame("probe"))
         }
 
         async fn read_ui_tree(
@@ -1987,8 +2050,8 @@ mod tests {
                 let hub = hub_in.clone();
                 async move {
                     if n == 0 {
-                        hub.publish_screenshot(Screenshot::new("AAAA".to_string(), 100, 100));
-                        hub.publish_screenshot(Screenshot::new("BBBB".to_string(), 100, 100));
+                        hub.publish_screenshot(Screenshot::test_frame("before"));
+                        hub.publish_screenshot(Screenshot::test_frame("after"));
                         // Stay pending: the only way out is the screen-change
                         // branch of the decision wait.
                         std::future::pending::<Result<LoopDecision>>().await
@@ -2018,7 +2081,8 @@ mod tests {
 
         let adapter = Arc::new(ProbeAdapter::new());
         let hub = Arc::new(PerceptionHub::new(PerceptionConfig::default()));
-        hub.publish_screenshot(Screenshot::new("HUBFRAME".to_string(), 100, 100));
+        let expected = Screenshot::test_frame("hub-frame");
+        hub.publish_screenshot(expected.clone());
         let loop_ = ComputerUseLoop::new(adapter.clone()).with_perception_hub(hub);
         let seen = Arc::new(std::sync::Mutex::new(None));
         let seen_in = seen.clone();
@@ -2041,8 +2105,91 @@ mod tests {
         );
         assert_eq!(
             seen.lock().unwrap().as_deref(),
-            Some("HUBFRAME"),
+            Some(expected.base64.as_str()),
             "the decision saw the hub's frame"
         );
+    }
+
+    /// An intermediate batch action that returns an `ActionResult` with
+    /// `success: false` must end the batch: later actions were planned on a
+    /// state it was supposed to produce.
+    #[tokio::test]
+    async fn a_batch_stops_after_an_intermediate_error_result() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct FailsFirstAction {
+            executed: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl crate::computer::ComputerAdapter for FailsFirstAction {
+            async fn screenshot(
+                &self,
+                _region: Option<crate::computer::Rect>,
+            ) -> crate::computer::Result<Screenshot> {
+                Ok(Screenshot::test_frame("fails-first"))
+            }
+
+            async fn read_ui_tree(
+                &self,
+                _app: Option<&str>,
+            ) -> crate::computer::Result<Vec<crate::computer::UiElement>> {
+                Ok(Vec::new())
+            }
+
+            async fn execute(
+                &self,
+                _action: DesktopAction,
+            ) -> crate::computer::Result<ActionResult> {
+                self.executed.fetch_add(1, Ordering::SeqCst);
+                Ok(ActionResult::error("the adapter rejected this action"))
+            }
+
+            async fn wait_for(
+                &self,
+                _condition: crate::computer::WaitCondition,
+                _timeout: std::time::Duration,
+            ) -> crate::computer::Result<bool> {
+                Ok(true)
+            }
+
+            async fn display_geometry(
+                &self,
+            ) -> crate::computer::Result<crate::computer::DisplayGeometry> {
+                Ok(crate::computer::DisplayGeometry::new(vec![crate::computer::DisplayInfo::new(
+                    0, 0, 64, 64,
+                )
+                .primary()]))
+            }
+        }
+
+        let adapter = Arc::new(FailsFirstAction { executed: AtomicUsize::new(0) });
+        let loop_ = ComputerUseLoop::new(adapter.clone()).with_config(LoopConfig {
+            max_steps: 3,
+            ..LoopConfig::default()
+        });
+
+        let result = loop_
+            .run("type into the form", move |state| async move {
+                if !state.history.is_empty() {
+                    return Ok(LoopDecision::Done { message: "stopped".to_string() });
+                }
+                Ok(LoopDecision::Batch(vec![
+                    DesktopAction::Type {
+                        text: "first".to_string(),
+                        target: None,
+                    },
+                    DesktopAction::Type {
+                        text: "second".to_string(),
+                        target: None,
+                    },
+                ]))
+            })
+            .await
+            .expect("a run");
+
+        assert_eq!(result.history.len(), 1, "batch stopped after the error result");
+        assert_eq!(adapter.executed.load(Ordering::SeqCst), 1);
+        assert!(!result.history[0].result.success);
     }
 }

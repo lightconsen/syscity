@@ -105,13 +105,23 @@ function Export-Element {
         focused = $r.HasKeyboardFocus
         actions = @($elem.GetSupportedPatterns() | ForEach-Object { $_.ProgrammaticName -replace '^Pattern\.','' })
         children = @()
+        children_count = 0
+        truncated = $false
     }
+    $children = $elem.FindAll([System.Windows.Automation.TreeScope]::Children,
+                              [System.Windows.Automation.Condition]::TrueCondition)
+    $obj.children_count = $children.Count
     if ($depth -lt $MaxDepth) {
-        $children = $elem.FindAll([System.Windows.Automation.TreeScope]::Children,
-                                  [System.Windows.Automation.Condition]::TrueCondition)
         for ($i = 0; $i -lt $children.Count; $i++) {
             $obj.children += (Export-Element $children[$i] ($depth + 1))
         }
+        if (@($obj.children | Where-Object { $_.truncated }).Count -gt 0) {
+            $obj.truncated = $true
+        }
+    } elseif ($children.Count -gt 0) {
+        # Depth limit reached with children unread: the count above is the
+        # evidence, and this flag must survive to the parser.
+        $obj.truncated = $true
     }
     return $obj
 }
@@ -124,7 +134,7 @@ $allWindows = $root.FindAll([System.Windows.Automation.TreeScope]::Children, $co
 $target = $null
 if ($AppName -ne '') {
     for ($i = 0; $i -lt $allWindows.Count; $i++) {
-        if ($allWindows[$i].Current.Name -eq $AppName) {
+        if ($allWindows[$i].Current.Name -like ('*' + $AppName + '*')) {
             $target = $allWindows[$i]
             break
         }
@@ -505,6 +515,33 @@ mod tests {
         assert!(quoted.contains("$AppName = 'Bob''s App'"), "{quoted}");
         let foreground = WindowsAccessibilityTool::build_ui_tree_script(None, 3);
         assert!(foreground.contains("$AppName = ''"));
+    }
+
+    #[test]
+    fn the_tree_script_reports_truncation_evidence() {
+        let script = WindowsAccessibilityTool::build_ui_tree_script(None, 2);
+        assert!(script.contains("children_count"), "{script}");
+        assert!(script.contains("truncated"), "{script}");
+        assert!(
+            script.contains("$obj.truncated = $true"),
+            "depth-limit nodes must be marked truncated: {script}"
+        );
+        // Partial window titles match as the schema promises.
+        assert!(script.contains("-like ('*' + $AppName + '*')"), "{script}");
+    }
+
+    #[test]
+    fn parsed_children_count_and_truncated_survive() {
+        let json = serde_json::json!({
+            "role": "Window",
+            "name": "W",
+            "children": [],
+            "children_count": 4,
+            "truncated": true
+        });
+        let elements = WindowsAccessibilityTool::parse_json_tree(&json);
+        assert_eq!(elements[0].children_count, Some(4));
+        assert!(elements[0].truncated);
     }
 
     #[test]

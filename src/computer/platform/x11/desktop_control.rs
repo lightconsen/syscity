@@ -367,9 +367,15 @@ impl Tool for DesktopControlTool {
                 let amount = args.get("amount").and_then(|v| v.as_u64()).unwrap_or(3);
 
                 if let (Some(xv), Some(yv)) = (x, y) {
-                    let _ =
+                    let (moved, _, merr) =
                         Self::run_xdotool(&["mousemove", &format!("{}", xv), &format!("{}", yv)])
                             .await?;
+                    if !moved {
+                        return Ok(ToolExecutionResult::error(format!(
+                            "Pointer move failed: {}",
+                            merr
+                        )));
+                    }
                 }
 
                 let btn = match direction {
@@ -381,7 +387,10 @@ impl Tool for DesktopControlTool {
                 };
 
                 for _ in 0..amount {
-                    let _ = Self::run_xdotool(&["click", btn]).await?;
+                    let (ok, _, err) = Self::run_xdotool(&["click", btn]).await?;
+                    if !ok {
+                        return Ok(ToolExecutionResult::error(format!("Scroll failed: {}", err)));
+                    }
                 }
 
                 Ok(ToolExecutionResult::success(format!(

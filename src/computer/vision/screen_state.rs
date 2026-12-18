@@ -235,7 +235,9 @@ impl ScreenDiff {
     pub fn summary(&self) -> String {
         let mut parts: Vec<String> = Vec::new();
 
-        if self.pixel.change_percentage >= 0.5 {
+        if self.pixel.decode_failed {
+            parts.push("pixels: unreadable".to_string());
+        } else if self.pixel.change_percentage >= 0.5 {
             if self.pixel.changed_regions.is_empty() {
                 parts.push(format!("pixels: {:.1}% changed", self.pixel.change_percentage));
             } else {
@@ -446,6 +448,12 @@ pub struct PixelDiffResult {
     /// must treat a truncated list as "cannot say" rather than "no".
     #[serde(default)]
     pub regions_truncated: bool,
+    /// One or both images could not be decoded (or there was nothing to
+    /// compare), so the pixel comparison produced no verdict. `0.0` here means
+    /// "could not look", not "identical" — a caller verifying a step must
+    /// treat it as unverifiable rather than as either change or no-change.
+    #[serde(default)]
+    pub decode_failed: bool,
 }
 
 /// UI-tree comparison of two snapshots.
@@ -486,6 +494,7 @@ pub fn pixel_diff(before: &Screenshot, after: &Screenshot) -> PixelDiffResult {
     if before.base64 == after.base64 {
         return PixelDiffResult {
             change_percentage: 0.0,
+            decode_failed: false,
             changed_regions: Vec::new(),
             regions_truncated: false,
         };
@@ -493,6 +502,7 @@ pub fn pixel_diff(before: &Screenshot, after: &Screenshot) -> PixelDiffResult {
     if before.width != after.width || before.height != after.height {
         return PixelDiffResult {
             change_percentage: 100.0,
+            decode_failed: false,
             changed_regions: vec![Rect::new(0, 0, after.width, after.height)],
             regions_truncated: false,
         };
@@ -507,7 +517,12 @@ fn pixel_diff_impl(before_b64: &str, after_b64: &str) -> PixelDiffResult {
     let after_bytes = base64::engine::general_purpose::STANDARD.decode(after_b64);
     match (before_bytes, after_bytes) {
         (Ok(b), Ok(a)) => block_diff_bytes(&b, &a),
-        _ => byte_sampled_diff(before_b64, after_b64),
+        _ => PixelDiffResult {
+            change_percentage: 0.0,
+            changed_regions: Vec::new(),
+            regions_truncated: false,
+            decode_failed: true,
+        },
     }
 }
 
@@ -518,25 +533,35 @@ fn pixel_diff_impl(before_b64: &str, after_b64: &str) -> PixelDiffResult {
 
 /// Fallback: sampled byte comparison. Reports a change percentage but no
 /// regions (we cannot map byte offsets to pixels without decoding).
+#[cfg(any(not(feature = "vision"), test))]
 fn byte_sampled_diff(before_b64: &str, after_b64: &str) -> PixelDiffResult {
     let (b, a) = (before_b64.as_bytes(), after_b64.as_bytes());
-    let len = b.len().min(a.len());
-    if len == 0 {
+    let max_len = b.len().max(a.len());
+    if max_len == 0 {
         return PixelDiffResult {
-            change_percentage: 100.0,
+            change_percentage: 0.0,
             changed_regions: Vec::new(),
-            // Nothing could be compared, so no region list exists to be short.
             regions_truncated: false,
+            decode_failed: true,
         };
     }
     let step = 64;
-    let samples = len / step + 1;
-    let mismatches = (0..len).step_by(step).filter(|&i| b[i] != a[i]).count();
+    // Sample over the longer of the two payloads and count every sampled
+    // position, missing bytes included. The previous formula added one to the
+    // quotient and only ranged over the shorter length, so a length that was
+    // an exact multiple of 64 divided by one sample too many and appended data
+    // was never seen.
+    let samples = max_len.div_ceil(step);
+    let mismatches = (0..max_len)
+        .step_by(step)
+        .filter(|&i| b.get(i) != a.get(i))
+        .count();
     PixelDiffResult {
         change_percentage: (mismatches as f32 / samples as f32) * 100.0,
         changed_regions: Vec::new(),
         // The byte fallback has no regions at all; emptiness already says so.
         regions_truncated: false,
+        decode_failed: false,
     }
 }
 
@@ -547,10 +572,13 @@ fn block_diff_bytes(before: &[u8], after: &[u8]) -> PixelDiffResult {
     let a = image::load_from_memory(after);
     match (b, a) {
         (Ok(b), Ok(a)) => block_diff_images(&b, &a),
+        // Decode failure is not visual change. Calling it 100% let a corrupt
+        // or unsupported capture verify an action that never ran.
         _ => PixelDiffResult {
-            change_percentage: 100.0,
+            change_percentage: 0.0,
             changed_regions: Vec::new(),
             regions_truncated: false,
+            decode_failed: true,
         },
     }
 }
@@ -567,6 +595,7 @@ fn block_diff_images(before: &image::DynamicImage, after: &image::DynamicImage) 
     if (w, h) != after.dimensions() {
         return PixelDiffResult {
             change_percentage: 100.0,
+            decode_failed: false,
             changed_regions: vec![Rect::new(0, 0, w, h)],
             regions_truncated: false,
         };
@@ -620,6 +649,7 @@ fn block_diff_images(before: &image::DynamicImage, after: &image::DynamicImage) 
         change_percentage,
         regions_truncated: truncated,
         changed_regions: regions,
+        decode_failed: false,
     }
 }
 
@@ -1083,6 +1113,7 @@ mod tests {
         let diff = ScreenDiff {
             pixel: PixelDiffResult {
                 change_percentage: 0.0,
+                decode_failed: false,
                 changed_regions: vec![],
                 regions_truncated: false,
             },
@@ -1106,6 +1137,7 @@ mod tests {
         let diff = ScreenDiff {
             pixel: PixelDiffResult {
                 change_percentage: 0.0,
+                decode_failed: false,
                 changed_regions: vec![],
                 regions_truncated: false,
             },
@@ -1155,6 +1187,7 @@ mod tests {
         let diff = ScreenDiff {
             pixel: PixelDiffResult {
                 change_percentage: 0.0,
+                decode_failed: false,
                 changed_regions: vec![],
                 regions_truncated: false,
             },
@@ -1170,6 +1203,7 @@ mod tests {
         let diff = ScreenDiff {
             pixel: PixelDiffResult {
                 change_percentage: 12.5,
+                decode_failed: false,
                 changed_regions: vec![Rect::new(100, 140, 200, 160)],
                 regions_truncated: false,
             },
@@ -1241,6 +1275,7 @@ mod tests {
         let diff = ScreenDiff {
             pixel: PixelDiffResult {
                 change_percentage: 1.0,
+                decode_failed: false,
                 changed_regions: vec![Rect::new(900, 0, 32, 32)],
                 regions_truncated: false,
             },
@@ -1276,6 +1311,7 @@ mod tests {
         let diff = ScreenDiff {
             pixel: PixelDiffResult {
                 change_percentage: 1.0,
+                decode_failed: false,
                 changed_regions: vec![Rect::new(900, 0, 32, 32)],
                 regions_truncated: false,
             },
@@ -1298,6 +1334,7 @@ mod tests {
         let diff = ScreenDiff {
             pixel: PixelDiffResult {
                 change_percentage: 2.0,
+                decode_failed: false,
                 changed_regions: vec![Rect::new(110, 104, 32, 32)],
                 regions_truncated: false,
             },
@@ -1314,6 +1351,7 @@ mod tests {
         let diff = ScreenDiff {
             pixel: PixelDiffResult {
                 change_percentage: 2.0,
+                decode_failed: false,
                 changed_regions: vec![Rect::new(110, 104, 32, 32)],
                 regions_truncated: false,
             },
@@ -1338,6 +1376,7 @@ mod tests {
         let diff = ScreenDiff {
             pixel: PixelDiffResult {
                 change_percentage: 1.0,
+                decode_failed: false,
                 changed_regions: vec![Rect::new(900, 0, 32, 32)],
                 regions_truncated: false,
             },
@@ -1360,6 +1399,7 @@ mod tests {
         let diff = ScreenDiff {
             pixel: PixelDiffResult {
                 change_percentage: 4.0,
+                decode_failed: false,
                 changed_regions: vec![],
                 regions_truncated: false,
             },
@@ -1380,6 +1420,7 @@ mod tests {
         let diff = ScreenDiff {
             pixel: PixelDiffResult {
                 change_percentage: 9.0,
+                decode_failed: false,
                 changed_regions: vec![Rect::new(900, 0, 320, 320)],
                 regions_truncated: true,
             },
@@ -1389,5 +1430,16 @@ mod tests {
         .with_aim(Rect::new(100, 100, 80, 24));
         assert!(diff.aim.is_none(), "a truncated list cannot answer where the change was");
         assert!(!diff.changed_elsewhere());
+    }
+
+    #[cfg(feature = "vision")]
+    #[test]
+    fn unreadable_images_report_decode_failed_instead_of_full_change() {
+        let a = Screenshot::new("AAAA".to_string(), 100, 100);
+        let b = Screenshot::new("BBBB".to_string(), 100, 100);
+        let diff = pixel_diff(&a, &b);
+        assert!(diff.decode_failed, "invalid PNG bytes are not a 100% change");
+        assert_eq!(diff.change_percentage, 0.0);
+        assert!(diff.changed_regions.is_empty());
     }
 }

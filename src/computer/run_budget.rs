@@ -102,8 +102,9 @@ pub struct RunBudget {
     images_attached: usize,
     /// Attachments that showed the frame a previous attachment already showed.
     images_repeated: usize,
-    /// Digest of the last frame an attachment was charged for.
-    last_image_digest: Option<String>,
+    /// Digests of frames an attachment has already been charged for. A
+    /// single "last digest" missed A→B→A repeats.
+    seen_image_digests: std::collections::HashSet<String>,
     tokens_in: u64,
     tokens_out: u64,
     exhausted: Option<Exhausted>,
@@ -116,7 +117,7 @@ impl RunBudget {
             model_calls: 0,
             images_attached: 0,
             images_repeated: 0,
-            last_image_digest: None,
+            seen_image_digests: std::collections::HashSet::new(),
             tokens_in: 0,
             tokens_out: 0,
             exhausted: None,
@@ -149,12 +150,10 @@ impl RunBudget {
             model_calls,
             images_attached,
             images_repeated,
-            // The previous process's last frame is gone; a capture that repeats
-            // it is new to *this* process and is charged once here. That
-            // under-counts the run's repeats by at most one, which is the safe
-            // direction: the allowance, not the bill, is what must not be
-            // silently overspent.
-            last_image_digest: None,
+            // Which frames the previous process attached is not carried in
+            // the checkpoint; repeats after restart are charged once more, in
+            // the safe direction: the allowance must not be overspent.
+            seen_image_digests: std::collections::HashSet::new(),
             tokens_in,
             tokens_out,
             exhausted: None,
@@ -214,17 +213,14 @@ impl RunBudget {
     /// A digest of `None` is unknown, not equal to another unknown: it cannot
     /// prove the frame repeated, so it is charged like a new one.
     pub fn record_image(&mut self, digest: Option<&str>) -> Result<(), Exhausted> {
-        let repeated = matches!(
-            (digest, self.last_image_digest.as_deref()),
-            (Some(now), Some(prev)) if now == prev
-        );
+        let repeated = digest.is_some_and(|now| self.seen_image_digests.contains(now));
         if repeated {
             self.images_repeated = self.images_repeated.saturating_add(1);
             return Ok(());
         }
         self.record_images(1)?;
         if let Some(digest) = digest {
-            self.last_image_digest = Some(digest.to_string());
+            self.seen_image_digests.insert(digest.to_string());
         }
         Ok(())
     }

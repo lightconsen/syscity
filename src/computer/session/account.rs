@@ -36,7 +36,11 @@ impl ComputerSession {
                 .with_delivery(crate::computer::DeliveryDisposition::NotDelivered)
                 .with_recovery(recovery.to_string());
         evidence.escalation = None;
-        let result = ActionResult::error(format!("refused: {reason} — {recovery}"));
+        let mut result = ActionResult::error(format!("refused: {reason} — {recovery}"));
+        // Carry the refusal's evidence on the result too: StepRecord and the
+        // checkpoint keep `result`, so an outcome-only evidence field made a
+        // refused step look like `rung: None / effect: None` in traces.
+        result.evidence = Some(evidence.clone());
         // Nothing was delivered, so nothing failed either; a refusal must not
         // count toward the auto-rollback threshold.
         let verification = StepVerification::Unverifiable;
@@ -166,12 +170,12 @@ pub fn score_evidence(
             // also admitted it could not verify (`DeliveredUnverified`), the
             // honest effect is `Unverifiable`; keeping its `Confirmed` here is
             // how an ax rung that silently did nothing reads as done.
-            Some(ActionEffect::Confirmed)
-                if driver_delivery == crate::computer::DeliveryDisposition::DeliveredUnverified =>
-            {
-                ActionEffect::Unverifiable
-            }
-            Some(ActionEffect::Confirmed) => ActionEffect::Confirmed,
+            // An unverified step has no observed effect. A driver saying
+            // "Confirmed" is reporting a successful call, not a result, so it
+            // must never become a confirmed effect here (this branch used to
+            // keep `Confirmed` whenever delivery was not explicitly marked
+            // DeliveredUnverified, contradicting the invariant above).
+            Some(ActionEffect::Confirmed) => ActionEffect::Unverifiable,
             Some(ActionEffect::Partial) => ActionEffect::Partial,
             Some(ActionEffect::Refused) => ActionEffect::Refused,
             _ => ActionEffect::Unverifiable,
@@ -190,7 +194,15 @@ pub fn score_evidence(
                 crate::computer::DeliveryDisposition::DeliveredUnverified
             }
         }
-        ActionEffect::Unverifiable => driver_delivery,
+        ActionEffect::Unverifiable => {
+            if verification == StepVerification::Unverifiable
+                && driver_effect == Some(ActionEffect::Confirmed)
+            {
+                crate::computer::DeliveryDisposition::DeliveredUnverified
+            } else {
+                driver_delivery
+            }
+        }
     };
 
     let escalation = match (effect, rung) {

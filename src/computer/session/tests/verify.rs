@@ -101,11 +101,13 @@ fn a_failed_ax_action_escalates_to_pixels() {
 }
 
 #[test]
-fn an_unchecked_ax_action_still_counts_as_confirmed() {
-    // The AX action reported no error; nothing contradicted it.
+fn an_unchecked_ax_action_is_not_promoted_to_confirmed() {
+    // The AX action reported no error, but nothing observed its effect:
+    // "unverifiable" must stay unverifiable rather than become Confirmed.
     let driver = crate::computer::ActionEvidence::new(Rung::AxAction, ActionEffect::Confirmed);
     let evidence = score_evidence(StepVerification::Unverifiable, Some(&driver));
-    assert_eq!(evidence.effect, ActionEffect::Confirmed);
+    assert_eq!(evidence.effect, ActionEffect::Unverifiable);
+    assert_eq!(evidence.delivery, crate::computer::DeliveryDisposition::DeliveredUnverified);
     assert_eq!(evidence.escalation, None);
 }
 
@@ -209,4 +211,28 @@ fn only_actionable_errors_become_refusals() {
     // caller to stop trying when it should try again.
     assert!(refusal_recovery(&ComputerError::Timeout).is_none());
     assert!(refusal_recovery(&ComputerError::ToolFailed("x".into())).is_none());
+}
+
+#[cfg(feature = "vision")]
+#[tokio::test]
+async fn undecodable_frames_are_unverifiable_not_verified_or_failed() {
+    let session =
+        ComputerSession::new(Arc::new(crate::computer::headless::HeadlessComputerAdapter::new()));
+    let before = Screenshot::new("not a png".to_string(), 100, 100);
+    let after = Screenshot::new("also not a png".to_string(), 100, 100);
+    let (verdict, diff) = session
+        .verify_by_diff(
+            &DesktopAction::Click {
+                target: ClickTarget::Coordinate(crate::computer::Point::new(10, 10)),
+                button: MouseButton::Left,
+            },
+            None,
+            Some(&before),
+            Some(&after),
+            None,
+        )
+        .await
+        .expect("a verdict");
+    assert_eq!(verdict, StepVerification::Unverifiable);
+    assert!(diff.expect("a diff").pixel.decode_failed);
 }

@@ -327,7 +327,7 @@ impl VerificationEngine {
 /// Returns 0 for identical images. Otherwise counts differing bytes
 /// between the decoded PNG data. A future enhancement could decode the
 /// PNGs and count per-pixel differences using the `image` crate.
-fn compute_screenshot_diff(a: &Screenshot, b: &Screenshot) -> u32 {
+pub(crate) fn compute_screenshot_diff(a: &Screenshot, b: &Screenshot) -> u32 {
     if a.base64 == b.base64 {
         return 0;
     }

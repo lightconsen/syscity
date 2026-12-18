@@ -52,6 +52,7 @@ impl ComputerSession {
     ///
     /// [`OcrText::is_reliable`]: crate::computer::vision::ocr_file::OcrText::is_reliable
     #[cfg(feature = "vision")]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) async fn read_back_typed(
         &self,
         typed: &str,
@@ -59,6 +60,29 @@ impl ComputerSession {
         tree_before: Option<&[UiElement]>,
         screenshot_before: Option<&Screenshot>,
         state: &ScreenState,
+    ) -> Option<EffectHint> {
+        let budget = self.step_budget();
+        self.read_back_typed_with_budget(
+            typed,
+            action,
+            tree_before,
+            screenshot_before,
+            state,
+            &budget,
+        )
+        .await
+    }
+
+    #[cfg(feature = "vision")]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn read_back_typed_with_budget(
+        &self,
+        typed: &str,
+        action: &DesktopAction,
+        tree_before: Option<&[UiElement]>,
+        screenshot_before: Option<&Screenshot>,
+        state: &ScreenState,
+        budget: &StepBudget,
     ) -> Option<EffectHint> {
         if typed.is_empty() {
             return None;
@@ -137,7 +161,7 @@ impl ComputerSession {
         }
 
         let read = crate::computer::budget::within(
-            &self.step_budget(),
+            budget,
             "reading the field back",
             tokio::time::timeout(
                 READ_BACK_TIMEOUT,
@@ -194,8 +218,9 @@ impl ComputerSession {
         // not the change: widen to the full row, where both frames hold the old
         // text *and* the new, and identical neighbours cancel between them.
         let band = field_band(crop, shot);
-        let Some((read_band_before, read_band_after)) =
-            self.read_band_pair(before, shot, band, &model_dir).await
+        let Some((read_band_before, read_band_after)) = self
+            .read_band_pair(before, shot, band, &model_dir, budget)
+            .await
         else {
             return base;
         };
@@ -232,6 +257,7 @@ impl ComputerSession {
         after: &Screenshot,
         band: Rect,
         model_dir: &str,
+        budget: &StepBudget,
     ) -> Option<(
         crate::computer::vision::ocr_file::OcrText,
         crate::computer::vision::ocr_file::OcrText,
@@ -241,7 +267,7 @@ impl ComputerSession {
             let model_dir = model_dir.to_string();
             async move {
                 crate::computer::budget::within(
-                    &self.step_budget(),
+                    budget,
                     "reading the field around the typing",
                     tokio::time::timeout(
                         READ_BACK_TIMEOUT,

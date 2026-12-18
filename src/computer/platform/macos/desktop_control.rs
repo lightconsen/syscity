@@ -86,7 +86,12 @@ impl DesktopControlTool {
         Self
     }
 
+    fn escape(value: &str) -> String {
+        crate::computer::platform::common::apple_script_escape(value)
+    }
+
     fn build_click_script(app: &str, role: &str, name: &str) -> String {
+        let (app, role, name) = (Self::escape(app), Self::escape(role), Self::escape(name));
         format!(
             r#"tell application "{}" to activate
 delay 0.2
@@ -100,6 +105,7 @@ end tell"#,
     }
 
     fn build_type_script(app: &str, field: &str, text: &str) -> String {
+        let (app, field, text) = (Self::escape(app), Self::escape(field), Self::escape(text));
         format!(
             r#"tell application "{}" to activate
 delay 0.2
@@ -110,17 +116,14 @@ tell application "System Events"
         set value of _field to "{}"
     end tell
 end tell"#,
-            app,
-            app,
-            field,
-            text.replace('"', "\\\"")
+            app, app, field, text
         )
     }
 
     /// Type text at the current cursor position using clipboard paste.
     /// Saves and restores the clipboard to minimise side effects.
     fn build_type_at_cursor_script(text: &str) -> String {
-        let escaped = text.replace('"', "\\\"");
+        let escaped = Self::escape(text);
         format!(
             r#"set _clipboard to (the clipboard as string)
 set the clipboard to "{}"
@@ -160,7 +163,7 @@ set the clipboard to _clipboard"#,
 
     fn build_keystroke_script(app: Option<&str>, keys: &[String]) -> String {
         let app_block = if let Some(name) = app {
-            format!("tell application \"{}\" to activate\ndelay 0.2\n", name)
+            format!("tell application \"{}\" to activate\ndelay 0.2\n", Self::escape(name))
         } else {
             String::new()
         };
@@ -176,7 +179,7 @@ set the clipboard to _clipboard"#,
                 "ctrl" | "control" => "key down control".to_string(),
                 name => match Self::macos_key_code(name) {
                     Some(code) => format!("key code {}", code),
-                    None => format!("keystroke \"{}\"", k.replace('"', "\\\"")),
+                    None => format!("keystroke \"{}\"", Self::escape(k)),
                 },
             })
             .collect();
@@ -376,9 +379,24 @@ impl Tool for DesktopControlTool {
                     if let Some(data) = exec_result.data {
                         result.screenshot = Some(data);
                     }
+                    if !exec_result.success
+                        && (mode == PerceptionMode::ScreenshotOnly
+                            || result.accessibility.is_none())
+                    {
+                        let err = exec_result
+                            .error
+                            .unwrap_or_else(|| "Screenshot failed".to_string());
+                        warn!("Screenshot failed: {}", err);
+                        result.error = Some(err);
+                        result.success = false;
+                    }
                 }
                 Err(e) => {
                     warn!("Screenshot failed: {}", e);
+                    result.error = Some(format!("Screenshot failed: {}", e));
+                    if mode == PerceptionMode::ScreenshotOnly || result.accessibility.is_none() {
+                        result.success = false;
+                    }
                 }
             }
         }
@@ -495,7 +513,7 @@ delay 0.2
 tell application "System Events"
     keystroke "w" using command down
 end tell"#,
-                    app
+                    Self::escape(app)
                 );
                 let as_result =
                     super::applescript::AppleScriptTool::execute_script(&script, 15).await;
@@ -518,6 +536,9 @@ end tell"#,
         if let Err(e) = action_result {
             result.success = false;
             result.error = Some(e.to_string());
+        }
+        if action_str == "inspect" && result.error.is_some() {
+            result.success = false;
         }
 
         let json = serde_json::to_string_pretty(&result)

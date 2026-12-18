@@ -411,11 +411,11 @@ pub trait ComputerAdapter: Send + Sync {
 
 /// Create the appropriate adapter for the current platform.
 ///
-/// - macOS → `MacosPhysicalAdapter`
-/// - Windows → `WindowsPhysicalAdapter`
-/// - Linux + X11 → `X11PhysicalAdapter`
-/// - Linux + Wayland → `WaylandPhysicalAdapter`
-/// - Linux headless → `HeadlessPhysicalAdapter`
+/// - macOS → `MacosComputerAdapter`
+/// - Windows → `WindowsComputerAdapter`
+/// - Linux + X11 → `X11ComputerAdapter`
+/// - Linux + Wayland → `WaylandComputerAdapter`
+/// - Linux headless → `HeadlessComputerAdapter` (starts Xvfb when available)
 #[allow(unreachable_code, unused_variables)] // mobile targets take none of the platform arms
 pub async fn create_adapter(registry: Arc<ToolRegistry>) -> Result<Box<dyn ComputerAdapter>> {
     #[cfg(target_os = "macos")]

@@ -166,21 +166,44 @@ impl ComputerSession {
         // that fails must not be retried before every later step, and the
         // pointer has not become any less dirty for the failure.
         self.state.lock().await.pointer_on_probe = None;
-        let point = match self.park_point(rest).await {
-            Some(point) => point,
-            None => {
+        let point = match crate::computer::budget::within(
+            budget,
+            "computing the park point after a hover",
+            self.park_point(rest),
+        )
+        .await
+        {
+            Ok(Some(point)) => point,
+            Ok(None) => {
                 tracing::warn!(
                     "not parking the pointer after a hover: no display geometry to aim at"
                 );
+                return None;
+            }
+            Err(e) => {
+                tracing::warn!("not parking the pointer after a hover: {e}");
                 return None;
             }
         };
         // The per-app boundary still applies: a park is a move event like any
         // other, and it lands in whatever app is drawn at that point. A corner
         // of the screen is usually the desktop, but "usually" is not the check.
-        if let Some(reason) = self.park_border_refusal(point).await {
-            tracing::info!("not parking the pointer after a hover: {reason}");
-            return None;
+        match crate::computer::budget::within(
+            budget,
+            "checking which app receives the park",
+            self.park_border_refusal(point),
+        )
+        .await
+        {
+            Ok(Some(reason)) => {
+                tracing::info!("not parking the pointer after a hover: {reason}");
+                return None;
+            }
+            Ok(None) => {}
+            Err(e) => {
+                tracing::warn!("not parking the pointer after a hover: {e}");
+                return None;
+            }
         }
         let park = DesktopAction::PointerMove { to: point };
         match crate::computer::budget::within(budget, "the pointer park after a hover", async {
@@ -510,22 +533,54 @@ impl ComputerSession {
         &self,
         action: &DesktopAction,
         findings: &[SensitiveUiFinding],
+        tree: Option<&[UiElement]>,
     ) -> bool {
         if findings.is_empty() {
             return false;
         }
-        let target = match action {
-            DesktopAction::Click { target, .. } | DesktopAction::DoubleClick { target, .. } => {
-                target
-            }
-            DesktopAction::Type { .. } => {
-                // Typing goes wherever focus is; the focused field is the
-                // target, and the findings record the focused text field
-                // among the elements.
+        // Typing with no named target goes to the focused field. Match the
+        // findings against that field, not against every sensitive control
+        // somewhere on the screen — a password form elsewhere on the page must
+        // not block typing into an unrelated search box.
+        if let DesktopAction::Type { target: None, .. } = action {
+            let Some(tree) = tree else {
+                // No tree to identify the focused field: conservative answer,
+                // but ignore a payment-page-level finding that names no field.
                 return findings.iter().any(|f| {
                     f.category != crate::computer::sensitive_ui::SensitiveUiType::PaymentPage
                 });
+            };
+            fn focused(nodes: &[UiElement]) -> Option<&UiElement> {
+                for node in nodes {
+                    if node.focused == crate::computer::Tri::Known(true)
+                        && crate::computer::session::helpers::is_editable(&node.role)
+                    {
+                        return Some(node);
+                    }
+                    if let Some(found) = focused(&node.children) {
+                        return Some(found);
+                    }
+                }
+                None
             }
+            let Some(field) = focused(tree) else {
+                return false;
+            };
+            return findings.iter().any(|f| {
+                (!f.element_id.is_empty() && f.element_id == field.id)
+                    || field
+                        .label
+                        .as_deref()
+                        .filter(|l| !l.is_empty())
+                        .is_some_and(|label| f.description.contains(label))
+            });
+        }
+        let target = match action {
+            DesktopAction::Click { target, .. }
+            | DesktopAction::DoubleClick { target, .. }
+            | DesktopAction::Hover { target }
+            | DesktopAction::Scroll { target, .. }
+            | DesktopAction::Type { target: Some(target), .. } => target,
             _ => return false,
         };
         let Ok(resolved) = self.adapter.resolve_target(target).await else {

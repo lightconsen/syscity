@@ -88,7 +88,28 @@ impl ComputerSession {
         // dispatched. It has to come first: a step that refuses because the app
         // is not on the list must leave no trace of having started, and the
         // filesystem snapshots below are a side effect.
-        if let Some(reason) = self.app_scope_refusal(&action).await {
+        let app_refusal = match crate::computer::budget::within(
+            &budget,
+            "the app boundary check",
+            self.app_scope_refusal(&action),
+        )
+        .await
+        {
+            Ok(reason) => reason,
+            Err(e) => {
+                return Ok(self
+                    .refused_outcome(
+                        action,
+                        &e.to_string(),
+                        "the step ran out of time before it could act — raise the step budget \
+                         or retry",
+                        0,
+                        &budget,
+                    )
+                    .await)
+            }
+        };
+        if let Some(reason) = app_refusal {
             return Ok(self
                 .refused_outcome(
                     action,
@@ -102,12 +123,52 @@ impl ComputerSession {
         }
 
         // Filesystem snapshots, so a step that wrecks something can be undone.
-        let snapshots_taken = self.snapshot_before().await;
+        let snapshots_taken = match crate::computer::budget::within(
+            &budget,
+            "the pre-action filesystem snapshot",
+            self.snapshot_before(),
+        )
+        .await
+        {
+            Ok(taken) => taken,
+            Err(e) => {
+                return Ok(self
+                    .refused_outcome(
+                        action,
+                        &e.to_string(),
+                        "the step ran out of time before it could act — raise the step budget \
+                         or retry",
+                        0,
+                        &budget,
+                    )
+                    .await)
+            }
+        };
         if snapshots_taken > 0 {
             self.push_snapshot_count(snapshots_taken).await;
         }
 
-        let ladder = self.ladder_for(&action).await;
+        let ladder = match crate::computer::budget::within(
+            &budget,
+            "resolving the action ladder",
+            self.ladder_for(&action),
+        )
+        .await
+        {
+            Ok(ladder) => ladder,
+            Err(e) => {
+                return Ok(self
+                    .refused_outcome(
+                        action,
+                        &e.to_string(),
+                        "the step ran out of time before it could act — raise the step budget \
+                         or retry",
+                        snapshots_taken,
+                        &budget,
+                    )
+                    .await)
+            }
+        };
         let mut tried = Vec::new();
         let mut last_error: Option<ComputerError> = None;
         // The rung that was actually dispatched last, for refusal evidence.
@@ -120,7 +181,28 @@ impl ComputerSession {
         // A control that said it is disabled gets a refusal, not a click.
         // Clicking it anyway means clicking whatever draws on top of it, and
         // the pixel rung would report success for a press nothing received.
-        if let Some(reason) = self.disabled_target(&action).await {
+        let disabled = match crate::computer::budget::within(
+            &budget,
+            "the disabled-target check",
+            self.disabled_target(&action),
+        )
+        .await
+        {
+            Ok(reason) => reason,
+            Err(e) => {
+                return Ok(self
+                    .refused_outcome(
+                        action,
+                        &e.to_string(),
+                        "the step ran out of time before it could act — raise the step budget \
+                         or retry",
+                        snapshots_taken,
+                        &budget,
+                    )
+                    .await)
+            }
+        };
+        if let Some(reason) = disabled {
             let recovery = "wait for the control to become enabled, or ask the user how to \
                             proceed";
             return Ok(self
@@ -163,6 +245,11 @@ impl ComputerSession {
             } else {
                 None
             };
+            // Stamp the tree with the sequence number *before* the read:
+            // recording it after the read used the current sequence, so a
+            // frame published while the tree was being read looked covered by
+            // the tree instead of making it stale.
+            let tree_read_seq = self.perception_hub().map(|hub| hub.current_seq());
             let mut tree_before = if watch_screen {
                 crate::computer::budget::within(&budget, "the baseline tree read", async {
                     self.adapter.read_ui_tree(None).await
@@ -176,7 +263,15 @@ impl ComputerSession {
             // Every capture the session takes names a coordinate space the
             // caller may quote back in a later action.
             if let Some(screenshot) = screenshot_before.as_ref() {
-                self.note_space_for(screenshot).await;
+                if let Err(e) = crate::computer::budget::within(
+                    &budget,
+                    "recording the capture's coordinate space",
+                    self.note_space_for(screenshot),
+                )
+                .await
+                {
+                    tracing::debug!("coordinate-space note skipped: {e}");
+                }
             }
             perceive_ms = watch_screen.then(|| perceive_start.elapsed().as_millis() as u64);
 
@@ -184,17 +279,85 @@ impl ComputerSession {
             // sensitive-UI scan runs on the same tree the action is about to
             // be dispatched against, not after it.
             let safety_start = std::time::Instant::now();
-            let tree_seq = match (&self.perception_hub(), tree_before.is_some()) {
-                (Some(hub), true) => Some(hub.record_tree(tree_before.clone().unwrap_or_default())),
+            let tree_seq = match (&self.perception_hub(), tree_before.is_some(), tree_read_seq) {
+                (Some(hub), true, Some(seq)) => {
+                    hub.record_tree_at(seq, tree_before.clone().unwrap_or_default());
+                    Some(seq)
+                }
                 _ => None,
             };
             let mut sensitive_before = tree_before
                 .as_deref()
                 .map(scan_sensitive)
                 .unwrap_or_default();
-            let mut sensitive_target = self.target_is_sensitive(&action, &sensitive_before).await;
+            let mut sensitive_target = match crate::computer::budget::within(
+                &budget,
+                "the sensitive-target check",
+                self.target_is_sensitive(&action, &sensitive_before, tree_before.as_deref()),
+            )
+            .await
+            {
+                Ok(flag) => flag,
+                Err(e) => {
+                    return Ok(self
+                        .refused_outcome(
+                            action,
+                            &e.to_string(),
+                            "the step ran out of time before it could act — raise the step \
+                             budget or retry",
+                            snapshots_taken,
+                            &budget,
+                        )
+                        .await)
+                }
+            };
 
             attempted = Some(rung);
+
+            // Sensitive-UI gate: a flagged control is not acted on just because
+            // a prompt says not to. It requires the session to carry an
+            // explicit opt-in (a person's confirmation); otherwise refuse
+            // before any dispatch.
+            if sensitive_target && !self.config.allow_sensitive_targets {
+                let reason = "the action targets a control the sensitive-UI scan flagged \
+                              (password / payment / destructive confirmation)";
+                let recovery = "ask the user to confirm this specific action and approve it \
+                                (or opt in with allow_sensitive_targets); the action was not sent";
+                let mut evidence =
+                    crate::computer::ActionEvidence::new(rung, ActionEffect::Refused)
+                        .with_delivery(crate::computer::DeliveryDisposition::NotDelivered)
+                        .with_recovery(recovery.to_string())
+                        .with_tried(tried.clone());
+                evidence.escalation = None;
+                let mut result = ActionResult::error(format!("refused: {reason} — {recovery}"));
+                result.evidence = Some(evidence.clone());
+                let (rolled_back, reflection) = self
+                    .account(
+                        &action,
+                        &result,
+                        StepVerification::Unverifiable,
+                        ActionEffect::Refused,
+                    )
+                    .await;
+                return Ok(StepOutcome {
+                    action,
+                    result,
+                    verification: StepVerification::Unverifiable,
+                    evidence: Some(evidence),
+                    state_after: None,
+                    screenshot_before: None,
+                    diff: None,
+                    sensitive_before: sensitive_before.clone(),
+                    sensitive_after: self.sensitive_findings().await,
+                    sensitive_target: true,
+                    reflection,
+                    snapshots_taken,
+                    rolled_back,
+                    settle_ms: None,
+                    budget: Some(budget.summary()),
+                    timing: StepTiming::default(),
+                });
+            }
 
             // The pixel rung aims at a point, and a point is not an element:
             // a dialog, a notification, or another window can be drawn over
@@ -203,7 +366,28 @@ impl ComputerSession {
             // unanswered hit test is not clearance, but it is not a refusal
             // either, and must not block an action nobody could check.
             if rung == Rung::Pixel {
-                if let Some(refusal) = self.occluded_target(&action).await {
+                let occlusion =
+                    match crate::computer::budget::within(
+                        &budget,
+                        "the occlusion hit test",
+                        self.occluded_target(&action),
+                    )
+                    .await
+                    {
+                        Ok(refusal) => refusal,
+                        Err(e) => return Ok(self
+                            .refused_outcome(
+                                action,
+                                &e.to_string(),
+                                "the step ran out of time before it could act — raise the step \
+                                 budget or retry",
+                                snapshots_taken,
+                                &budget,
+                            )
+                            .await),
+                    };
+                if let Some(mut refusal) = occlusion {
+                    refusal.result.evidence = Some(refusal.evidence.clone());
                     let (rolled_back, reflection) = self
                         .account(
                             &action,
@@ -245,24 +429,47 @@ impl ComputerSession {
             // decides who receives the event. Asking here is what keeps "may
             // act on Safari" from typing into whatever happens to be in front
             // when the accessibility rung answers "no effect".
-            if let Some(reason) = self.rung_border_refusal(&action, rung).await {
-                let (rolled_back, reflection) = self
-                    .account(
-                        &action,
-                        &ActionResult::error(format!("refused: {reason}")),
-                        StepVerification::Unverifiable,
-                        ActionEffect::Refused,
-                    )
-                    .await;
+            let border_refusal = match crate::computer::budget::within(
+                &budget,
+                "the per-rung app boundary check",
+                self.rung_border_refusal(&action, rung),
+            )
+            .await
+            {
+                Ok(reason) => reason,
+                Err(e) => {
+                    return Ok(self
+                        .refused_outcome(
+                            action,
+                            &e.to_string(),
+                            "the step ran out of time before it could act — raise the step \
+                             budget or retry",
+                            snapshots_taken,
+                            &budget,
+                        )
+                        .await)
+                }
+            };
+            if let Some(reason) = border_refusal {
                 let mut evidence =
                     crate::computer::ActionEvidence::new(rung, ActionEffect::Refused)
                         .with_delivery(crate::computer::DeliveryDisposition::NotDelivered)
                         .with_recovery(reason.clone())
                         .with_tried(tried.clone());
                 evidence.escalation = None;
+                let mut result = ActionResult::error(format!("refused: {reason}"));
+                result.evidence = Some(evidence.clone());
+                let (rolled_back, reflection) = self
+                    .account(
+                        &action,
+                        &result,
+                        StepVerification::Unverifiable,
+                        ActionEffect::Refused,
+                    )
+                    .await;
                 return Ok(StepOutcome {
                     action,
-                    result: ActionResult::error(format!("refused: {reason}")),
+                    result,
                     verification: StepVerification::Unverifiable,
                     evidence: Some(evidence),
                     state_after: None,
@@ -287,6 +494,7 @@ impl ComputerSession {
             // act on a stale picture.
             if let (Some(hub), Some(seq)) = (self.perception_hub(), tree_seq) {
                 if hub.changed_after(seq) {
+                    let fresh_read_seq = hub.current_seq();
                     let fresh = crate::computer::budget::within(
                         &budget,
                         "the pre-dispatch tree reread",
@@ -297,14 +505,38 @@ impl ComputerSession {
                     .and_then(Result::ok);
                     match fresh {
                         Some(tree) => {
-                            let fresh_seq = hub.record_tree(tree.clone());
+                            hub.record_tree_at(fresh_read_seq, tree.clone());
+                            let fresh_seq = fresh_read_seq;
                             tree_before = Some(tree);
                             sensitive_before = tree_before
                                 .as_deref()
                                 .map(scan_sensitive)
                                 .unwrap_or_default();
-                            sensitive_target =
-                                self.target_is_sensitive(&action, &sensitive_before).await;
+                            sensitive_target = match crate::computer::budget::within(
+                                &budget,
+                                "the sensitive-target recheck",
+                                self.target_is_sensitive(
+                                    &action,
+                                    &sensitive_before,
+                                    tree_before.as_deref(),
+                                ),
+                            )
+                            .await
+                            {
+                                Ok(flag) => flag,
+                                Err(e) => {
+                                    return Ok(self
+                                        .refused_outcome(
+                                            action,
+                                            &e.to_string(),
+                                            "the step ran out of time before it could act — \
+                                             raise the step budget or retry",
+                                            snapshots_taken,
+                                            &budget,
+                                        )
+                                        .await)
+                                }
+                            };
                             if hub.changed_after(fresh_seq) {
                                 return Ok(self
                                     .refused_outcome(
@@ -361,8 +593,24 @@ impl ComputerSession {
                 }
             };
             let mut result = result;
-            self.note_space_from_result(&result).await;
-            self.note_pointer_rest(&action, &result).await;
+            if let Err(e) = crate::computer::budget::within(
+                &budget,
+                "recording the result's coordinate space",
+                self.note_space_from_result(&result),
+            )
+            .await
+            {
+                tracing::debug!("result coordinate-space note skipped: {e}");
+            }
+            if let Err(e) = crate::computer::budget::within(
+                &budget,
+                "noting where the pointer came to rest",
+                self.note_pointer_rest(&action, &result),
+            )
+            .await
+            {
+                tracing::debug!("pointer-rest note skipped: {e}");
+            }
             // A park that ran before this step is part of what happened to
             // the screen, so it travels in the result's structured data
             // rather than only in the log — a caller replaying the session
@@ -384,12 +632,11 @@ impl ComputerSession {
 
             // Settle, then capture the state verification compares against.
             let settle_start = std::time::Instant::now();
-            let event_driven_settle = self.perception_hub().is_some();
-            let state_after = if watch_screen {
+            let (state_after, event_driven_settle) = if watch_screen {
                 self.settle_and_capture(screenshot_before.as_ref(), &budget)
                     .await
             } else {
-                None
+                (None, false)
             };
             // How long the screen took to stop changing is evidence about the
             // action: a step that settled instantly did nothing observable.
@@ -401,13 +648,14 @@ impl ComputerSession {
             // baseline, no frame after, no tree. Saying `Unverifiable` is the
             // honest answer — the batch's last action is what gets observed.
             let (verification, diff, hint) = if self.config.verify && observed {
-                self.verify_step(
+                self.verify_step_with_budget(
                     &action,
                     &result,
                     tree_before.as_deref(),
                     screenshot_before.as_ref(),
                     state_after.as_ref().map(|s| &s.screenshot),
                     state_after.as_ref(),
+                    &budget,
                 )
                 .await?
             } else {
@@ -496,7 +744,8 @@ impl ComputerSession {
             .with_tried(tried);
             evidence.escalation = None;
             let message = format!("refused: {error} — {recovery}");
-            let result = ActionResult::error(message);
+            let mut result = ActionResult::error(message);
+            result.evidence = Some(evidence.clone());
             // Nothing was delivered, so nothing was verified — but nothing
             // failed either. Recording a refusal as a verification failure
             // makes three refusals in a row roll back work that may be fine.

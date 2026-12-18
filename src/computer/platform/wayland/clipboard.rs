@@ -84,11 +84,7 @@ impl Tool for ClipboardTool {
                         Ok(ToolExecutionResult::success(format!(
                             "Clipboard content ({} chars): {}",
                             text.len(),
-                            if text.len() > 200 {
-                                format!("{}...", &text[..200])
-                            } else {
-                                text.to_string()
-                            }
+                            crate::computer::platform::common::preview_chars(&text, 200)
                         ))
                         .with_data(serde_json::json!({
                             "text": text.as_ref(),

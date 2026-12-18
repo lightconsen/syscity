@@ -622,36 +622,41 @@ pub(super) enum Claim {
 /// The refusal for a named target whose app could not be established.
 pub(super) fn format_unresolved_app(entries: Vec<String>) -> String {
     format!(
-        "this action targets an element whose application could not be established, and \
-         [computer] allow_apps is set ({}) — it cannot be shown to stay inside the list. \
-         Re-read the UI tree so the app is recorded with the element, then target a fresh \
-         element id; the action was not sent",
+        "this action targets an element, window, or process whose application could not be \
+         established, and [computer] allow_apps is set ({}) — it cannot be shown to stay inside \
+         the list. Re-read the UI tree so the app is recorded with the element, then target a \
+         fresh element id in an allowed app (or ask the operator to add this app to the list); \
+         the action was not sent",
         entries.join(", ")
     )
 }
 
-/// Whether the action's *defined* target is an app, as opposed to a coordinate
-/// or a focused window.
+/// Whether the action's *defined* target claims to be an app, as opposed to
+/// a coordinate or a focused window.
 ///
 /// Different from [`aims_at_an_app`], which asks whether the action reaches an
-/// app at all. This asks whether the action itself carries a name that the
-/// boundary can match against the list; a process identified only by pid does
-/// not, which is why it is refused rather than asked about.
+/// app at all. This asks whether the action itself carries a target that the
+/// boundary must judge — and any claim that cannot be corroborated is refused
+/// rather than treated as "names nothing" (which would ask who receives the
+/// event instead of refusing). That includes window actions, whose title
+/// pattern is not an application name, and process actions identified only by
+/// pid: neither can be placed inside an allowlist by asking who receives an
+/// input event, so both are `Unresolved` claims, not unattributed input.
 pub(super) fn names_an_app(action: &DesktopAction) -> bool {
-    match action {
+    matches!(
+        action,
         DesktopAction::LaunchApp { .. }
-        | DesktopAction::ActivateWindow { .. }
-        | DesktopAction::CloseWindow { .. }
-        | DesktopAction::GetWindowGeometry { .. }
-        | DesktopAction::MoveWindow { .. }
-        | DesktopAction::ResizeWindow { .. }
-        | DesktopAction::MinimizeWindow { .. }
-        | DesktopAction::MaximizeWindow { .. } => true,
-        DesktopAction::KillProcess { name, .. }
-        | DesktopAction::RestartProcess { name, .. }
-        | DesktopAction::SetProcessPriority { name, .. } => name.is_some(),
-        _ => false,
-    }
+            | DesktopAction::ActivateWindow { .. }
+            | DesktopAction::CloseWindow { .. }
+            | DesktopAction::GetWindowGeometry { .. }
+            | DesktopAction::MoveWindow { .. }
+            | DesktopAction::ResizeWindow { .. }
+            | DesktopAction::MinimizeWindow { .. }
+            | DesktopAction::MaximizeWindow { .. }
+            | DesktopAction::KillProcess { .. }
+            | DesktopAction::RestartProcess { .. }
+            | DesktopAction::SetProcessPriority { .. }
+    )
 }
 
 /// What the caller must change when an action was refused before it ran.

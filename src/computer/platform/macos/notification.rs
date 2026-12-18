@@ -66,13 +66,18 @@ impl NotificationTool {
 
     async fn do_send(title: &str, message: &str, sound: Option<&str>) -> (bool, String) {
         let sound_clause = sound
-            .map(|s| format!(" sound name \"{}\"", s))
+            .map(|s| {
+                format!(
+                    " sound name \"{}\"",
+                    crate::computer::platform::common::apple_script_escape(s)
+                )
+            })
             .unwrap_or_default();
 
         let script = format!(
             r#"display notification "{}" with title "{}"{}"#,
-            message.replace('"', "\\\""),
-            title.replace('"', "\\\""),
+            crate::computer::platform::common::apple_script_escape(message),
+            crate::computer::platform::common::apple_script_escape(title),
             sound_clause
         );
 

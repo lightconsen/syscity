@@ -103,11 +103,7 @@ if ($text -eq $null -or $text -eq '') {
                             format!(
                                 "Clipboard ({} chars): {}",
                                 text.len(),
-                                if text.len() > 200 {
-                                    format!("{}...", &text[..200])
-                                } else {
-                                    text.clone()
-                                }
+                                crate::computer::platform::common::preview_chars(&text, 200)
                             )
                         };
                         Ok(ToolExecutionResult::success(display).with_data(serde_json::json!({

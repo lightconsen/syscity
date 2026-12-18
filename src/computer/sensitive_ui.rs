@@ -1,8 +1,10 @@
 //! Sensitive UI detection — detect password fields, payment pages, and
 //! destructive confirmation dialogs via accessibility tree analysis.
 //!
-//! When sensitive UI is detected the agent should pause and request human
-//! approval before proceeding.
+//! When sensitive UI is detected, the session refuses to act on a flagged
+//! control unless the caller explicitly confirmed sensitive targets
+//! (`SessionConfig::allow_sensitive_targets`). The scan is a heuristic, not a
+//! substitute for that confirmation.
 //!
 //! # Usage
 //!

@@ -537,6 +537,23 @@ pub async fn resolve_or_download_vision_models() -> crate::computer::Result<Visi
 }
 
 /// Resolve a single required model: already on disk → return, or download.
+/// A downloaded model must at least be a real binary/text payload of a
+/// plausible size, not an empty body or an HTML error page saved as `.onnx`.
+fn plausible_model_payload(filename: &str, data: &[u8]) -> Result<(), String> {
+    if data.len() < 1024 {
+        return Err(format!(
+            "downloaded '{filename}' is only {} bytes — too small to be a model",
+            data.len()
+        ));
+    }
+    let head = String::from_utf8_lossy(&data[..data.len().min(512)]);
+    let trimmed = head.trim_start().to_ascii_lowercase();
+    if trimmed.starts_with('<') || trimmed.contains("<!doctype html") || trimmed.contains("<html") {
+        return Err(format!("downloaded '{filename}' looks like an HTML page, not a model file"));
+    }
+    Ok(())
+}
+
 async fn resolve_single_model(
     model_dir: &Path,
     filename: &str,
@@ -544,10 +561,18 @@ async fn resolve_single_model(
 ) -> crate::computer::Result<PathBuf> {
     let path = model_dir.join(filename);
 
-    // Already exists on disk
-    if path.exists() {
-        tracing::debug!("ONNX model on disk: {}", path.display());
-        return Ok(path);
+    // Already exists on disk — but only trust a plausible non-empty file; a
+    // zero-byte or tiny leftover from a failed download must be replaced.
+    if let Ok(meta) = tokio::fs::metadata(&path).await {
+        if meta.len() >= 1024 {
+            tracing::debug!("ONNX model on disk: {}", path.display());
+            return Ok(path);
+        }
+        tracing::warn!(
+            "ignoring implausible existing model '{}' ({} bytes); re-downloading",
+            path.display(),
+            meta.len()
+        );
     }
 
     // Not on disk: download
@@ -558,15 +583,29 @@ async fn resolve_single_model(
         estimated_size(filename)
     );
     let data = download_bytes(url).await?;
+    plausible_model_payload(filename, &data).map_err(crate::computer::ComputerError::Other)?;
 
-    tokio::fs::write(&path, &data).await.map_err(|e| {
-        crate::computer::ComputerError::Other(format!(
+    // Write to a sibling temp file and rename into place: an interrupted or
+    // truncated write must not leave a file that `exists()` accepts forever.
+    let tmp = model_dir.join(format!(".{filename}.tmp-{}", uuid::Uuid::new_v4()));
+    if let Err(e) = tokio::fs::write(&tmp, &data).await {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(crate::computer::ComputerError::Other(format!(
             "Failed to write model '{}' to {}: {}",
             filename,
             path.display(),
             e
-        ))
-    })?;
+        )));
+    }
+    if let Err(e) = tokio::fs::rename(&tmp, &path).await {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(crate::computer::ComputerError::Other(format!(
+            "Failed to install model '{}' at {}: {}",
+            filename,
+            path.display(),
+            e
+        )));
+    }
 
     tracing::info!("ONNX model '{}' saved to {} ({} bytes)", filename, path.display(), data.len());
 

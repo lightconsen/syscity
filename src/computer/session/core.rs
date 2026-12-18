@@ -35,6 +35,14 @@ impl ComputerSession {
         self.perception.read().ok().and_then(|guard| guard.clone())
     }
 
+    /// Detach the perception hub (the capture task has stopped). A session
+    /// kept for reuse must not keep settling against a dead hub.
+    pub fn detach_perception(&self) {
+        if let Ok(mut guard) = self.perception.write() {
+            *guard = None;
+        }
+    }
+
     /// Give the ladder a page rung, acting on the browser page that belongs
     /// to `owner` — a conversation id, the same scope the browser tool uses
     /// for tabs. Without one the ladder ends at the keyboard.
@@ -275,7 +283,10 @@ impl ComputerSession {
 
         let mut state = self.state.lock().await;
         match action {
-            DesktopAction::PointerMove { .. } => state.pointer_on_probe = None,
+            // A failed move moved nothing: the pointer is still wherever it
+            // was, so the probe rest must survive just as it does for a
+            // failed hover.
+            DesktopAction::PointerMove { .. } if result.success => state.pointer_on_probe = None,
             DesktopAction::Hover { .. } if result.success => state.pointer_on_probe = rest,
             // A failed hover moved nothing, so whatever the pointer was
             // resting on before is where it still is.
@@ -293,8 +304,8 @@ impl ComputerSession {
 
     /// Undo the last `n` steps by rolling back the snapshots they took.
     pub async fn undo_steps(&self, n: usize) -> crate::computer::Result<usize> {
-        let (n, total) = {
-            let mut state = self.state.lock().await;
+        let (n, total, keep) = {
+            let state = self.state.lock().await;
             let n = n.min(state.snapshot_counts.len());
             if n == 0 {
                 return Ok(0);
@@ -303,16 +314,18 @@ impl ComputerSession {
                 .iter()
                 .sum();
             let keep = state.snapshot_counts.len() - n;
-            state.snapshot_counts.truncate(keep);
-            (n, total)
+            (n, total, keep)
         };
 
         if let Some(ref mgr) = self.rollback_manager {
             let mut mgr = mgr.lock().await;
+            // Discard the bookkeeping only after the rollback succeeded: a
+            // failed rollback must stay retryable.
             mgr.rollback_last(total)
                 .await
                 .map_err(|e| ComputerError::Other(format!("Rollback failed: {}", e)))?;
         }
+        self.state.lock().await.snapshot_counts.truncate(keep);
         Ok(n)
     }
 

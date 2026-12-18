@@ -80,8 +80,12 @@ impl AppleScriptTool {
 
         let script_owned = script.to_string();
 
-        // Spawn child first so we can kill it if the timeout fires.
+        // Spawn child first so we can kill it if the timeout fires. The child
+        // is moved into `wait_with_output`; kill_on_drop makes dropping that
+        // future on timeout actually terminate the process (the previous
+        // manual kill branch never saw the taken handle).
         let mut command = Command::new("osascript");
+        command.kill_on_drop(true);
         if let Some(flag) = language.flag() {
             command.arg(flag);
         }

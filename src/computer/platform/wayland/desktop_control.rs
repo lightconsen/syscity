@@ -82,7 +82,7 @@ impl Tool for DesktopControlTool {
                 "action": {
                     "type": "string",
                     "description": "Action: click, type, key",
-                    "enum": ["click", "double_click", "type", "key", "scroll", "drag", "close_window", "activate_window"]
+                    "enum": ["click", "double_click", "type", "key", "scroll", "drag", "move", "close_window", "activate_window"]
                 },
                 "x": {
                     "type": "integer",
@@ -174,16 +174,23 @@ impl Tool for DesktopControlTool {
 
                 if tool == "ydotool" {
                     if let (Some(xv), Some(yv)) = (x, y) {
-                        let _ =
+                        let (moved, _, merr) =
                             Self::run_cmd("ydotool", &["mousemove", &format!("{}, {}", xv, yv)])
                                 .await?;
+                        if !moved {
+                            return Ok(ToolExecutionResult::error(format!(
+                                "Pointer move failed: {}",
+                                merr
+                            )));
+                        }
                     }
-                    let btn_str = match button {
-                        2 => "--middle",
-                        3 => "--right",
-                        _ => "--left",
+                    // ydotool 1.x button codes: 0xC0 left, 0xC1 right, 0xC2 middle.
+                    let btn_code = match button {
+                        2 => "0xC2",
+                        3 => "0xC1",
+                        _ => "0xC0",
                     };
-                    let (ok, _, err) = Self::run_cmd("ydotool", &["click", btn_str]).await?;
+                    let (ok, _, err) = Self::run_cmd("ydotool", &["click", btn_code]).await?;
                     if ok {
                         Ok(ToolExecutionResult::success(format!("Clicked button {}", button)))
                     } else {
@@ -203,34 +210,36 @@ impl Tool for DesktopControlTool {
 
                 if tool == "ydotool" {
                     if let (Some(xv), Some(yv)) = (x, y) {
-                        let _ =
+                        let (moved, _, merr) =
                             Self::run_cmd("ydotool", &["mousemove", &format!("{}, {}", xv, yv)])
                                 .await?;
+                        if !moved {
+                            return Ok(ToolExecutionResult::error(format!(
+                                "Pointer move failed: {}",
+                                merr
+                            )));
+                        }
                     }
-                    let (ok, _, _) = Self::run_cmd(
-                        "ydotool",
-                        &["click", "--repeat", "2", &format!("{}", button)],
-                    )
-                    .await?;
-                    if ok {
-                        return Ok(ToolExecutionResult::success(format!(
-                            "Double-clicked button {}",
-                            button
-                        )));
-                    }
-                    // Fallback: two separate clicks
-                    let (ok1, _, _) =
-                        Self::run_cmd("ydotool", &["click", &format!("{}", button)]).await?;
+                    let btn_code = match button {
+                        2 => "0xC2",
+                        3 => "0xC1",
+                        _ => "0xC0",
+                    };
+                    // Two separate clicks: the supported spelling across
+                    // ydotool versions, and both must succeed.
+                    let (ok1, _, err1) = Self::run_cmd("ydotool", &["click", btn_code]).await?;
                     tokio::time::sleep(Duration::from_millis(50)).await;
-                    let (ok2, _, err2) =
-                        Self::run_cmd("ydotool", &["click", &format!("{}", button)]).await?;
+                    let (ok2, _, err2) = Self::run_cmd("ydotool", &["click", btn_code]).await?;
                     if ok1 && ok2 {
                         Ok(ToolExecutionResult::success(format!(
                             "Double-clicked button {}",
                             button
                         )))
                     } else {
-                        Ok(ToolExecutionResult::error(format!("Double-click failed: {}", err2)))
+                        Ok(ToolExecutionResult::error(format!(
+                            "Double-click failed: {} {}",
+                            err1, err2
+                        )))
                     }
                 } else {
                     Ok(ToolExecutionResult::error(
@@ -249,19 +258,36 @@ impl Tool for DesktopControlTool {
 
                 if tool == "ydotool" {
                     if let (Some(xv), Some(yv)) = (x, y) {
-                        let _ =
+                        let (moved, _, merr) =
                             Self::run_cmd("ydotool", &["mousemove", &format!("{}, {}", xv, yv)])
                                 .await?;
+                        if !moved {
+                            return Ok(ToolExecutionResult::error(format!(
+                                "Pointer move failed: {}",
+                                merr
+                            )));
+                        }
                     }
-                    let key = match direction {
-                        "up" => "PageUp",
-                        "down" => "PageDown",
-                        "left" => "Left",
-                        "right" => "Right",
-                        _ => "PageDown",
+                    // Linux evdev key codes: PgUp 104, PgDn 109, Left 105,
+                    // Right 106. ydotool takes press/release pairs.
+                    let code = match direction {
+                        "up" => 104,
+                        "down" => 109,
+                        "left" => 105,
+                        "right" => 106,
+                        _ => 109,
                     };
+                    let press = format!("{code}:1");
+                    let release = format!("{code}:0");
                     for _ in 0..amount {
-                        let _ = Self::run_cmd("ydotool", &["key", key]).await?;
+                        let (ok, _, err) =
+                            Self::run_cmd("ydotool", &["key", &press, &release]).await?;
+                        if !ok {
+                            return Ok(ToolExecutionResult::error(format!(
+                                "Scroll failed: {}",
+                                err
+                            )));
+                        }
                     }
                 } else {
                     let wtype_key = match direction {
@@ -272,7 +298,13 @@ impl Tool for DesktopControlTool {
                         _ => "Page_Down",
                     };
                     for _ in 0..amount {
-                        let _ = Self::run_cmd("wtype", &[wtype_key]).await?;
+                        let (ok, _, err) = Self::run_cmd("wtype", &["-k", wtype_key]).await?;
+                        if !ok {
+                            return Ok(ToolExecutionResult::error(format!(
+                                "Scroll failed: {}",
+                                err
+                            )));
+                        }
                     }
                 }
 
@@ -284,22 +316,68 @@ impl Tool for DesktopControlTool {
                 let to_x = args.get("to_x").and_then(|v| v.as_i64()).unwrap_or(0);
                 let to_y = args.get("to_y").and_then(|v| v.as_i64()).unwrap_or(0);
 
-                if tool == "ydotool" {
-                    let _ = Self::run_cmd(
-                        "ydotool",
-                        &["mousemove", &format!("{}, {}", from_x, from_y)],
-                    )
-                    .await?;
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                    let _ =
-                        Self::run_cmd("ydotool", &["mousemove", &format!("{}, {}", to_x, to_y)])
-                            .await?;
-                    Ok(ToolExecutionResult::success(format!(
-                        "Dragged from ({}, {}) to ({}, {}). Wayland drag is best-effort.",
-                        from_x, from_y, to_x, to_y
-                    )))
+                if tool != "ydotool" {
+                    return Ok(ToolExecutionResult::error(
+                        "wtype does not support drag".to_string(),
+                    ));
+                }
+                let (moved, _, merr) =
+                    Self::run_cmd("ydotool", &["mousemove", &format!("{}, {}", from_x, from_y)])
+                        .await?;
+                if !moved {
+                    return Ok(ToolExecutionResult::error(format!(
+                        "Drag failed before pressing: {}",
+                        merr
+                    )));
+                }
+                let (down, _, derr) = Self::run_cmd("ydotool", &["mousedown", "0xC0"]).await?;
+                if !down {
+                    return Ok(ToolExecutionResult::error(format!(
+                        "Drag failed pressing the button: {}",
+                        derr
+                    )));
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let moved =
+                    Self::run_cmd("ydotool", &["mousemove", &format!("{}, {}", to_x, to_y)]).await;
+                // Release Guard: whatever the move did, the button must come up.
+                let released = Self::run_cmd("ydotool", &["mouseup", "0xC0"]).await;
+                match (moved, released) {
+                    (Ok((true, _, _)), Ok((true, _, _))) => Ok(ToolExecutionResult::success(
+                        format!("Dragged from ({}, {}) to ({}, {})", from_x, from_y, to_x, to_y),
+                    )),
+                    (m, r) => {
+                        let detail = format!("move={:?}, release={:?}", m, r);
+                        Ok(ToolExecutionResult::error(format!(
+                            "Wayland drag did not complete ({detail}); the button release was \
+                             attempted{}",
+                            if matches!(r, Ok((false, _, _))) {
+                                " but failed — a button may still be held"
+                            } else {
+                                ""
+                            }
+                        )))
+                    }
+                }
+            }
+            "move" => {
+                let Some(x) = args.get("x").and_then(|v| v.as_i64()) else {
+                    return Ok(ToolExecutionResult::error("move requires integer x".to_string()));
+                };
+                let Some(y) = args.get("y").and_then(|v| v.as_i64()) else {
+                    return Ok(ToolExecutionResult::error("move requires integer y".to_string()));
+                };
+                if tool != "ydotool" {
+                    return Ok(ToolExecutionResult::error(
+                        "wtype does not support moving the pointer; install ydotool".to_string(),
+                    ));
+                }
+                let (ok, _, err) =
+                    Self::run_cmd("ydotool", &["mousemove", &format!("{}, {}", x, y)]).await?;
+                if ok {
+                    Ok(ToolExecutionResult::success(format!("Moved the pointer to ({}, {})", x, y)))
                 } else {
-                    Ok(ToolExecutionResult::error("wtype does not support drag".to_string()))
+                    Ok(ToolExecutionResult::error(format!("Pointer move failed: {}", err)))
                 }
             }
             "close_window" => {

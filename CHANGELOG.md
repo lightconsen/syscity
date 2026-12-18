@@ -11,6 +11,91 @@ if no section matches, the release falls back to auto-generated notes.
 
 ## [Unreleased]
 
+### Security
+
+- **`allow_apps` boundary holes closed**: PID-only process actions and window
+  actions (whose `title_pattern` is not an owning app) are now unresolved and
+  refused under a non-empty allowlist instead of slipping through.
+- **Sensitive-UI actions refused by default**: a step whose target is flagged
+  by the sensitive-UI scan is refused before dispatch unless the session opts
+  in (`SessionConfig::allow_sensitive_targets` / `ComputerUseLoop::with_sensitive_targets_allowed`).
+  Previously the flag was advisory and only carried on the outcome/prompt.
+- **Script injection fixes**: AppleScript/PowerShell interpolations are escaped
+  through shared helpers (remote macOS typing, macOS desktop/notification
+  scripts, Windows notifications), and Linux log search/inspection pass
+  arguments directly via argv instead of `$SHELL -c`.
+- **Download sanity/atomicity**: ONNX models and auto-downloaded FFmpeg archives
+  reject empty/HTML bodies, write to a temp sibling and rename; truncated
+  writes no longer become accepted cached files.
+- **UTF-8-safe previews**: clipboard/log truncation counts characters rather
+  than slicing bytes (no panic on CJK/emoji boundaries).
+
+### Fixed
+
+- **macOS clicks use CoreGraphics**: left/right/middle single and double
+  clicks are posted with the requested button and click state (previously the
+  AppleScript path only left-clicked; right/middle now work instead of being
+  rejected). X11/Wayland accessibility reads now honor the `app` argument
+  through the AT-SPI registry. Removed explicitly unwired
+  `server_operator`/`LinuxSystemInspector` modules and dead Windows helper
+  functions.
+
+- **Platform follow-ups**: Windows window screenshots read the window rectangle
+  via `GetWindowRect` (no silent full-screen fallback); `macos_screenshot`
+  rejects `window` explicitly, supports `-D display`, and macOS `CloseWindow`
+  locates the window by title instead of treating the title as an app name;
+  Linux firewall `list` refuses unsupported backends instead of parsing
+  `iptables` output; the Linux D-Bus notification listener parses
+  app/icon/summary/body in wire order (and urgency from byte/int32 hints);
+  iOS tools honor the schema `udid` argument and use the platform temp
+  directory; remote SSH and display probes set `kill_on_drop` and launch
+  commands honor the configured timeout.
+- **Run telemetry/lifecycle**: `RunState`/`computer.status` expose last
+  decision first-token/total latency; a loop-started perception hub is
+  detached from the session when the run ends; `RunBudget` repeated-image
+  tracking and `CaptureGuard` cleanup hardened.
+
+- **Vision API coordinate mapping on downscaled captures**: boxes returned for
+  the resized image are mapped using the encoded dimensions, and `pixel_diff`
+  marks undecodable frames as `decode_failed` (unverifiable) instead of 100%
+  changed; the no-vision byte fallback fixes its sample denominator and length
+  handling, and PNG/JPEG dimensions are read from headers when passing through.
+- **Image encoding**: JPEG conversion now composites alpha over white; the
+  screenshot encoder honors its PNG preference for `Local` and treats
+  `SYSCITY_LOCAL_MODE=0`/`false` as unset.
+- **Resume actually continues**: resuming a `MaxSteps` run requires a higher
+  `max_steps` (or a higher config value) and a `Budget` run requires room in
+  the budget; otherwise a clear `RUN_CEILING_REACHED` / `RUN_BUDGET_EXHAUSTED`
+  error is returned instead of a zero-step no-op.
+- **Verification truthfulness**: `Wait` and `Screenshot`/`PointerMove` honor
+  `ActionResult.success`; a truncated wait is no longer `Verified`;
+  `score_evidence` no longer promotes an unverified driver `Confirmed` to
+  `Confirmed`; undecodable frames are `Unverifiable`.
+- **Batch stops on an intermediate `ActionResult::error`**; refusal evidence is
+  carried on `ActionResult` so traces/checkpoints keep rung/effect; `undo_steps`
+  only drops snapshot bookkeeping after rollback succeeds; failed
+  `pointer_move` keeps the hover-probe state.
+- **Streaming pipeline (#375) hardening**: stale-decision discard preserves
+  steers and steers persist across steps; the pre-dispatch tree is stamped
+  with the sequence read *before* the tree read; `PerceptionConfig` threshold
+  and floor govern settle consistently; `event_driven_settle` reports the path
+  actually used; chunk usage read before the early decision return; stale
+  discards are capped; per-step time budget is applied in `run_executor` and
+  covers app-boundary/ladder/safety/reread calls; `StepTiming` is surfaced in
+  the tool result data; `LoopConfig.screenshot_region` is honored.
+- **Platform correctness**: macOS accessibility rows keep 11 columns with
+  sanitized fields (`clean` prevents `|`/newline corruption); Windows UIA
+  reports `children_count`/`truncated` and honors click buttons/scroll axes;
+  macOS rejects unimplemented right/middle buttons instead of sending left;
+  `wait_for` handles all conditions recursively; Wayland implements `move`
+  and refuses/reports scrolling, dragging and clicks honestly; X11 scroll
+  checks command results; headless Linux starts Xvfb through the factory,
+  reports crop dimensions honestly and guards drag release; recorder resets
+  its running flag on failed start, aborts a stuck capture task and bounds
+  encoder finish; `record_stop` only reports a video that exists.
+- **Tests**: contract tests for the allowlist holes, script/UTF-8 helpers,
+  argv-only log search, API resize mapping, decode-failure handling, streaming
+  usage, batch error stop, resume ceilings, and sensitive-target refusal/opt-in.
 ### Added
 
 - **Low-latency streaming computer pipeline** (opt-in, off by default):

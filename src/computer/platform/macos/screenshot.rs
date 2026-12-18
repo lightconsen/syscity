@@ -43,17 +43,27 @@ impl ScreenshotTool {
     /// entirely, which is exactly the defect this replaces.
     fn invocation_arguments(args: &Value, destination: &std::path::Path) -> Vec<String> {
         let region = Self::region_argument(args);
-        Self::capture_arguments(region.as_deref(), destination)
+        let display = args
+            .get("display")
+            .and_then(|v| {
+                v.as_str()
+                    .map(str::to_string)
+                    .or_else(|| v.as_u64().map(|n| n.to_string()))
+            })
+            .filter(|d| !d.trim().is_empty());
+        Self::capture_arguments_with_display(region.as_deref(), display.as_deref(), destination)
     }
 
-    /// The argv `screencapture` is given for one capture.
-    ///
-    /// Split out from the command so the flags can be asserted without a
-    /// display: a machine without screen-recording permission cannot take a
-    /// screenshot to inspect, and a test that silently skips there would prove
-    /// nothing about the flag it is meant to check.
-    fn capture_arguments(region: Option<&str>, destination: &std::path::Path) -> Vec<String> {
+    fn capture_arguments_with_display(
+        region: Option<&str>,
+        display: Option<&str>,
+        destination: &std::path::Path,
+    ) -> Vec<String> {
         let mut args = vec!["-x".to_string(), "-C".to_string()];
+        if let Some(display) = display {
+            args.push("-D".to_string());
+            args.push(display.to_string());
+        }
         if let Some(region) = region {
             // `-R` crops in the display's own coordinate space, which is the
             // space `Rect` is in. Cropping here rather than resizing the full
@@ -101,10 +111,6 @@ impl Tool for ScreenshotTool {
                     "description": "Display number to capture (default: main display)",
                     "default": 1
                 },
-                "window": {
-                    "type": "string",
-                    "description": "Optional window name to capture instead of full screen"
-                },
                 "region": {
                     "type": "object",
                     "description": "Optional region to capture, as {\"x\", \"y\", \"width\", \
@@ -129,6 +135,17 @@ impl Tool for ScreenshotTool {
         args: Value,
         context: &ToolContext,
     ) -> crate::Result<ToolExecutionResult> {
+        if args
+            .get("window")
+            .and_then(|v| v.as_str())
+            .is_some_and(|w| !w.trim().is_empty())
+        {
+            return Ok(ToolExecutionResult::error(
+                "macos_screenshot cannot capture a window by title; omit `window` and pass a \
+                 `region` (or capture the whole screen)"
+                    .to_string(),
+            ));
+        }
         let _t0 = std::time::Instant::now();
 
         // ── Determine output path ───────────────────────────────────────

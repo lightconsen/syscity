@@ -380,7 +380,6 @@ impl Checkpoint {
     pub fn first_failed_step(&self) -> Option<&CompletedStep> {
         self.completed
             .iter()
-            .rev()
             .find(|s| s.verification == StepVerification::Failed)
     }
 

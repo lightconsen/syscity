@@ -458,6 +458,9 @@ impl RemoteControlAdapter {
     /// Build the base SSH command with common flags.
     fn ssh_cmd(&self) -> Command {
         let mut cmd = Command::new("ssh");
+        // A timed-out or cancelled SSH call must not leave a child process
+        // holding the connection (and a remote command) after we stop waiting.
+        cmd.kill_on_drop(true);
 
         // `RemoteProtocol` has one variant, so this destructure cannot fail.
         let RemoteProtocol::Ssh { key_path } = &self.config.protocol;
@@ -951,7 +954,10 @@ public class SCMouse {{
                     "osascript",
                     &[
                         "-e",
-                        &format!("tell application \"System Events\" to keystroke \"{}\"", text),
+                        &format!(
+                            "tell application \"System Events\" to keystroke \"{}\"",
+                            crate::computer::platform::common::apple_script_escape(text)
+                        ),
                     ],
                 )
                 .await?;
@@ -1473,9 +1479,22 @@ impl ComputerAdapter for RemoteControlAdapter {
                 }
                 line.push_str(" >/dev/null 2>&1 </dev/null &");
 
-                let output = self.ssh_cmd().arg(&line).output().await.map_err(|e| {
-                    ComputerError::Other(format!("SSH command failed on {}: {e}", self.config.host))
-                })?;
+                let timeout = self.config.connect_timeout;
+                let output =
+                    match tokio::time::timeout(timeout, self.ssh_cmd().arg(&line).output()).await {
+                        Ok(result) => result.map_err(|e| {
+                            ComputerError::Other(format!(
+                                "SSH command failed on {}: {e}",
+                                self.config.host
+                            ))
+                        })?,
+                        Err(_) => {
+                            return Err(ComputerError::Other(format!(
+                                "SSH launch on {} did not finish within {timeout:?}",
+                                self.config.host
+                            )))
+                        }
+                    };
                 if !output.status.success() {
                     return Err(ComputerError::ToolFailed(format!(
                         "launching '{}' on {} failed: {}",

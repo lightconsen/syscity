@@ -76,18 +76,32 @@ pub fn python_script(max_depth: u32) -> String {
     script_for(
         max_depth,
         r#"
+import os as _os
 active_app = None
-for i in range(desktop.childCount):
-    app = desktop.getChildAtIndex(i)
-    try:
-        if app.getState().contains(pyatspi.STATE_ACTIVE) or app.getState().contains(pyatspi.STATE_FOCUSED):
-            active_app = app
-            break
-    except Exception:
-        pass
-
-if not active_app and desktop.childCount > 0:
-    active_app = desktop.getChildAtIndex(0)
+_target_app = _os.environ.get("SYSCITY_ATSPI_APP", "").strip().lower()
+if _target_app:
+    for i in range(desktop.childCount):
+        app = desktop.getChildAtIndex(i)
+        try:
+            if _target_app in (app.name or "").lower():
+                active_app = app
+                break
+        except Exception:
+            pass
+    if not active_app:
+        print(json.dumps({"error": f"application {_target_app!r} not found in the AT-SPI registry"}), file=sys.stderr)
+        sys.exit(1)
+else:
+    for i in range(desktop.childCount):
+        app = desktop.getChildAtIndex(i)
+        try:
+            if app.getState().contains(pyatspi.STATE_ACTIVE) or app.getState().contains(pyatspi.STATE_FOCUSED):
+                active_app = app
+                break
+        except Exception:
+            pass
+    if not active_app and desktop.childCount > 0:
+        active_app = desktop.getChildAtIndex(0)
 
 if active_app:
     tree = export_element(active_app)
@@ -225,9 +239,19 @@ __ROOTS__
 /// callers say "this screen could not be read" instead of handing back an
 /// empty tree that looks like a desktop with nothing on it.
 pub async fn read(max_depth: u32) -> AtspiRead {
+    read_app(max_depth, None).await
+}
+
+/// Read a named application's tree (partial, case-insensitive name match),
+/// or the active application when `app` is `None`.
+pub async fn read_app(max_depth: u32, app: Option<&str>) -> AtspiRead {
     let script = python_script(max_depth);
-    let output =
-        timeout(READ_TIMEOUT, Command::new("python3").arg("-c").arg(&script).output()).await;
+    let mut command = Command::new("python3");
+    command.arg("-c").arg(&script);
+    if let Some(app) = app.map(str::trim).filter(|a| !a.is_empty()) {
+        command.env("SYSCITY_ATSPI_APP", app);
+    }
+    let output = timeout(READ_TIMEOUT, command.output()).await;
 
     let out = match output {
         Ok(Ok(out)) => out,
@@ -435,5 +459,10 @@ mod tests {
         let script = xwininfo_fallback_script();
         assert!(script.contains("xdotool"), "{script}");
         assert!(script.contains(r#""role": "Window""#), "{script}");
+    }
+    #[test]
+    fn the_script_can_target_a_named_application() {
+        let script = python_script(3);
+        assert!(script.contains("SYSCITY_ATSPI_APP"), "{script}");
     }
 }

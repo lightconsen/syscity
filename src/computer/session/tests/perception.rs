@@ -70,11 +70,11 @@ impl HubPaintingAdapter {
 impl ComputerAdapter for HubPaintingAdapter {
     async fn screenshot(&self, _region: Option<Rect>) -> crate::computer::Result<Screenshot> {
         let frame = if self.painted.load(Ordering::SeqCst) {
-            "BBBB"
+            "after"
         } else {
-            "AAAA"
+            "before"
         };
-        Ok(Screenshot::new(frame.to_string(), 100, 100))
+        Ok(Screenshot::test_frame(frame))
     }
 
     async fn screenshot_fresh(&self, _region: Option<Rect>) -> crate::computer::Result<Screenshot> {
@@ -186,7 +186,7 @@ struct ChangingTreeAdapter {
 #[async_trait::async_trait]
 impl ComputerAdapter for ChangingTreeAdapter {
     async fn screenshot(&self, _region: Option<Rect>) -> crate::computer::Result<Screenshot> {
-        Ok(Screenshot::new("AAAA".to_string(), 100, 100))
+        Ok(Screenshot::test_frame("stable-tree"))
     }
 
     async fn read_ui_tree(&self, _app: Option<&str>) -> crate::computer::Result<Vec<UiElement>> {
@@ -195,9 +195,8 @@ impl ComputerAdapter for ChangingTreeAdapter {
 
     async fn resolve_target(&self, target: &ClickTarget) -> crate::computer::Result<ActionTarget> {
         let n = self.resolves.fetch_add(1, Ordering::SeqCst);
-        let frame = format!("{}frame", n % 9);
-        self.hub
-            .publish_screenshot(Screenshot::new(frame, 100, 100));
+        let frame = if n % 2 == 0 { "before" } else { "after" };
+        self.hub.publish_screenshot(Screenshot::test_frame(frame));
         let mut resolved = password_target();
         if let ClickTarget::Coordinate(point) = target {
             resolved.point = Some(*point);
@@ -230,7 +229,7 @@ impl ComputerAdapter for ChangingTreeAdapter {
 async fn the_safety_gate_refuses_an_action_whose_tree_kept_changing() {
     let hub = Arc::new(PerceptionHub::new(PerceptionConfig::default()));
     // Seed a previous frame so every published frame counts as a change.
-    hub.publish_screenshot(Screenshot::new("seed".to_string(), 100, 100));
+    hub.publish_screenshot(Screenshot::test_frame("seed"));
     let adapter = Arc::new(ChangingTreeAdapter {
         hub: hub.clone(),
         resolves: AtomicUsize::new(0),
@@ -244,6 +243,9 @@ async fn the_safety_gate_refuses_an_action_whose_tree_kept_changing() {
             stable_threshold: 0.5,
             min_window_ms: 0,
         },
+        // This test is about the stale-tree gate, not the sensitive-target
+        // gate; opt in so the step reaches the seq check.
+        allow_sensitive_targets: true,
         ..SessionConfig::default()
     });
     session.attach_perception(hub.clone());
@@ -272,10 +274,11 @@ async fn the_safety_gate_refuses_an_action_whose_tree_kept_changing() {
     );
 }
 
-/// A stable tree still reaches the dispatch, and the sensitive target it names
-/// travels on the outcome.
+/// A stable tree whose target is a sensitive control is refused before
+/// dispatch unless the session explicitly opts in; the flag travels on the
+/// outcome either way.
 #[tokio::test]
-async fn a_stable_sensitive_target_is_flagged_on_the_outcome() {
+async fn a_stable_sensitive_target_is_refused_unless_confirmed() {
     struct StableSensitiveAdapter {
         dispatches: AtomicUsize,
     }
@@ -283,7 +286,7 @@ async fn a_stable_sensitive_target_is_flagged_on_the_outcome() {
     #[async_trait::async_trait]
     impl ComputerAdapter for StableSensitiveAdapter {
         async fn screenshot(&self, _region: Option<Rect>) -> crate::computer::Result<Screenshot> {
-            Ok(Screenshot::new("AAAA".to_string(), 100, 100))
+            Ok(Screenshot::test_frame("stable-sensitive"))
         }
 
         async fn read_ui_tree(
@@ -352,8 +355,100 @@ async fn a_stable_sensitive_target_is_flagged_on_the_outcome() {
 
     assert!(outcome.sensitive_target, "clicking the password field is flagged");
     assert!(!outcome.sensitive_before.is_empty());
+    assert_eq!(
+        adapter.dispatches.load(Ordering::SeqCst),
+        0,
+        "a sensitive target is refused without explicit confirmation"
+    );
+    assert_eq!(
+        outcome.evidence.as_ref().map(|e| e.effect),
+        Some(crate::computer::ActionEffect::Refused)
+    );
+    assert!(outcome.result.message.contains("sensitive"), "{}", outcome.result.message);
+}
+
+/// With an explicit confirmation opt-in the same step dispatches, and the
+/// sensitive flag still travels on the outcome.
+#[tokio::test]
+async fn a_confirmed_sensitive_target_is_dispatched() {
+    struct StableSensitiveAdapter {
+        dispatches: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl ComputerAdapter for StableSensitiveAdapter {
+        async fn screenshot(&self, _region: Option<Rect>) -> crate::computer::Result<Screenshot> {
+            Ok(Screenshot::test_frame("stable-sensitive-confirmed"))
+        }
+
+        async fn read_ui_tree(
+            &self,
+            _app: Option<&str>,
+        ) -> crate::computer::Result<Vec<UiElement>> {
+            Ok(password_tree())
+        }
+
+        async fn resolve_target(
+            &self,
+            target: &ClickTarget,
+        ) -> crate::computer::Result<ActionTarget> {
+            let mut resolved = password_target();
+            if let ClickTarget::Coordinate(point) = target {
+                resolved.point = Some(*point);
+            }
+            Ok(resolved)
+        }
+
+        async fn execute(&self, _action: DesktopAction) -> crate::computer::Result<ActionResult> {
+            self.dispatches.fetch_add(1, Ordering::SeqCst);
+            Ok(ActionResult::success("clicked"))
+        }
+
+        async fn wait_for(
+            &self,
+            _condition: WaitCondition,
+            _timeout: Duration,
+        ) -> crate::computer::Result<bool> {
+            Ok(true)
+        }
+
+        async fn display_geometry(
+            &self,
+        ) -> crate::computer::Result<crate::computer::DisplayGeometry> {
+            Ok(crate::computer::DisplayGeometry::new(vec![crate::computer::DisplayInfo::new(
+                0, 0, 100, 100,
+            )
+            .primary()]))
+        }
+    }
+
+    let adapter = Arc::new(StableSensitiveAdapter {
+        dispatches: AtomicUsize::new(0),
+    });
+    let session = ComputerSession::new(adapter.clone()).with_config(SessionConfig {
+        settle: SettleConfig {
+            initial_delay_ms: 0,
+            poll_interval_ms: 5,
+            max_rounds: 2,
+            stable_threshold: 0.5,
+            min_window_ms: 0,
+        },
+        verify: false,
+        allow_sensitive_targets: true,
+        ..SessionConfig::default()
+    });
+
+    let outcome = session
+        .execute(DesktopAction::Click {
+            target: ClickTarget::ElementId("pw".to_string()),
+            button: MouseButton::Left,
+        })
+        .await
+        .expect("an outcome");
+
+    assert!(outcome.sensitive_target);
     assert!(
         adapter.dispatches.load(Ordering::SeqCst) > 0,
-        "a stable tree is still dispatched"
+        "an explicitly confirmed sensitive target is dispatched"
     );
 }

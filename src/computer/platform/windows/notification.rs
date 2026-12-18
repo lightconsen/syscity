@@ -73,15 +73,15 @@ impl NotificationTool {
             Add-Type -AssemblyName System.Windows.Forms
             $icon = New-Object System.Windows.Forms.NotifyIcon
             $icon.Icon = [System.Drawing.SystemIcons]::Information
-            $icon.BalloonTipTitle = "{}"
-            $icon.BalloonTipText = "{}"
+            $icon.BalloonTipTitle = {}
+            $icon.BalloonTipText = {}
             $icon.Visible = $true
             $icon.ShowBalloonTip(5000)
             Start-Sleep -Milliseconds 200
             $icon.Dispose()
             "#,
-            title.replace('"', "`\""),
-            message.replace('"', "`\""),
+            crate::computer::platform::common::powershell_literal(title),
+            crate::computer::platform::common::powershell_literal(message),
         );
 
         match Self::run_cmd("powershell", &["-NoProfile", "-Command", &ps_script], 15).await {

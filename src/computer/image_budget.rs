@@ -138,10 +138,21 @@ mod inner {
                 .write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
                 .map_err(|e| crate::error::SyscityError::Internal(format!("encode png: {e}")))?;
         } else {
-            // JPEG has no alpha channel. Flattening onto white rather than
-            // letting the encoder guess keeps a transparent window's text
-            // readable.
-            let rgb = out_img.to_rgb8();
+            // JPEG has no alpha channel. Composite transparent pixels over
+            // white rather than simply dropping alpha, which would turn a
+            // transparent window or overlay black and hide its text.
+            let rgba = out_img.to_rgba8();
+            let mut rgb = image::RgbImage::new(rgba.width(), rgba.height());
+            for (x, y, px) in rgba.enumerate_pixels() {
+                let a = u32::from(px[3]);
+                let over_white =
+                    |c: u8| -> u8 { ((u32::from(c) * a + 255 * (255 - a)) / 255) as u8 };
+                rgb.put_pixel(
+                    x,
+                    y,
+                    image::Rgb([over_white(px[0]), over_white(px[1]), over_white(px[2])]),
+                );
+            }
             let mut cursor = std::io::Cursor::new(&mut buf);
             let mut encoder =
                 image::codecs::jpeg::JpegEncoder::new_with_quality(&mut cursor, limit.jpeg_quality);
@@ -193,14 +204,70 @@ pub fn encode_or_passthrough(png: &[u8], limit: &ImageLimit) -> crate::Result<En
     {
         use base64::Engine;
         let _ = limit;
+        let (width, height) = image_dimensions(png);
         Ok(EncodedImage {
             base64: base64::engine::general_purpose::STANDARD.encode(png),
-            width: 0,
-            height: 0,
+            width,
+            height,
             mime: "image/png",
             resized: false,
         })
     }
+}
+
+/// Read pixel dimensions from the header of a PNG or JPEG without decoding
+/// the image. Without the `vision` feature the bytes pass through untouched,
+/// but the driver still needs to know the image's size to state (or omit) a
+/// pixel-to-point scale; reporting 0×0 made it print a nonsensical scale.
+/// Unknown formats return (0, 0), which callers treat as "dimensions unknown".
+#[cfg(not(feature = "vision"))]
+fn image_dimensions(bytes: &[u8]) -> (u32, u32) {
+    const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+    if bytes.len() >= 24 && bytes.starts_with(&PNG_SIGNATURE) {
+        let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+        let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+        return (width, height);
+    }
+    // JPEG: walk marker segments until a start-of-frame marker.
+    if bytes.len() >= 4 && bytes[0] == 0xff && bytes[1] == 0xd8 {
+        let mut i = 2usize;
+        while i + 3 < bytes.len() {
+            if bytes[i] != 0xff {
+                break;
+            }
+            let marker = bytes[i + 1];
+            if marker == 0xd8 || marker == 0xd9 || (0xd0..=0xd7).contains(&marker) {
+                i += 2;
+                continue;
+            }
+            let seg_len = usize::from(u16::from_be_bytes([bytes[i + 2], bytes[i + 3]]));
+            if seg_len < 2 || i + 2 + seg_len > bytes.len() {
+                break;
+            }
+            let is_sof = matches!(
+                marker,
+                0xc0 | 0xc1
+                    | 0xc2
+                    | 0xc3
+                    | 0xc5
+                    | 0xc6
+                    | 0xc7
+                    | 0xc9
+                    | 0xca
+                    | 0xcb
+                    | 0xcd
+                    | 0xce
+                    | 0xcf
+            );
+            if is_sof && seg_len >= 7 && i + 9 < bytes.len() {
+                let height = u32::from(u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]));
+                let width = u32::from(u16::from_be_bytes([bytes[i + 7], bytes[i + 8]]));
+                return (width, height);
+            }
+            i += 2 + seg_len;
+        }
+    }
+    (0, 0)
 }
 
 #[cfg(test)]

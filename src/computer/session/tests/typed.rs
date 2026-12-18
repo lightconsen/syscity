@@ -525,6 +525,7 @@ fn change_in(regions: Vec<Rect>, truncated: bool) -> crate::computer::vision::Pi
         change_percentage: 1.0,
         changed_regions: regions,
         regions_truncated: truncated,
+        decode_failed: false,
     }
 }
 

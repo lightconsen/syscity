@@ -134,7 +134,7 @@ pub(crate) async fn handle_computer_runs(req: &WsRequest, state: &Arc<GatewaySta
 
 /// `computer.resume` — continue an interrupted run from step N+1.
 ///
-/// Params: `{ "run_id": "...", "confirm_sensitive": false }`.
+/// Params: `{ "run_id": "...", "confirm_sensitive": false, "max_steps": 60? }`.
 ///
 /// Resuming is a decision, not a repair: the file says what the run had done,
 /// and this method starts a *new* loop that carries that history, continues the
@@ -204,6 +204,54 @@ pub(crate) async fn handle_computer_resume(
                  `confirm_sensitive: true` to continue it"
             ),
         );
+    }
+
+    let mut checkpoint = checkpoint;
+    // A run stopped by a ceiling must actually be given more room; restoring
+    // the same exhausted ceiling and counters made resume report success and
+    // immediately stop again with zero steps taken.
+    if checkpoint.stop_reason == Some(crate::computer::run_budget::StopReason::MaxSteps) {
+        let requested = params.max_steps.or_else(|| {
+            (config.computer.max_steps > checkpoint.max_steps).then_some(config.computer.max_steps)
+        });
+        match requested {
+            Some(max_steps) if max_steps > checkpoint.max_steps => {
+                checkpoint.max_steps = max_steps;
+            }
+            _ => {
+                return WsResponse::err(
+                    &req.id,
+                    "RUN_CEILING_REACHED",
+                    format!(
+                        "Run {run_id} stopped at its step ceiling ({}); resending would stop \
+                         immediately without taking a step. Pass `max_steps` greater than {} \
+                         (or raise [computer] max_steps) to continue",
+                        checkpoint.max_steps, checkpoint.max_steps
+                    ),
+                );
+            }
+        }
+    } else if let Some(max_steps) = params.max_steps {
+        if max_steps > checkpoint.max_steps {
+            checkpoint.max_steps = max_steps;
+        }
+    }
+    if checkpoint.stop_reason == Some(crate::computer::run_budget::StopReason::Budget) {
+        let budget = &config.computer.budget;
+        if checkpoint.model_calls >= budget.max_calls_per_run
+            || checkpoint.images_attached >= budget.max_images_per_run
+        {
+            return WsResponse::err(
+                &req.id,
+                "RUN_BUDGET_EXHAUSTED",
+                format!(
+                    "Run {run_id} stopped at its budget ceiling ({} calls, {} images); \
+                     resending would stop immediately. Raise [computer.budget] \
+                     (max_calls_per_run / max_images_per_run) to continue",
+                    checkpoint.model_calls, checkpoint.images_attached
+                ),
+            );
+        }
     }
 
     let started_from = checkpoint.next_step();
@@ -1037,7 +1085,23 @@ pub(crate) async fn handle_computer_record_stop(
     // Taken before the recording stops: the capture's own task notices the end
     // of the session and closes the file, and reading this afterwards would be
     // a race with a `record_start` that follows hard on this one.
-    let video_path = state.tools.computer_recording_video.write().await.take();
+    let mut video_path = state.tools.computer_recording_video.write().await.take();
+    // The capture task can fail to open ffmpeg or time out before its first
+    // frame. `start_capture` already returned a path by then; do not report a
+    // file that does not exist (or is empty) as `video_ready`.
+    if let Some(path) = &video_path {
+        let usable = tokio::fs::metadata(path)
+            .await
+            .map(|m| m.len() > 0)
+            .unwrap_or(false);
+        if !usable {
+            tracing::warn!(
+                "[computer.record_stop] no video file was produced at {}; reporting no video",
+                path.display()
+            );
+            video_path = None;
+        }
+    }
     let mut workflow = match state.tools.computer_recording.stop(Some(name.clone())) {
         Ok(workflow) => workflow,
         Err(workflow::RecordingError::NotRecording) => {
@@ -1738,6 +1802,11 @@ struct ResumeParams {
     /// control: the resume is a second consent for those steps.
     #[serde(default)]
     confirm_sensitive: bool,
+    /// New step ceiling for a run that stopped at its step limit. Must be
+    /// greater than the checkpoint's previous ceiling; omitted, the current
+    /// `[computer] max_steps` is used if it is higher.
+    #[serde(default)]
+    max_steps: Option<usize>,
 }
 
 #[derive(serde::Deserialize)]
@@ -2054,6 +2123,66 @@ mod tests {
         assert!(err.message.contains("sensitive"), "{}", err.message);
         // Nothing started.
         assert_eq!(state.tools.computer_runs.live_count().await, 0);
+    }
+
+    /// Resuming a run stopped at its step ceiling must raise the ceiling; a
+    /// bare resume used to report success and then stop with zero steps.
+    #[tokio::test]
+    async fn resuming_at_the_step_ceiling_requires_more_room() {
+        use crate::computer::run_budget::StopReason;
+
+        let state = Arc::new(make_test_state(GatewayConfig::default()).await);
+        let mut cp = save_checkpoint(&state, "r-maxsteps", false).await;
+        cp.stop_reason = Some(StopReason::MaxSteps);
+        crate::computer::run_store::RunStore::for_paths(&state.paths)
+            .save(&cp)
+            .await
+            .expect("save");
+
+        let denied = handle_computer_resume(
+            &req("computer.resume", serde_json::json!({"run_id": "r-maxsteps"})),
+            &state,
+        )
+        .await;
+        assert!(!denied.ok, "{denied:?}");
+        assert_eq!(denied.error.unwrap().code, "RUN_CEILING_REACHED");
+
+        // With an explicit higher ceiling the resume passes the ceiling check
+        // and reaches the next real refusal (no adapter in this test state).
+        let allowed = handle_computer_resume(
+            &req(
+                "computer.resume",
+                serde_json::json!({"run_id": "r-maxsteps", "max_steps": cp.max_steps + 5}),
+            ),
+            &state,
+        )
+        .await;
+        assert!(!allowed.ok);
+        assert_eq!(allowed.error.unwrap().code, "COMPUTER_UNAVAILABLE");
+    }
+
+    /// A run stopped at its budget ceiling likewise needs a raised budget
+    /// rather than a silent no-op resume.
+    #[tokio::test]
+    async fn resuming_at_the_budget_ceiling_requires_more_budget() {
+        use crate::computer::run_budget::StopReason;
+
+        let state = Arc::new(make_test_state(GatewayConfig::default()).await);
+        let mut cp = save_checkpoint(&state, "r-budget", false).await;
+        cp.stop_reason = Some(StopReason::Budget);
+        cp.model_calls = state.config.read().await.computer.budget.max_calls_per_run;
+        crate::computer::run_store::RunStore::for_paths(&state.paths)
+            .save(&cp)
+            .await
+            .expect("save");
+
+        let resp = handle_computer_resume(
+            &req("computer.resume", serde_json::json!({"run_id": "r-budget"})),
+            &state,
+        )
+        .await;
+        assert!(!resp.ok);
+        assert_eq!(resp.error.unwrap().code, "RUN_BUDGET_EXHAUSTED");
     }
 
     /// A concluded run is not resumable, and says so rather than silently

@@ -193,18 +193,27 @@ impl Tool for IdeviceScreenshotTool {
 
     async fn execute(
         &self,
-        _args: Value,
+        args: Value,
         _context: &ToolContext,
     ) -> crate::Result<ToolExecutionResult> {
-        let tmp_file = format!("/tmp/syscity_ios_screenshot_{}.tiff", uuid::Uuid::new_v4());
+        let tmp_file = std::env::temp_dir()
+            .join(format!("syscity_ios_screenshot_{}.tiff", uuid::Uuid::new_v4()))
+            .to_string_lossy()
+            .to_string();
 
-        let mut cmd_args = vec!["--output", &tmp_file];
-        if let Some(u) = &self.udid {
-            cmd_args.push("--udid");
-            cmd_args.push(u);
+        let udid = args
+            .get("udid")
+            .and_then(|v| v.as_str())
+            .filter(|v| !v.is_empty())
+            .or(self.udid.as_deref());
+        let mut cmd_args: Vec<String> = vec!["--output".to_string(), tmp_file.clone()];
+        if let Some(u) = udid {
+            cmd_args.push("--udid".to_string());
+            cmd_args.push(u.to_string());
         }
+        let argv: Vec<&str> = cmd_args.iter().map(String::as_str).collect();
 
-        let (status, _, stderr) = run_cmd("idevicescreenshot", &cmd_args).await.map_err(|e| {
+        let (status, _, stderr) = run_cmd("idevicescreenshot", &argv).await.map_err(|e| {
             crate::error::SyscityError::ExternalService {
                 source: "idevicescreenshot failed".to_string(),
                 cause: Some(Box::new(e)),
@@ -328,10 +337,15 @@ impl Tool for IdeviceInstallerTool {
     ) -> crate::Result<ToolExecutionResult> {
         let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("");
 
+        let udid = args
+            .get("udid")
+            .and_then(|v| v.as_str())
+            .filter(|v| !v.is_empty())
+            .or(self.udid.as_deref());
         let mut cmd_args: Vec<String> = Vec::new();
-        if let Some(u) = &self.udid {
+        if let Some(u) = udid {
             cmd_args.push("--udid".to_string());
-            cmd_args.push(u.clone());
+            cmd_args.push(u.to_string());
         }
 
         match action {
