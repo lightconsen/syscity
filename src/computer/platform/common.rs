@@ -535,7 +535,8 @@ pub(crate) async fn process_exited(name: &str) -> bool {
     }
 }
 
-/// Whether two fresh captures agree within `max_pixel_diff` byte samples.
+/// Whether two fresh captures agree within `max_pixel_diff` percentage points
+/// of changed 32×32 blocks (0–100), using the shared `pixel_diff`.
 ///
 /// Shared by all adapters for `WaitCondition::ScreenshotStable`, which used to
 /// be unimplemented and always time out.
@@ -550,8 +551,8 @@ pub(crate) async fn screenshot_is_stable<A: crate::computer::ComputerAdapter + ?
     let Ok(second) = adapter.screenshot_fresh(None).await else {
         return false;
     };
-    let diff = crate::computer::verification::compute_screenshot_diff(&first, &second);
-    diff != u32::MAX && diff <= max_pixel_diff
+    let diff = crate::computer::vision::pixel_diff(&first, &second);
+    !diff.decode_failed && diff.change_percentage <= max_pixel_diff as f32
 }
 
 #[cfg(test)]

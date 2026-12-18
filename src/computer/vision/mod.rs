@@ -13,23 +13,6 @@
 
 use crate::computer::types::Rect;
 
-/// A block of detected text with its location and confidence.
-#[derive(Debug, Clone, PartialEq)]
-pub struct TextBlock {
-    pub text: String,
-    pub confidence: f32,
-    pub bounds: Rect,
-}
-
-/// A UI element detected visually (as opposed to via accessibility API).
-#[derive(Debug, Clone, PartialEq)]
-pub struct DetectedElement {
-    pub role: String, // "button", "text_field", "checkbox", "icon", etc.
-    pub label: Option<String>,
-    pub bounds: Rect,
-    pub confidence: f32,
-}
-
 pub mod look;
 pub mod model_download;
 #[cfg(feature = "vision")]
@@ -37,7 +20,6 @@ pub mod ocr_file;
 #[cfg(feature = "vision")]
 pub mod ocr_rapid;
 pub mod resolver;
-pub mod screen_state;
 #[cfg(feature = "vision")]
 pub mod ui_onnx;
 
@@ -109,7 +91,8 @@ pub use model_download::{resolve_or_download_vision_models, VisionModelPaths};
 pub use preprocess::{
     crop_clamped, decode_screenshot, image_to_nchw_tensor, normalize_image, resize_with_pad,
 };
-pub use screen_state::{
+pub use syscity_computer::screen_state::{
     action_changes_geometry, is_screen_mutating_action, off_target_note, pixel_diff, tree_diff,
-    PixelDiffResult, ScreenDiff, ScreenState, TextBlockSer, TreeDiffResult,
+    DetectedElement, PixelDiffResult, ScreenDiff, ScreenState, TextBlock, TextBlockSer,
+    TreeDiffResult,
 };

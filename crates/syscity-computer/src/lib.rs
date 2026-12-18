@@ -21,6 +21,7 @@ pub mod budget;
 pub mod display;
 pub mod element_index;
 pub mod screen_recorder;
+pub mod screen_state;
 pub mod screenshot_encoder;
 pub mod sensitive_ui;
 pub mod tree_budget;

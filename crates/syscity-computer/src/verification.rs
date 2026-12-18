@@ -19,11 +19,13 @@ pub enum VerificationCriteria {
     /// label).
     UiTreeContains { role: String, label: Option<String> },
     /// Screenshot must differ from the baseline by **more** than
-    /// `max_pixel_diff` — something visible has to have changed. A baseline is
-    /// captured automatically before the action.
+    /// `max_pixel_diff` percentage points of changed 32×32 blocks (0–100).
+    /// Uses the same block-level `pixel_diff` as session verification and
+    /// settling; a baseline is captured automatically before the action.
     ScreenshotChanged { max_pixel_diff: u32 },
-    /// Screenshot must be stable (two consecutive screenshots differ by no more
-    /// than `max_pixel_diff`). Useful after waiting for animations to finish.
+    /// Screenshot must be stable: two consecutive screenshots differ by no
+    /// more than `max_pixel_diff` percentage points of changed blocks (0–100).
+    /// Useful after waiting for animations to finish.
     ScreenshotStable { max_pixel_diff: u32, poll_ms: u64 },
     /// A process with the given name must be running.
     ProcessRunning { name: String },
@@ -61,12 +63,17 @@ impl Default for VerificationConfig {
     }
 }
 
-/// Whether a screenshot difference satisfies `ScreenshotChanged`.
+/// Whether a pixel-change percentage satisfies `ScreenshotChanged`.
 ///
 /// The direction is the whole content of the check: a criterion named for
 /// change is satisfied by a difference *larger* than the threshold.
-fn changed_beyond(diff: u32, max_pixel_diff: u32) -> bool {
-    diff > max_pixel_diff
+fn changed_beyond(diff_percent: f32, max_pixel_diff: u32) -> bool {
+    diff_percent > max_pixel_diff as f32
+}
+
+/// Whether two screenshots are stable under the percentage threshold.
+fn stable_within(diff_percent: f32, max_pixel_diff: u32) -> bool {
+    diff_percent <= max_pixel_diff as f32
 }
 
 /// Execute actions and verify their outcomes.
@@ -106,15 +113,21 @@ impl VerificationEngine {
                     ComputerError::Other("No baseline screenshot for diff verification".to_string())
                 })?;
                 let after = self.adapter.screenshot(None).await?;
-                let diff = compute_screenshot_diff(before, &after);
-                Ok(changed_beyond(diff, *max_pixel_diff))
+                let diff = crate::screen_state::pixel_diff(before, &after);
+                if diff.decode_failed {
+                    return Ok(false);
+                }
+                Ok(changed_beyond(diff.change_percentage, *max_pixel_diff))
             }
             VerificationCriteria::ScreenshotStable { max_pixel_diff, poll_ms } => {
                 let first = self.adapter.screenshot(None).await?;
                 tokio::time::sleep(Duration::from_millis(*poll_ms)).await;
                 let second = self.adapter.screenshot(None).await?;
-                let diff = compute_screenshot_diff(&first, &second);
-                Ok(diff <= *max_pixel_diff)
+                let diff = crate::screen_state::pixel_diff(&first, &second);
+                if diff.decode_failed {
+                    return Ok(false);
+                }
+                Ok(stable_within(diff.change_percentage, *max_pixel_diff))
             }
             VerificationCriteria::ProcessRunning { name } => {
                 self.adapter
@@ -154,37 +167,6 @@ impl VerificationEngine {
     }
 }
 
-/// Compute a difference metric between two screenshots.
-///
-/// Returns 0 for identical images. Otherwise counts differing bytes
-/// between the decoded PNG data. A future enhancement could decode the
-/// PNGs and count per-pixel differences using the `image` crate.
-pub fn compute_screenshot_diff(a: &Screenshot, b: &Screenshot) -> u32 {
-    if a.base64 == b.base64 {
-        return 0;
-    }
-
-    let Ok(a_bytes) = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &a.base64)
-    else {
-        return u32::MAX;
-    };
-    let Ok(b_bytes) = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &b.base64)
-    else {
-        return u32::MAX;
-    };
-
-    let min_len = a_bytes.len().min(b_bytes.len());
-    let mut diff = 0u32;
-    for i in 0..min_len {
-        if a_bytes[i] != b_bytes[i] {
-            diff += 1;
-        }
-    }
-    // Length difference also counts as differences
-    diff += (a_bytes.len().max(b_bytes.len()) - min_len) as u32;
-    diff
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -198,14 +180,16 @@ mod tests {
     /// screen that had not moved.
     #[test]
     fn screenshot_changed_means_changed() {
-        assert!(changed_beyond(1, 0));
-        assert!(changed_beyond(4_000, 100));
-        assert!(changed_beyond(101, 100));
+        assert!(changed_beyond(1.0, 0));
+        assert!(changed_beyond(50.0, 10));
+        assert!(changed_beyond(11.0, 10));
+        assert!(stable_within(10.0, 10));
+        assert!(!stable_within(11.0, 10));
 
         // Unchanged is the case that used to pass.
-        assert!(!changed_beyond(0, 0));
+        assert!(!changed_beyond(0.0, 0));
         // At the threshold is not beyond it.
-        assert!(!changed_beyond(100, 100));
+        assert!(!changed_beyond(100.0, 100));
     }
 
     #[test]
@@ -218,16 +202,18 @@ mod tests {
     #[test]
     fn test_screenshot_diff_identical() {
         let ss = Screenshot::new("aGVsbG8=".to_string(), 100, 100);
-        assert_eq!(compute_screenshot_diff(&ss, &ss), 0);
+        assert_eq!(crate::screen_state::pixel_diff(&ss, &ss).change_percentage, 0.0);
     }
 
     #[test]
-    fn test_screenshot_diff_different() {
-        let a = Screenshot::new("aGVsbG8=".to_string(), 100, 100);
-        let b = Screenshot::new("d29ybGQ=".to_string(), 100, 100);
-        // "hello" vs "world" — decoded bytes differ
-        assert!(compute_screenshot_diff(&a, &b) > 0);
-        assert!(compute_screenshot_diff(&a, &b) < u32::MAX);
+    fn test_screenshot_diff_reports_changed_blocks() {
+        // Valid PNG frames from the shared test helper; distinct tags differ
+        // in 32×32 blocks using the same pixel_diff as session verification.
+        let a = Screenshot::test_frame("before");
+        let b = Screenshot::test_frame("after");
+        let diff = crate::screen_state::pixel_diff(&a, &b);
+        assert!(!diff.decode_failed);
+        assert!(diff.change_percentage > 0.0);
     }
 
     #[test]

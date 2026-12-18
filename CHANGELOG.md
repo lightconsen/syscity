@@ -47,6 +47,14 @@ if no section matches, the release falls back to auto-generated notes.
 
 ### Fixed
 
+- **Unified screenshot verification diff semantics**: `VerificationEngine`
+  (`ScreenshotChanged`/`ScreenshotStable`) and `WaitCondition::ScreenshotStable`
+  now use the shared block-level `pixel_diff` with `max_pixel_diff` as a
+  percentage of changed 32×32 blocks (0–100); decode failures establish
+  nothing instead of reporting change. Byte-level `compute_screenshot_diff` is
+  removed, and `screen_state.rs` moved into `syscity-computer` (re-exported
+  from `syscity::computer::vision`).
+
 - **Downloaded FFmpeg executable magic**: archive extraction now verifies
   ELF/Mach-O/PE header bytes before installing/running the binary; new test.
 

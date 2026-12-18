@@ -216,8 +216,8 @@ Note: Tool names starting with "device_" are device capabilities registered by c
 Available verification types:
 - { "success": {} }
 - { "ui_tree_contains": { "role": "button", "label": "OK" } }
-- { "screenshot_changed": { "max_pixel_diff": 1000 } }
-- { "screenshot_stable": { "max_pixel_diff": 100, "poll_ms": 500 } }
+- { "screenshot_changed": { "max_pixel_diff": 1 } }
+- { "screenshot_stable": { "max_pixel_diff": 0, "poll_ms": 500 } }
 - { "process_running": { "name": "Chrome" } }
 - { "window_title_contains": { "pattern": "Settings" } }
 - { "file_exists": { "path": "/tmp/result.txt" } }

@@ -12,9 +12,25 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::TextBlock;
-use crate::computer::types::{Rect, UiElement};
-use crate::computer::{ComputerAdapter, DesktopAction, Result, Screenshot};
+use crate::types::{Rect, UiElement};
+use crate::{ComputerAdapter, DesktopAction, Result, Screenshot};
+
+/// A block of detected text with its location and confidence.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TextBlock {
+    pub text: String,
+    pub confidence: f32,
+    pub bounds: Rect,
+}
+
+/// A UI element detected visually (as opposed to via accessibility API).
+#[derive(Debug, Clone, PartialEq)]
+pub struct DetectedElement {
+    pub role: String, // "button", "text_field", "checkbox", "icon", etc.
+    pub label: Option<String>,
+    pub bounds: Rect,
+    pub confidence: f32,
+}
 
 /// Whether the action's whole intended effect *is* a bounds change.
 ///
@@ -124,23 +140,6 @@ impl ScreenState {
             ocr_text: String::new(),
             ocr_regions: Vec::new(),
         })
-    }
-
-    /// Full capture: screenshot + UI tree + OCR text.
-    #[cfg(feature = "vision")]
-    pub async fn capture(
-        adapter: &dyn ComputerAdapter,
-        ocr: &mut super::ocr_rapid::RapidOcr,
-    ) -> Result<Self> {
-        let mut state = Self::capture_light(adapter).await?;
-        let blocks = ocr.detect_text(&state.screenshot).await.unwrap_or_default();
-        state.ocr_text = blocks
-            .iter()
-            .map(|b| b.text.as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
-        state.ocr_regions = blocks.iter().map(TextBlockSer::from).collect();
-        Ok(state)
     }
 
     /// Compare this snapshot (before) with another (after).
@@ -301,7 +300,7 @@ impl ScreenDiff {
     /// rather than report a failure it cannot substantiate.
     ///
     /// [`evidences_action`]: ScreenDiff::evidences_action
-    /// [`CoordinateSpace::screen_rect_to_image`]: crate::computer::display::CoordinateSpace::screen_rect_to_image
+    /// [`CoordinateSpace::screen_rect_to_image`]: crate::display::CoordinateSpace::screen_rect_to_image
     pub fn evidences_effect_at(&self, target: Rect) -> Option<bool> {
         if self.pixel.changed_regions.is_empty() {
             return None;
@@ -409,7 +408,7 @@ impl ScreenDiff {
     /// cannot keep the whole diff — a [`StepRecord`] carries this one box so a
     /// later prompt can still say where a step went wrong.
     ///
-    /// [`StepRecord`]: crate::computer::use_loop::StepRecord
+    /// `StepRecord` (in the syscity run layer)
     pub fn aim_missed(&self) -> Option<Rect> {
         if !self.changed_elsewhere() {
             return None;
@@ -421,7 +420,7 @@ impl ScreenDiff {
 /// The sentence that says a step's visible change happened away from its aim.
 ///
 /// Free-standing because the fact has two carriers: the diff, while a step is
-/// still being reported, and the [`StepRecord`](crate::computer::use_loop::StepRecord),
+/// still being reported, and the `StepRecord`,
 /// which outlives it and is all a later prompt has. Both must word it the same
 /// way — a run that said "elsewhere" in one place and something vaguer in the
 /// other would leave the model to work out which of its steps missed.
@@ -904,7 +903,7 @@ fn collapse_repeats(list: &mut Vec<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::computer::types::Rect;
+    use crate::types::Rect;
 
     fn el(role: &str, label: Option<&str>, children: Vec<UiElement>) -> UiElement {
         UiElement {
@@ -913,8 +912,8 @@ mod tests {
             label: label.map(String::from),
             value: None,
             bounds: Some(Rect::new(0, 0, 100, 30)),
-            enabled: crate::computer::Tri::Known(true),
-            focused: crate::computer::Tri::Unknown,
+            enabled: crate::Tri::Known(true),
+            focused: crate::Tri::Unknown,
             actions: None,
             children,
             children_count: None,
@@ -963,7 +962,7 @@ mod tests {
     #[test]
     fn tree_diff_detects_enabled_change() {
         let mut before_btn = el("button", Some("OK"), vec![]);
-        before_btn.enabled = crate::computer::Tri::Known(false);
+        before_btn.enabled = crate::Tri::Known(false);
         let before = vec![el("window", Some("App"), vec![before_btn])];
         let after = vec![el(
             "window",
@@ -982,9 +981,9 @@ mod tests {
         // pixel diff's threshold — so this verdict is the only thing that
         // stops the ladder from escalating and typing into a focused field.
         let mut before_seg = el("spin button", Some("month"), vec![]);
-        before_seg.focused = crate::computer::Tri::Known(false);
+        before_seg.focused = crate::Tri::Known(false);
         let mut after_seg = el("spin button", Some("month"), vec![]);
-        after_seg.focused = crate::computer::Tri::Known(true);
+        after_seg.focused = crate::Tri::Known(true);
         let before = vec![el("window", Some("App"), vec![before_seg])];
         let after = vec![el("window", Some("App"), vec![after_seg])];
         let diff = tree_diff(&before, &after);
@@ -999,11 +998,11 @@ mod tests {
         // transition, and a one-sided read is not evidence of a move.
         let before = vec![el("button", Some("OK"), vec![])];
         let mut after = vec![el("button", Some("OK"), vec![])];
-        after[0].focused = crate::computer::Tri::Known(true);
+        after[0].focused = crate::Tri::Known(true);
         assert!(!tree_diff(&before, &after).has_changes());
         assert!(!tree_diff(&after, &before).has_changes());
         let mut absent = vec![el("button", Some("OK"), vec![])];
-        absent[0].focused = crate::computer::Tri::Absent;
+        absent[0].focused = crate::Tri::Absent;
         assert!(!tree_diff(&before, &absent).has_changes());
     }
 
@@ -1014,17 +1013,17 @@ mod tests {
     #[test]
     fn a_window_losing_activation_is_not_a_working_action() {
         let mut before_win = el("window", Some("App"), vec![]);
-        before_win.focused = crate::computer::Tri::Known(true);
+        before_win.focused = crate::Tri::Known(true);
         let mut after_win = el("window", Some("App"), vec![]);
-        after_win.focused = crate::computer::Tri::Known(false);
+        after_win.focused = crate::Tri::Known(false);
         let diff = tree_diff(&[before_win], &[after_win]);
         assert!(!diff.has_changes(), "{:?}", diff.changed);
 
         // A container is the same story: it is not a control the model clicks.
         let mut before_doc = el("document web", Some("Page"), vec![]);
-        before_doc.focused = crate::computer::Tri::Known(true);
+        before_doc.focused = crate::Tri::Known(true);
         let mut after_doc = el("document web", Some("Page"), vec![]);
-        after_doc.focused = crate::computer::Tri::Known(false);
+        after_doc.focused = crate::Tri::Known(false);
         assert!(!tree_diff(&[before_doc], &[after_doc]).has_changes());
     }
 
@@ -1033,9 +1032,9 @@ mod tests {
     #[test]
     fn a_field_losing_focus_is_still_a_reported_change() {
         let mut before_field = el("text_field", Some("Name"), vec![]);
-        before_field.focused = crate::computer::Tri::Known(true);
+        before_field.focused = crate::Tri::Known(true);
         let mut after_field = el("text_field", Some("Name"), vec![]);
-        after_field.focused = crate::computer::Tri::Known(false);
+        after_field.focused = crate::Tri::Known(false);
         assert!(tree_diff(&[before_field], &[after_field]).has_changes());
     }
 
