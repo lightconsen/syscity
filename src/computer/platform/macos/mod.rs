@@ -1,19 +1,18 @@
 //! macOS capability set — GUI automation and desktop control tools.
 
-pub mod accessibility;
-pub mod applescript;
-pub mod desktop_control;
-pub use syscity_computer::platform_macos::{hit_test, permissions};
-pub mod notification;
-pub mod screenshot;
-
-use super::{OsControlScope, PlatformConstraints, PlatformToolSet};
-use crate::tools::Tool;
 pub use accessibility::AccessibilityTool;
 pub use applescript::AppleScriptTool;
 pub use desktop_control::DesktopControlTool;
 pub use notification::NotificationTool;
 pub use screenshot::ScreenshotTool;
+pub use syscity_computer::platform_tools::macos::{
+    accessibility, applescript, desktop_control, notification, screenshot,
+};
+
+pub use syscity_computer::platform_macos::{hit_test, permissions};
+
+use super::{OsControlScope, PlatformConstraints, PlatformToolSet};
+use crate::tools::Tool;
 
 /// macOS platform tool set — provides GUI automation, accessibility
 /// querying, screenshots, and AppleScript execution for macOS environments.
@@ -103,5 +102,57 @@ impl PlatformToolSet for MacosToolset {
         }
 
         true
+    }
+}
+
+#[cfg(test)]
+mod screenshot_registry_tests {
+    use super::screenshot::ScreenshotTool;
+    use crate::tools::{ToolContext, ToolRegistry};
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn test_screenshot_timing_via_registry() {
+        let ctx = ToolContext::default();
+        let mut registry = ToolRegistry::new();
+
+        // Register the screenshot tool into the registry
+        registry.register(Box::new(ScreenshotTool::new()));
+
+        let _t = std::time::Instant::now();
+        let result = registry
+            .execute("macos_screenshot", serde_json::json!({}), &ctx)
+            .await;
+        let elapsed = _t.elapsed();
+        eprintln!(
+            "[TIMING_TEST] Registry::execute(macos_screenshot) (no filter) took {:?}",
+            elapsed
+        );
+        assert!(result.is_some(), "tool should be found");
+        let inner = result.unwrap();
+        assert!(inner.is_ok(), "screenshot should succeed: {:?}", inner.err());
+    }
+
+    #[tokio::test]
+    async fn test_screenshot_timing_with_filter() {
+        let ctx = ToolContext::default();
+        use crate::security::content_filter::ContentFilter;
+        let filter = Arc::new(ContentFilter::default());
+        let mut registry = ToolRegistry::new().with_content_filter(filter);
+
+        registry.register(Box::new(ScreenshotTool::new()));
+
+        let _t = std::time::Instant::now();
+        let result = registry
+            .execute("macos_screenshot", serde_json::json!({}), &ctx)
+            .await;
+        let elapsed = _t.elapsed();
+        eprintln!(
+            "[TIMING_TEST] Registry::execute(macos_screenshot) (with content_filter) took {:?}",
+            elapsed
+        );
+        assert!(result.is_some(), "tool should be found");
+        let inner = result.unwrap();
+        assert!(inner.is_ok(), "screenshot should succeed: {:?}", inner.err());
     }
 }

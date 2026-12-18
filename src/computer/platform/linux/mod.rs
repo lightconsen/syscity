@@ -1,15 +1,5 @@
 //! Linux capability set — system management tools for Linux.
 
-pub mod cron_manager;
-pub mod firewall_manager;
-pub mod log_analyzer;
-pub mod network_diag;
-pub mod notification;
-pub mod package_manager;
-pub mod service_manager;
-pub mod system_inspect;
-pub mod user_manager;
-
 pub use cron_manager::CronManagerTool;
 pub use firewall_manager::FirewallManagerTool;
 pub use log_analyzer::LogAnalyzerTool;
@@ -17,6 +7,10 @@ pub use network_diag::NetworkDiagTool;
 pub use notification::NotificationTool;
 pub use package_manager::PackageManagerTool;
 pub use service_manager::ServiceManagerTool;
+pub use syscity_computer::platform_tools::linux::{
+    cron_manager, firewall_manager, log_analyzer, network_diag, notification, package_manager,
+    service_manager, system_inspect, user_manager,
+};
 pub use system_inspect::SystemInspectTool;
 pub use user_manager::UserManagerTool;
 

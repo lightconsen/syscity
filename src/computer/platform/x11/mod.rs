@@ -1,14 +1,12 @@
 //! Linux X11 desktop capability set — GUI automation via X11 protocols.
 
-pub mod accessibility;
-pub mod clipboard;
-pub mod desktop_control;
-pub mod screenshot;
-
 pub use accessibility::X11AccessibilityTool;
 pub use clipboard::ClipboardTool;
 pub use desktop_control::DesktopControlTool;
 pub use screenshot::ScreenshotTool;
+pub use syscity_computer::platform_tools::x11::{
+    accessibility, clipboard, desktop_control, screenshot,
+};
 
 use super::{OsControlScope, PlatformConstraints, PlatformToolSet};
 use crate::computer::has_x11;

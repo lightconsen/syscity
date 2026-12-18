@@ -1,14 +1,12 @@
 //! Linux Wayland desktop capability set — GUI automation via Wayland portals.
 
-pub mod accessibility;
-pub mod clipboard;
-pub mod desktop_control;
-pub mod screenshot;
-
 pub use accessibility::WaylandAccessibilityTool;
 pub use clipboard::ClipboardTool;
 pub use desktop_control::DesktopControlTool;
 pub use screenshot::ScreenshotTool;
+pub use syscity_computer::platform_tools::wayland::{
+    accessibility, clipboard, desktop_control, screenshot,
+};
 
 use super::{OsControlScope, PlatformConstraints, PlatformToolSet};
 use crate::computer::has_wayland;
