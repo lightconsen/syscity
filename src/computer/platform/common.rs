@@ -784,3 +784,31 @@ pub(crate) async fn accessibility_via_tool(
     }
     Ok(result.data.unwrap_or(serde_json::Value::Null))
 }
+
+/// Run a desktop-control action through the registry and map the tool result
+/// into the adapter's `ActionResult`.
+///
+/// Shared by the Windows and Linux adapter arms; each had the same missing
+/// tool, registry error and `!result.success` checks repeated per action.
+#[cfg_attr(not(any(target_os = "windows", target_os = "linux")), allow(dead_code))]
+pub(crate) async fn run_action_tool(
+    registry: &crate::tools::ToolRegistry,
+    tool: &str,
+    args: serde_json::Value,
+    tool_missing: &str,
+) -> crate::computer::Result<crate::computer::ActionResult> {
+    use crate::computer::{ActionResult, ComputerError};
+    let result = registry
+        .execute(tool, args, &crate::tools::ToolContext::default())
+        .await
+        .ok_or_else(|| ComputerError::ToolFailed(tool_missing.to_string()))?
+        .map_err(|e| ComputerError::ToolFailed(e.to_string()))?;
+    if !result.success {
+        return Err(ComputerError::ToolFailed(
+            result
+                .error
+                .unwrap_or_else(|| "the action reported failure without a reason".to_string()),
+        ));
+    }
+    Ok(ActionResult::success(result.output))
+}

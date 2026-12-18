@@ -81,27 +81,13 @@ impl ComputerAdapter for X11ComputerAdapter {
                 let args = serde_json::json!({
                     "action": "click", "x": x, "y": y, "button": btn_num,
                 });
-                let result = self
-                    .registry
-                    .execute(
-                        "linux_x11_desktop_control",
-                        args,
-                        &crate::tools::ToolContext::default(),
-                    )
-                    .await
-                    .ok_or_else(|| {
-                        ComputerError::ToolFailed("desktop control not found".to_string())
-                    })?
-                    .map_err(|e| ComputerError::ToolFailed(e.to_string()))?;
-                if !result.success {
-                    // The tool ran; what it ran said it failed. Reducing that
-                    // to `success` reports an action that did not happen as one
-                    // that did — the whole point of the tool's own flag.
-                    return Err(ComputerError::ToolFailed(result.error.unwrap_or_else(|| {
-                        "the action reported failure without a reason".to_string()
-                    })));
-                }
-                Ok(ActionResult::success(result.output))
+                crate::computer::platform::common::run_action_tool(
+                    &self.registry,
+                    "linux_x11_desktop_control",
+                    args,
+                    "desktop control not found",
+                )
+                .await
             }
             DesktopAction::DoubleClick { target, button } => {
                 let (x, y) = self.resolve_click_point(target).await?;
@@ -113,27 +99,13 @@ impl ComputerAdapter for X11ComputerAdapter {
                 let args = serde_json::json!({
                     "action": "double_click", "x": x, "y": y, "button": btn_num,
                 });
-                let result = self
-                    .registry
-                    .execute(
-                        "linux_x11_desktop_control",
-                        args,
-                        &crate::tools::ToolContext::default(),
-                    )
-                    .await
-                    .ok_or_else(|| {
-                        ComputerError::ToolFailed("desktop control not found".to_string())
-                    })?
-                    .map_err(|e| ComputerError::ToolFailed(e.to_string()))?;
-                if !result.success {
-                    // The tool ran; what it ran said it failed. Reducing that
-                    // to `success` reports an action that did not happen as one
-                    // that did — the whole point of the tool's own flag.
-                    return Err(ComputerError::ToolFailed(result.error.unwrap_or_else(|| {
-                        "the action reported failure without a reason".to_string()
-                    })));
-                }
-                Ok(ActionResult::success(result.output))
+                crate::computer::platform::common::run_action_tool(
+                    &self.registry,
+                    "linux_x11_desktop_control",
+                    args,
+                    "desktop control not found",
+                )
+                .await
             }
             DesktopAction::Scroll { target, direction, amount } => {
                 let (x, y) = self.resolve_click_point(target).await?;
@@ -146,27 +118,13 @@ impl ComputerAdapter for X11ComputerAdapter {
                 let args = serde_json::json!({
                     "action": "scroll", "x": x, "y": y, "direction": dir_str, "amount": amount,
                 });
-                let result = self
-                    .registry
-                    .execute(
-                        "linux_x11_desktop_control",
-                        args,
-                        &crate::tools::ToolContext::default(),
-                    )
-                    .await
-                    .ok_or_else(|| {
-                        ComputerError::ToolFailed("desktop control not found".to_string())
-                    })?
-                    .map_err(|e| ComputerError::ToolFailed(e.to_string()))?;
-                if !result.success {
-                    // The tool ran; what it ran said it failed. Reducing that
-                    // to `success` reports an action that did not happen as one
-                    // that did — the whole point of the tool's own flag.
-                    return Err(ComputerError::ToolFailed(result.error.unwrap_or_else(|| {
-                        "the action reported failure without a reason".to_string()
-                    })));
-                }
-                Ok(ActionResult::success(result.output))
+                crate::computer::platform::common::run_action_tool(
+                    &self.registry,
+                    "linux_x11_desktop_control",
+                    args,
+                    "desktop control not found",
+                )
+                .await
             }
             DesktopAction::Drag { from, to } => {
                 let (from_x, from_y) = self.resolve_click_point(from).await?;
@@ -226,115 +184,53 @@ impl ComputerAdapter for X11ComputerAdapter {
                 let args = serde_json::json!({
                     "action": "close_window", "name": title_pattern,
                 });
-                let result = self
-                    .registry
-                    .execute(
-                        "linux_x11_desktop_control",
-                        args,
-                        &crate::tools::ToolContext::default(),
-                    )
-                    .await
-                    .ok_or_else(|| {
-                        ComputerError::ToolFailed("desktop control not found".to_string())
-                    })?
-                    .map_err(|e| ComputerError::ToolFailed(e.to_string()))?;
-                if !result.success {
-                    // The tool ran; what it ran said it failed. Reducing that
-                    // to `success` reports an action that did not happen as one
-                    // that did — the whole point of the tool's own flag.
-                    return Err(ComputerError::ToolFailed(result.error.unwrap_or_else(|| {
-                        "the action reported failure without a reason".to_string()
-                    })));
-                }
-                Ok(ActionResult::success(result.output))
+                crate::computer::platform::common::run_action_tool(
+                    &self.registry,
+                    "linux_x11_desktop_control",
+                    args,
+                    "desktop control not found",
+                )
+                .await
             }
             DesktopAction::Type { text, .. } => {
                 let args = serde_json::json!({ "action": "type", "text": text });
-                let result = self
-                    .registry
-                    .execute(
-                        "linux_x11_desktop_control",
-                        args,
-                        &crate::tools::ToolContext::default(),
-                    )
-                    .await
-                    .ok_or_else(|| {
-                        ComputerError::ToolFailed("desktop control not found".to_string())
-                    })?
-                    .map_err(|e| ComputerError::ToolFailed(e.to_string()))?;
-                if !result.success {
-                    // The tool ran; what it ran said it failed. Reducing that
-                    // to `success` reports an action that did not happen as one
-                    // that did — the whole point of the tool's own flag.
-                    return Err(ComputerError::ToolFailed(result.error.unwrap_or_else(|| {
-                        "the action reported failure without a reason".to_string()
-                    })));
-                }
-                Ok(ActionResult::success(result.output))
+                crate::computer::platform::common::run_action_tool(
+                    &self.registry,
+                    "linux_x11_desktop_control",
+                    args,
+                    "desktop control not found",
+                )
+                .await
             }
             DesktopAction::KeyPress { keys } => {
                 let args = serde_json::json!({ "action": "key", "keys": keys });
-                let result = self
-                    .registry
-                    .execute(
-                        "linux_x11_desktop_control",
-                        args,
-                        &crate::tools::ToolContext::default(),
-                    )
-                    .await
-                    .ok_or_else(|| {
-                        ComputerError::ToolFailed("desktop control not found".to_string())
-                    })?
-                    .map_err(|e| ComputerError::ToolFailed(e.to_string()))?;
-                if !result.success {
-                    // The tool ran; what it ran said it failed. Reducing that
-                    // to `success` reports an action that did not happen as one
-                    // that did — the whole point of the tool's own flag.
-                    return Err(ComputerError::ToolFailed(result.error.unwrap_or_else(|| {
-                        "the action reported failure without a reason".to_string()
-                    })));
-                }
-                Ok(ActionResult::success(result.output))
+                crate::computer::platform::common::run_action_tool(
+                    &self.registry,
+                    "linux_x11_desktop_control",
+                    args,
+                    "desktop control not found",
+                )
+                .await
             }
             DesktopAction::ClipboardGet => {
                 let args = serde_json::json!({ "action": "get" });
-                let result = self
-                    .registry
-                    .execute("linux_x11_clipboard", args, &crate::tools::ToolContext::default())
-                    .await
-                    .ok_or_else(|| {
-                        ComputerError::ToolFailed("clipboard tool not found".to_string())
-                    })?
-                    .map_err(|e| ComputerError::ToolFailed(e.to_string()))?;
-                if !result.success {
-                    // The tool ran; what it ran said it failed. Reducing that
-                    // to `success` reports an action that did not happen as one
-                    // that did — the whole point of the tool's own flag.
-                    return Err(ComputerError::ToolFailed(result.error.unwrap_or_else(|| {
-                        "the action reported failure without a reason".to_string()
-                    })));
-                }
-                Ok(ActionResult::success(result.output))
+                crate::computer::platform::common::run_action_tool(
+                    &self.registry,
+                    "linux_x11_clipboard",
+                    args,
+                    "clipboard tool not found",
+                )
+                .await
             }
             DesktopAction::ClipboardSet { text } => {
                 let args = serde_json::json!({ "action": "set", "text": text });
-                let result = self
-                    .registry
-                    .execute("linux_x11_clipboard", args, &crate::tools::ToolContext::default())
-                    .await
-                    .ok_or_else(|| {
-                        ComputerError::ToolFailed("clipboard tool not found".to_string())
-                    })?
-                    .map_err(|e| ComputerError::ToolFailed(e.to_string()))?;
-                if !result.success {
-                    // The tool ran; what it ran said it failed. Reducing that
-                    // to `success` reports an action that did not happen as one
-                    // that did — the whole point of the tool's own flag.
-                    return Err(ComputerError::ToolFailed(result.error.unwrap_or_else(|| {
-                        "the action reported failure without a reason".to_string()
-                    })));
-                }
-                Ok(ActionResult::success(result.output))
+                crate::computer::platform::common::run_action_tool(
+                    &self.registry,
+                    "linux_x11_clipboard",
+                    args,
+                    "clipboard tool not found",
+                )
+                .await
             }
             DesktopAction::LaunchApp { name, wait_for_ready, .. } => {
                 let result = tokio::process::Command::new(&name).spawn().map_err(|e| {
@@ -362,27 +258,13 @@ impl ComputerAdapter for X11ComputerAdapter {
                     "action": "activate_window",
                     "name": title_pattern,
                 });
-                let result = self
-                    .registry
-                    .execute(
-                        "linux_x11_desktop_control",
-                        args,
-                        &crate::tools::ToolContext::default(),
-                    )
-                    .await
-                    .ok_or_else(|| {
-                        ComputerError::ToolFailed("desktop control not found".to_string())
-                    })?
-                    .map_err(|e| ComputerError::ToolFailed(e.to_string()))?;
-                if !result.success {
-                    // The tool ran; what it ran said it failed. Reducing that
-                    // to `success` reports an action that did not happen as one
-                    // that did — the whole point of the tool's own flag.
-                    return Err(ComputerError::ToolFailed(result.error.unwrap_or_else(|| {
-                        "the action reported failure without a reason".to_string()
-                    })));
-                }
-                Ok(ActionResult::success(result.output))
+                crate::computer::platform::common::run_action_tool(
+                    &self.registry,
+                    "linux_x11_desktop_control",
+                    args,
+                    "desktop control not found",
+                )
+                .await
             }
             DesktopAction::Wait { milliseconds } => {
                 tokio::time::sleep(Duration::from_millis(milliseconds)).await;
@@ -438,150 +320,66 @@ impl ComputerAdapter for X11ComputerAdapter {
             // ── Window management ──────────────────────────────────────────
             DesktopAction::ListWindows => {
                 let args = serde_json::json!({ "action": "list_windows" });
-                let result = self
-                    .registry
-                    .execute(
-                        "linux_x11_desktop_control",
-                        args,
-                        &crate::tools::ToolContext::default(),
-                    )
-                    .await
-                    .ok_or_else(|| {
-                        ComputerError::ToolFailed("desktop control not found".to_string())
-                    })?
-                    .map_err(|e| ComputerError::ToolFailed(e.to_string()))?;
-                if !result.success {
-                    // The tool ran; what it ran said it failed. Reducing that
-                    // to `success` reports an action that did not happen as one
-                    // that did — the whole point of the tool's own flag.
-                    return Err(ComputerError::ToolFailed(result.error.unwrap_or_else(|| {
-                        "the action reported failure without a reason".to_string()
-                    })));
-                }
-                Ok(ActionResult::success(result.output))
+                crate::computer::platform::common::run_action_tool(
+                    &self.registry,
+                    "linux_x11_desktop_control",
+                    args,
+                    "desktop control not found",
+                )
+                .await
             }
             DesktopAction::GetWindowGeometry { title_pattern, .. } => {
                 let args =
                     serde_json::json!({ "action": "get_window_geometry", "name": title_pattern });
-                let result = self
-                    .registry
-                    .execute(
-                        "linux_x11_desktop_control",
-                        args,
-                        &crate::tools::ToolContext::default(),
-                    )
-                    .await
-                    .ok_or_else(|| {
-                        ComputerError::ToolFailed("desktop control not found".to_string())
-                    })?
-                    .map_err(|e| ComputerError::ToolFailed(e.to_string()))?;
-                if !result.success {
-                    // The tool ran; what it ran said it failed. Reducing that
-                    // to `success` reports an action that did not happen as one
-                    // that did — the whole point of the tool's own flag.
-                    return Err(ComputerError::ToolFailed(result.error.unwrap_or_else(|| {
-                        "the action reported failure without a reason".to_string()
-                    })));
-                }
-                Ok(ActionResult::success(result.output))
+                crate::computer::platform::common::run_action_tool(
+                    &self.registry,
+                    "linux_x11_desktop_control",
+                    args,
+                    "desktop control not found",
+                )
+                .await
             }
             DesktopAction::MoveWindow { title_pattern, x, y } => {
                 let args = serde_json::json!({ "action": "move_window", "name": title_pattern, "x": x, "y": y });
-                let result = self
-                    .registry
-                    .execute(
-                        "linux_x11_desktop_control",
-                        args,
-                        &crate::tools::ToolContext::default(),
-                    )
-                    .await
-                    .ok_or_else(|| {
-                        ComputerError::ToolFailed("desktop control not found".to_string())
-                    })?
-                    .map_err(|e| ComputerError::ToolFailed(e.to_string()))?;
-                if !result.success {
-                    // The tool ran; what it ran said it failed. Reducing that
-                    // to `success` reports an action that did not happen as one
-                    // that did — the whole point of the tool's own flag.
-                    return Err(ComputerError::ToolFailed(result.error.unwrap_or_else(|| {
-                        "the action reported failure without a reason".to_string()
-                    })));
-                }
-                Ok(ActionResult::success(result.output))
+                crate::computer::platform::common::run_action_tool(
+                    &self.registry,
+                    "linux_x11_desktop_control",
+                    args,
+                    "desktop control not found",
+                )
+                .await
             }
             DesktopAction::ResizeWindow { title_pattern, width, height } => {
                 let args = serde_json::json!({ "action": "resize_window", "name": title_pattern, "width": width, "height": height });
-                let result = self
-                    .registry
-                    .execute(
-                        "linux_x11_desktop_control",
-                        args,
-                        &crate::tools::ToolContext::default(),
-                    )
-                    .await
-                    .ok_or_else(|| {
-                        ComputerError::ToolFailed("desktop control not found".to_string())
-                    })?
-                    .map_err(|e| ComputerError::ToolFailed(e.to_string()))?;
-                if !result.success {
-                    // The tool ran; what it ran said it failed. Reducing that
-                    // to `success` reports an action that did not happen as one
-                    // that did — the whole point of the tool's own flag.
-                    return Err(ComputerError::ToolFailed(result.error.unwrap_or_else(|| {
-                        "the action reported failure without a reason".to_string()
-                    })));
-                }
-                Ok(ActionResult::success(result.output))
+                crate::computer::platform::common::run_action_tool(
+                    &self.registry,
+                    "linux_x11_desktop_control",
+                    args,
+                    "desktop control not found",
+                )
+                .await
             }
             DesktopAction::MinimizeWindow { title_pattern } => {
                 let args =
                     serde_json::json!({ "action": "minimize_window", "name": title_pattern });
-                let result = self
-                    .registry
-                    .execute(
-                        "linux_x11_desktop_control",
-                        args,
-                        &crate::tools::ToolContext::default(),
-                    )
-                    .await
-                    .ok_or_else(|| {
-                        ComputerError::ToolFailed("desktop control not found".to_string())
-                    })?
-                    .map_err(|e| ComputerError::ToolFailed(e.to_string()))?;
-                if !result.success {
-                    // The tool ran; what it ran said it failed. Reducing that
-                    // to `success` reports an action that did not happen as one
-                    // that did — the whole point of the tool's own flag.
-                    return Err(ComputerError::ToolFailed(result.error.unwrap_or_else(|| {
-                        "the action reported failure without a reason".to_string()
-                    })));
-                }
-                Ok(ActionResult::success(result.output))
+                crate::computer::platform::common::run_action_tool(
+                    &self.registry,
+                    "linux_x11_desktop_control",
+                    args,
+                    "desktop control not found",
+                )
+                .await
             }
             DesktopAction::MaximizeWindow { title_pattern } => {
                 let args =
                     serde_json::json!({ "action": "maximize_window", "name": title_pattern });
-                let result = self
-                    .registry
-                    .execute(
-                        "linux_x11_desktop_control",
-                        args,
-                        &crate::tools::ToolContext::default(),
-                    )
-                    .await
-                    .ok_or_else(|| {
-                        ComputerError::ToolFailed("desktop control not found".to_string())
-                    })?
-                    .map_err(|e| ComputerError::ToolFailed(e.to_string()))?;
-                if !result.success {
-                    // The tool ran; what it ran said it failed. Reducing that
-                    // to `success` reports an action that did not happen as one
-                    // that did — the whole point of the tool's own flag.
-                    return Err(ComputerError::ToolFailed(result.error.unwrap_or_else(|| {
-                        "the action reported failure without a reason".to_string()
-                    })));
-                }
-                Ok(ActionResult::success(result.output))
+                crate::computer::platform::common::run_action_tool(
+                    &self.registry,
+                    "linux_x11_desktop_control",
+                    args,
+                    "desktop control not found",
+                )
+                .await
             }
             DesktopAction::ReadUiTree { app } => {
                 let tree = self.read_ui_tree(app.as_deref()).await?;
@@ -715,27 +513,13 @@ impl ComputerAdapter for WaylandComputerAdapter {
                 let args = serde_json::json!({
                     "action": "click", "x": x, "y": y, "button": btn_num,
                 });
-                let result = self
-                    .registry
-                    .execute(
-                        "linux_wayland_desktop_control",
-                        args,
-                        &crate::tools::ToolContext::default(),
-                    )
-                    .await
-                    .ok_or_else(|| {
-                        ComputerError::ToolFailed("desktop control not found".to_string())
-                    })?
-                    .map_err(|e| ComputerError::ToolFailed(e.to_string()))?;
-                if !result.success {
-                    // The tool ran; what it ran said it failed. Reducing that
-                    // to `success` reports an action that did not happen as one
-                    // that did — the whole point of the tool's own flag.
-                    return Err(ComputerError::ToolFailed(result.error.unwrap_or_else(|| {
-                        "the action reported failure without a reason".to_string()
-                    })));
-                }
-                Ok(ActionResult::success(result.output))
+                crate::computer::platform::common::run_action_tool(
+                    &self.registry,
+                    "linux_wayland_desktop_control",
+                    args,
+                    "desktop control not found",
+                )
+                .await
             }
             DesktopAction::DoubleClick { target, button } => {
                 let (x, y) = self.resolve_click_point(target).await?;
@@ -747,27 +531,13 @@ impl ComputerAdapter for WaylandComputerAdapter {
                 let args = serde_json::json!({
                     "action": "double_click", "x": x, "y": y, "button": btn_num,
                 });
-                let result = self
-                    .registry
-                    .execute(
-                        "linux_wayland_desktop_control",
-                        args,
-                        &crate::tools::ToolContext::default(),
-                    )
-                    .await
-                    .ok_or_else(|| {
-                        ComputerError::ToolFailed("desktop control not found".to_string())
-                    })?
-                    .map_err(|e| ComputerError::ToolFailed(e.to_string()))?;
-                if !result.success {
-                    // The tool ran; what it ran said it failed. Reducing that
-                    // to `success` reports an action that did not happen as one
-                    // that did — the whole point of the tool's own flag.
-                    return Err(ComputerError::ToolFailed(result.error.unwrap_or_else(|| {
-                        "the action reported failure without a reason".to_string()
-                    })));
-                }
-                Ok(ActionResult::success(result.output))
+                crate::computer::platform::common::run_action_tool(
+                    &self.registry,
+                    "linux_wayland_desktop_control",
+                    args,
+                    "desktop control not found",
+                )
+                .await
             }
             DesktopAction::Scroll { target, direction, amount } => {
                 let (x, y) = self.resolve_click_point(target).await?;
@@ -780,27 +550,13 @@ impl ComputerAdapter for WaylandComputerAdapter {
                 let args = serde_json::json!({
                     "action": "scroll", "x": x, "y": y, "direction": dir_str, "amount": amount,
                 });
-                let result = self
-                    .registry
-                    .execute(
-                        "linux_wayland_desktop_control",
-                        args,
-                        &crate::tools::ToolContext::default(),
-                    )
-                    .await
-                    .ok_or_else(|| {
-                        ComputerError::ToolFailed("desktop control not found".to_string())
-                    })?
-                    .map_err(|e| ComputerError::ToolFailed(e.to_string()))?;
-                if !result.success {
-                    // The tool ran; what it ran said it failed. Reducing that
-                    // to `success` reports an action that did not happen as one
-                    // that did — the whole point of the tool's own flag.
-                    return Err(ComputerError::ToolFailed(result.error.unwrap_or_else(|| {
-                        "the action reported failure without a reason".to_string()
-                    })));
-                }
-                Ok(ActionResult::success(result.output))
+                crate::computer::platform::common::run_action_tool(
+                    &self.registry,
+                    "linux_wayland_desktop_control",
+                    args,
+                    "desktop control not found",
+                )
+                .await
             }
             DesktopAction::Drag { from, to } => {
                 let (from_x, from_y) = self.resolve_click_point(from).await?;
@@ -808,27 +564,13 @@ impl ComputerAdapter for WaylandComputerAdapter {
                 let args = serde_json::json!({
                     "action": "drag", "from_x": from_x, "from_y": from_y, "to_x": to_x, "to_y": to_y,
                 });
-                let result = self
-                    .registry
-                    .execute(
-                        "linux_wayland_desktop_control",
-                        args,
-                        &crate::tools::ToolContext::default(),
-                    )
-                    .await
-                    .ok_or_else(|| {
-                        ComputerError::ToolFailed("desktop control not found".to_string())
-                    })?
-                    .map_err(|e| ComputerError::ToolFailed(e.to_string()))?;
-                if !result.success {
-                    // The tool ran; what it ran said it failed. Reducing that
-                    // to `success` reports an action that did not happen as one
-                    // that did — the whole point of the tool's own flag.
-                    return Err(ComputerError::ToolFailed(result.error.unwrap_or_else(|| {
-                        "the action reported failure without a reason".to_string()
-                    })));
-                }
-                Ok(ActionResult::success(result.output))
+                crate::computer::platform::common::run_action_tool(
+                    &self.registry,
+                    "linux_wayland_desktop_control",
+                    args,
+                    "desktop control not found",
+                )
+                .await
             }
             DesktopAction::Hover { target } => {
                 let (x, y) = self.resolve_click_point(target).await?;
@@ -839,115 +581,53 @@ impl ComputerAdapter for WaylandComputerAdapter {
                 let args = serde_json::json!({
                     "action": "close_window", "name": title_pattern,
                 });
-                let result = self
-                    .registry
-                    .execute(
-                        "linux_wayland_desktop_control",
-                        args,
-                        &crate::tools::ToolContext::default(),
-                    )
-                    .await
-                    .ok_or_else(|| {
-                        ComputerError::ToolFailed("desktop control not found".to_string())
-                    })?
-                    .map_err(|e| ComputerError::ToolFailed(e.to_string()))?;
-                if !result.success {
-                    // The tool ran; what it ran said it failed. Reducing that
-                    // to `success` reports an action that did not happen as one
-                    // that did — the whole point of the tool's own flag.
-                    return Err(ComputerError::ToolFailed(result.error.unwrap_or_else(|| {
-                        "the action reported failure without a reason".to_string()
-                    })));
-                }
-                Ok(ActionResult::success(result.output))
+                crate::computer::platform::common::run_action_tool(
+                    &self.registry,
+                    "linux_wayland_desktop_control",
+                    args,
+                    "desktop control not found",
+                )
+                .await
             }
             DesktopAction::Type { text, .. } => {
                 let args = serde_json::json!({ "action": "type", "text": text });
-                let result = self
-                    .registry
-                    .execute(
-                        "linux_wayland_desktop_control",
-                        args,
-                        &crate::tools::ToolContext::default(),
-                    )
-                    .await
-                    .ok_or_else(|| {
-                        ComputerError::ToolFailed("desktop control not found".to_string())
-                    })?
-                    .map_err(|e| ComputerError::ToolFailed(e.to_string()))?;
-                if !result.success {
-                    // The tool ran; what it ran said it failed. Reducing that
-                    // to `success` reports an action that did not happen as one
-                    // that did — the whole point of the tool's own flag.
-                    return Err(ComputerError::ToolFailed(result.error.unwrap_or_else(|| {
-                        "the action reported failure without a reason".to_string()
-                    })));
-                }
-                Ok(ActionResult::success(result.output))
+                crate::computer::platform::common::run_action_tool(
+                    &self.registry,
+                    "linux_wayland_desktop_control",
+                    args,
+                    "desktop control not found",
+                )
+                .await
             }
             DesktopAction::KeyPress { keys } => {
                 let args = serde_json::json!({ "action": "key", "keys": keys });
-                let result = self
-                    .registry
-                    .execute(
-                        "linux_wayland_desktop_control",
-                        args,
-                        &crate::tools::ToolContext::default(),
-                    )
-                    .await
-                    .ok_or_else(|| {
-                        ComputerError::ToolFailed("desktop control not found".to_string())
-                    })?
-                    .map_err(|e| ComputerError::ToolFailed(e.to_string()))?;
-                if !result.success {
-                    // The tool ran; what it ran said it failed. Reducing that
-                    // to `success` reports an action that did not happen as one
-                    // that did — the whole point of the tool's own flag.
-                    return Err(ComputerError::ToolFailed(result.error.unwrap_or_else(|| {
-                        "the action reported failure without a reason".to_string()
-                    })));
-                }
-                Ok(ActionResult::success(result.output))
+                crate::computer::platform::common::run_action_tool(
+                    &self.registry,
+                    "linux_wayland_desktop_control",
+                    args,
+                    "desktop control not found",
+                )
+                .await
             }
             DesktopAction::ClipboardGet => {
                 let args = serde_json::json!({ "action": "get" });
-                let result = self
-                    .registry
-                    .execute("linux_wayland_clipboard", args, &crate::tools::ToolContext::default())
-                    .await
-                    .ok_or_else(|| {
-                        ComputerError::ToolFailed("clipboard tool not found".to_string())
-                    })?
-                    .map_err(|e| ComputerError::ToolFailed(e.to_string()))?;
-                if !result.success {
-                    // The tool ran; what it ran said it failed. Reducing that
-                    // to `success` reports an action that did not happen as one
-                    // that did — the whole point of the tool's own flag.
-                    return Err(ComputerError::ToolFailed(result.error.unwrap_or_else(|| {
-                        "the action reported failure without a reason".to_string()
-                    })));
-                }
-                Ok(ActionResult::success(result.output))
+                crate::computer::platform::common::run_action_tool(
+                    &self.registry,
+                    "linux_wayland_clipboard",
+                    args,
+                    "clipboard tool not found",
+                )
+                .await
             }
             DesktopAction::ClipboardSet { text } => {
                 let args = serde_json::json!({ "action": "set", "text": text });
-                let result = self
-                    .registry
-                    .execute("linux_wayland_clipboard", args, &crate::tools::ToolContext::default())
-                    .await
-                    .ok_or_else(|| {
-                        ComputerError::ToolFailed("clipboard tool not found".to_string())
-                    })?
-                    .map_err(|e| ComputerError::ToolFailed(e.to_string()))?;
-                if !result.success {
-                    // The tool ran; what it ran said it failed. Reducing that
-                    // to `success` reports an action that did not happen as one
-                    // that did — the whole point of the tool's own flag.
-                    return Err(ComputerError::ToolFailed(result.error.unwrap_or_else(|| {
-                        "the action reported failure without a reason".to_string()
-                    })));
-                }
-                Ok(ActionResult::success(result.output))
+                crate::computer::platform::common::run_action_tool(
+                    &self.registry,
+                    "linux_wayland_clipboard",
+                    args,
+                    "clipboard tool not found",
+                )
+                .await
             }
             DesktopAction::LaunchApp { name, wait_for_ready, .. } => {
                 let result = tokio::process::Command::new(&name).spawn().map_err(|e| {
@@ -975,27 +655,13 @@ impl ComputerAdapter for WaylandComputerAdapter {
                     "action": "activate_window",
                     "name": title_pattern,
                 });
-                let result = self
-                    .registry
-                    .execute(
-                        "linux_wayland_desktop_control",
-                        args,
-                        &crate::tools::ToolContext::default(),
-                    )
-                    .await
-                    .ok_or_else(|| {
-                        ComputerError::ToolFailed("desktop control not found".to_string())
-                    })?
-                    .map_err(|e| ComputerError::ToolFailed(e.to_string()))?;
-                if !result.success {
-                    // The tool ran; what it ran said it failed. Reducing that
-                    // to `success` reports an action that did not happen as one
-                    // that did — the whole point of the tool's own flag.
-                    return Err(ComputerError::ToolFailed(result.error.unwrap_or_else(|| {
-                        "the action reported failure without a reason".to_string()
-                    })));
-                }
-                Ok(ActionResult::success(result.output))
+                crate::computer::platform::common::run_action_tool(
+                    &self.registry,
+                    "linux_wayland_desktop_control",
+                    args,
+                    "desktop control not found",
+                )
+                .await
             }
             DesktopAction::Wait { milliseconds } => {
                 tokio::time::sleep(Duration::from_millis(milliseconds)).await;

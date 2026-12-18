@@ -32,6 +32,10 @@ if no section matches, the release falls back to auto-generated notes.
 
 ### Fixed
 
+- **Action dispatch helper**: Windows and Linux adapters now route their 39
+  standard desktop-control/clipboard arms through `common::run_action_tool`
+  (one missing-tool/error/success mapping implementation, net -447 lines).
+
 - **Rollback/snapshot paths wired**: new `[computer] snapshot_paths` config
   list gives ComputerTool sessions and RunExecutor runs a per-run
   RollbackManager with those snapshot paths, so pre-action filesystem
