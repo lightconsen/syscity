@@ -92,3 +92,29 @@ pub fn default_vision_model_dir() -> PathBuf {
     };
     base.join("models").join("vision")
 }
+
+/// Directory for cross-process target lock files.
+pub fn lock_dir() -> PathBuf {
+    lock_root_override().unwrap_or_else(|| default_data_dir().join("locks"))
+}
+
+fn default_data_dir() -> PathBuf {
+    match std::env::var_os("SYSCITY_HOME") {
+        Some(value) if !value.is_empty() => PathBuf::from(value).join("data"),
+        _ => dirs::home_dir()
+            .unwrap_or_else(|| PathBuf::from("/tmp"))
+            .join(".syscity")
+            .join("data"),
+    }
+}
+
+fn lock_root_override() -> Option<PathBuf> {
+    LOCK_ROOT.get().cloned()
+}
+
+static LOCK_ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Override the lock directory (the embedding app's installed layout root).
+pub fn set_lock_root(dir: PathBuf) -> bool {
+    LOCK_ROOT.set(dir).is_ok()
+}

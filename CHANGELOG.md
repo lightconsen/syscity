@@ -43,16 +43,19 @@ if no section matches, the release falls back to auto-generated notes.
   remote desktop adapter, image budget, recording supervisor, run budget,
   run registry, run checkpoints/`RunStore`, failure/badcase records,
   handoff notes, replay preflight, and the optional-vision model downloader,
-  OCR (`RapidOcr`/`ocr_file`), OmniParser detector and preprocessing modules
-  now live in an independent crate; `syscity::computer::*` re-exports them
-  unchanged. Vision model settings accept the `VisionConfigLike` trait
-  (`model_dir`/`mode`/`ocr`), and the `check-ort-cpu-pin.sh` guard now points
-  at the crate's single `cpu_session()` helper. Platform tools are
-  reached through the `PlatformBackend` seam implemented by root
-  `RegistryPlatformBackend` over `ToolRegistry`; root-only pieces stay
-  injected through seams (`ReadBackOcr`, `VisionConfigLike`,
+  OCR (`RapidOcr`/`ocr_file`), OmniParser detector and preprocessing modules,
+  and all macOS/Windows/X11/Wayland/Linux platform tool implementations plus
+  file/target locking primitives now live in an independent crate;
+  `syscity::computer::*`, `computer::platform::*` and `tools::target_lock`/
+  `file_lock` re-export them unchanged. Vision model settings accept the
+  `VisionConfigLike` trait (`model_dir`/`mode`/`ocr`), and the
+  `check-ort-cpu-pin.sh` guard now points at the crate's single
+  `cpu_session()` helper. Platform adapters call `NativePlatformBackend`
+  with typed `PlatformTool` operations; root keeps only `PlatformToolSet`
+  exposure, capability metadata and thin `Tool` bridge impls. Root-only
+  pieces stay injected through seams (`ReadBackOcr`, `VisionConfigLike`,
   `WorkspacePaths`/`RecordingSession`, and `RunBudgetConfig` re-exported by
-  root config). CI and `scripts/ci-check.sh` run the crate's tests with and
+  root config).fig). CI and `scripts/ci-check.sh` run the crate's tests with and
   without `vision`.
 
 ### Removed

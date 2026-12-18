@@ -50,6 +50,7 @@ pub mod platform_linux;
 #[cfg(target_os = "macos")]
 pub mod platform_macos;
 pub mod platform_screen;
+pub mod platform_tools;
 #[cfg(target_os = "windows")]
 pub mod platform_windows;
 pub mod recording;
@@ -386,5 +387,11 @@ pub trait ComputerAdapter: Send + Sync {
     /// than guessing wrong.
     fn target_os(&self) -> Option<&'static str> {
         None
+    }
+}
+
+impl From<serde_json::Error> for ComputerError {
+    fn from(error: serde_json::Error) -> Self {
+        ComputerError::Other(error.to_string())
     }
 }

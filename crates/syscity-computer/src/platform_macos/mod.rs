@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use tracing::info;
 
-use crate::backend::{PlatformBackend, ToolResult};
+use crate::backend::{PlatformBackend, PlatformTool, ToolResult};
 use crate::element_index::{ActionTarget, SnapshotCache};
 use crate::{
     ActionEffect, ActionEvidence, ActionResult, AxAction, ClickTarget, ComputerAdapter,
@@ -88,7 +88,7 @@ impl ComputerAdapter for MacosComputerAdapter {
     async fn screenshot(&self, region: Option<Rect>) -> Result<Screenshot> {
         crate::platform_common::screenshot_via_tool(
             self.backend.as_ref(),
-            "macos_screenshot",
+            PlatformTool::MacosScreenshot,
             region,
         )
         .await
@@ -102,7 +102,7 @@ impl ComputerAdapter for MacosComputerAdapter {
         };
         let data = crate::platform_common::accessibility_via_tool(
             self.backend.as_ref(),
-            "macos_accessibility",
+            PlatformTool::MacosAccessibility,
             args,
         )
         .await?;
@@ -316,7 +316,7 @@ end tell"#,
                 let args = serde_json::json!({ "action": "type", "text": text });
                 let result = self
                     .backend
-                    .execute("macos_desktop_control", args)
+                    .execute(PlatformTool::MacosDesktopControl, args)
                     .await
                     .ok_or_else(|| {
                         ComputerError::ToolFailed("desktop control not found".to_string())
@@ -337,7 +337,7 @@ end tell"#,
                 let args = serde_json::json!({ "action": "key_shortcut", "keys": keys });
                 let result = self
                     .backend
-                    .execute("macos_desktop_control", args)
+                    .execute(PlatformTool::MacosDesktopControl, args)
                     .await
                     .ok_or_else(|| {
                         ComputerError::ToolFailed("desktop control not found".to_string())
@@ -702,7 +702,7 @@ end tell"#,
 
         let result = self
             .backend
-            .execute("macos_accessibility", args)
+            .execute(PlatformTool::MacosAccessibility, args)
             .await
             .ok_or_else(|| ComputerError::ToolFailed("accessibility tool not found".to_string()))?
             .map_err(|e| ComputerError::ToolFailed(e.to_string()))?;
@@ -875,7 +875,7 @@ impl MacosComputerAdapter {
         }
         let result = self
             .backend
-            .execute("applescript", args)
+            .execute(PlatformTool::AppleScript, args)
             .await
             .ok_or_else(|| ComputerError::ToolFailed("applescript tool not found".to_string()))?
             .map_err(|e| ComputerError::ToolFailed(e.to_string()))?;

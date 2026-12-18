@@ -2,7 +2,7 @@
 
 use serde_json::Value;
 
-use crate::backend::PlatformBackend;
+use crate::backend::{PlatformBackend, PlatformTool};
 use crate::types::{Rect, Screenshot};
 pub use crate::wait::{wait_for_condition, WaitHost};
 /// Whether any GUI display server is available on this host.
@@ -243,7 +243,7 @@ pub async fn resolve_snapshot_target<A: crate::ComputerAdapter + ?Sized>(
 /// standard payload.
 pub async fn screenshot_via_tool(
     backend: &dyn PlatformBackend,
-    tool: &str,
+    tool: PlatformTool,
     region: Option<Rect>,
 ) -> crate::Result<Screenshot> {
     let args = if let Some(r) = region {
@@ -267,7 +267,7 @@ pub async fn screenshot_via_tool(
 /// Run an accessibility platform tool and return its `data` payload.
 pub async fn accessibility_via_tool(
     backend: &dyn PlatformBackend,
-    tool: &str,
+    tool: PlatformTool,
     args: Value,
 ) -> crate::Result<Value> {
     let result = backend
@@ -288,7 +288,7 @@ pub async fn accessibility_via_tool(
 /// into the adapter's `ActionResult`.
 pub async fn run_action_tool(
     backend: &dyn PlatformBackend,
-    tool: &str,
+    tool: PlatformTool,
     args: Value,
     tool_missing: &str,
 ) -> crate::Result<crate::ActionResult> {

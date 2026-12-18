@@ -29,7 +29,7 @@ pub mod run_executor;
 // `use_loop` and the computer/screen_state tools) is pure data structures.
 pub mod vision;
 
-mod registry_backend;
+mod platform_tool_bridge;
 
 pub mod platform;
 
@@ -43,9 +43,10 @@ pub use syscity_computer::*;
 /// - Linux + Wayland → `WaylandComputerAdapter`
 /// - Linux headless → `HeadlessComputerAdapter` (starts Xvfb when available)
 #[allow(unreachable_code, unused_variables)] // mobile targets take none of the platform arms
-pub async fn create_adapter(registry: Arc<ToolRegistry>) -> Result<Box<dyn ComputerAdapter>> {
-    let backend: Arc<dyn syscity_computer::backend::PlatformBackend> =
-        Arc::new(registry_backend::RegistryPlatformBackend::new(registry));
+pub async fn create_adapter(_registry: Arc<ToolRegistry>) -> Result<Box<dyn ComputerAdapter>> {
+    let backend: Arc<dyn syscity_computer::backend::PlatformBackend> = Arc::new(
+        syscity_computer::backend::NativePlatformBackend::new(crate::dirs::workspace_data_dir()),
+    );
     #[cfg(target_os = "macos")]
     {
         return platform_macos::create(backend).await;

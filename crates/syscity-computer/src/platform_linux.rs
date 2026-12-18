@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::backend::PlatformBackend;
+use crate::backend::{PlatformBackend, PlatformTool};
 use crate::element_index::{ActionTarget, SnapshotCache};
 use crate::{
     ActionResult, ClickTarget, ComputerAdapter, ComputerError, DesktopAction, MouseButton, Rect,
@@ -40,7 +40,7 @@ impl ComputerAdapter for X11ComputerAdapter {
     async fn screenshot(&self, region: Option<Rect>) -> Result<Screenshot> {
         crate::platform_common::screenshot_via_tool(
             self.backend.as_ref(),
-            "linux_x11_screenshot",
+            PlatformTool::X11Screenshot,
             region,
         )
         .await
@@ -54,7 +54,7 @@ impl ComputerAdapter for X11ComputerAdapter {
         };
         let data = crate::platform_common::accessibility_via_tool(
             self.backend.as_ref(),
-            "linux_x11_accessibility",
+            PlatformTool::X11Accessibility,
             args,
         )
         .await?;
@@ -83,7 +83,7 @@ impl ComputerAdapter for X11ComputerAdapter {
                 });
                 crate::platform_common::run_action_tool(
                     self.backend.as_ref(),
-                    "linux_x11_desktop_control",
+                    PlatformTool::X11DesktopControl,
                     args,
                     "desktop control not found",
                 )
@@ -101,7 +101,7 @@ impl ComputerAdapter for X11ComputerAdapter {
                 });
                 crate::platform_common::run_action_tool(
                     self.backend.as_ref(),
-                    "linux_x11_desktop_control",
+                    PlatformTool::X11DesktopControl,
                     args,
                     "desktop control not found",
                 )
@@ -120,7 +120,7 @@ impl ComputerAdapter for X11ComputerAdapter {
                 });
                 crate::platform_common::run_action_tool(
                     self.backend.as_ref(),
-                    "linux_x11_desktop_control",
+                    PlatformTool::X11DesktopControl,
                     args,
                     "desktop control not found",
                 )
@@ -134,7 +134,7 @@ impl ComputerAdapter for X11ComputerAdapter {
                 });
                 let result = self
                     .backend
-                    .execute("linux_x11_desktop_control", args)
+                    .execute(PlatformTool::X11DesktopControl, args)
                     .await
                     .ok_or_else(|| {
                         ComputerError::ToolFailed("desktop control not found".to_string())
@@ -182,7 +182,7 @@ impl ComputerAdapter for X11ComputerAdapter {
                 });
                 crate::platform_common::run_action_tool(
                     self.backend.as_ref(),
-                    "linux_x11_desktop_control",
+                    PlatformTool::X11DesktopControl,
                     args,
                     "desktop control not found",
                 )
@@ -192,7 +192,7 @@ impl ComputerAdapter for X11ComputerAdapter {
                 let args = serde_json::json!({ "action": "type", "text": text });
                 crate::platform_common::run_action_tool(
                     self.backend.as_ref(),
-                    "linux_x11_desktop_control",
+                    PlatformTool::X11DesktopControl,
                     args,
                     "desktop control not found",
                 )
@@ -202,7 +202,7 @@ impl ComputerAdapter for X11ComputerAdapter {
                 let args = serde_json::json!({ "action": "key", "keys": keys });
                 crate::platform_common::run_action_tool(
                     self.backend.as_ref(),
-                    "linux_x11_desktop_control",
+                    PlatformTool::X11DesktopControl,
                     args,
                     "desktop control not found",
                 )
@@ -212,7 +212,7 @@ impl ComputerAdapter for X11ComputerAdapter {
                 let args = serde_json::json!({ "action": "get" });
                 crate::platform_common::run_action_tool(
                     self.backend.as_ref(),
-                    "linux_x11_clipboard",
+                    PlatformTool::X11Clipboard,
                     args,
                     "clipboard tool not found",
                 )
@@ -222,7 +222,7 @@ impl ComputerAdapter for X11ComputerAdapter {
                 let args = serde_json::json!({ "action": "set", "text": text });
                 crate::platform_common::run_action_tool(
                     self.backend.as_ref(),
-                    "linux_x11_clipboard",
+                    PlatformTool::X11Clipboard,
                     args,
                     "clipboard tool not found",
                 )
@@ -256,7 +256,7 @@ impl ComputerAdapter for X11ComputerAdapter {
                 });
                 crate::platform_common::run_action_tool(
                     self.backend.as_ref(),
-                    "linux_x11_desktop_control",
+                    PlatformTool::X11DesktopControl,
                     args,
                     "desktop control not found",
                 )
@@ -318,7 +318,7 @@ impl ComputerAdapter for X11ComputerAdapter {
                 let args = serde_json::json!({ "action": "list_windows" });
                 crate::platform_common::run_action_tool(
                     self.backend.as_ref(),
-                    "linux_x11_desktop_control",
+                    PlatformTool::X11DesktopControl,
                     args,
                     "desktop control not found",
                 )
@@ -329,7 +329,7 @@ impl ComputerAdapter for X11ComputerAdapter {
                     serde_json::json!({ "action": "get_window_geometry", "name": title_pattern });
                 crate::platform_common::run_action_tool(
                     self.backend.as_ref(),
-                    "linux_x11_desktop_control",
+                    PlatformTool::X11DesktopControl,
                     args,
                     "desktop control not found",
                 )
@@ -339,7 +339,7 @@ impl ComputerAdapter for X11ComputerAdapter {
                 let args = serde_json::json!({ "action": "move_window", "name": title_pattern, "x": x, "y": y });
                 crate::platform_common::run_action_tool(
                     self.backend.as_ref(),
-                    "linux_x11_desktop_control",
+                    PlatformTool::X11DesktopControl,
                     args,
                     "desktop control not found",
                 )
@@ -349,7 +349,7 @@ impl ComputerAdapter for X11ComputerAdapter {
                 let args = serde_json::json!({ "action": "resize_window", "name": title_pattern, "width": width, "height": height });
                 crate::platform_common::run_action_tool(
                     self.backend.as_ref(),
-                    "linux_x11_desktop_control",
+                    PlatformTool::X11DesktopControl,
                     args,
                     "desktop control not found",
                 )
@@ -360,7 +360,7 @@ impl ComputerAdapter for X11ComputerAdapter {
                     serde_json::json!({ "action": "minimize_window", "name": title_pattern });
                 crate::platform_common::run_action_tool(
                     self.backend.as_ref(),
-                    "linux_x11_desktop_control",
+                    PlatformTool::X11DesktopControl,
                     args,
                     "desktop control not found",
                 )
@@ -371,7 +371,7 @@ impl ComputerAdapter for X11ComputerAdapter {
                     serde_json::json!({ "action": "maximize_window", "name": title_pattern });
                 crate::platform_common::run_action_tool(
                     self.backend.as_ref(),
-                    "linux_x11_desktop_control",
+                    PlatformTool::X11DesktopControl,
                     args,
                     "desktop control not found",
                 )
@@ -392,7 +392,7 @@ impl ComputerAdapter for X11ComputerAdapter {
 impl X11ComputerAdapter {
     /// The registry name of the desktop-control tool this backend uses.
     fn desktop_control_tool(&self) -> &'static str {
-        "linux_x11_desktop_control"
+        PlatformTool::X11DesktopControl
     }
 
     /// Move the pointer to a point through the desktop-control tool.
@@ -467,7 +467,7 @@ impl ComputerAdapter for WaylandComputerAdapter {
     async fn screenshot(&self, region: Option<Rect>) -> Result<Screenshot> {
         crate::platform_common::screenshot_via_tool(
             self.backend.as_ref(),
-            "linux_wayland_screenshot",
+            PlatformTool::WaylandScreenshot,
             region,
         )
         .await
@@ -481,7 +481,7 @@ impl ComputerAdapter for WaylandComputerAdapter {
         };
         let data = crate::platform_common::accessibility_via_tool(
             self.backend.as_ref(),
-            "linux_wayland_accessibility",
+            PlatformTool::WaylandAccessibility,
             args,
         )
         .await?;
@@ -510,7 +510,7 @@ impl ComputerAdapter for WaylandComputerAdapter {
                 });
                 crate::platform_common::run_action_tool(
                     self.backend.as_ref(),
-                    "linux_wayland_desktop_control",
+                    PlatformTool::WaylandDesktopControl,
                     args,
                     "desktop control not found",
                 )
@@ -528,7 +528,7 @@ impl ComputerAdapter for WaylandComputerAdapter {
                 });
                 crate::platform_common::run_action_tool(
                     self.backend.as_ref(),
-                    "linux_wayland_desktop_control",
+                    PlatformTool::WaylandDesktopControl,
                     args,
                     "desktop control not found",
                 )
@@ -547,7 +547,7 @@ impl ComputerAdapter for WaylandComputerAdapter {
                 });
                 crate::platform_common::run_action_tool(
                     self.backend.as_ref(),
-                    "linux_wayland_desktop_control",
+                    PlatformTool::WaylandDesktopControl,
                     args,
                     "desktop control not found",
                 )
@@ -561,7 +561,7 @@ impl ComputerAdapter for WaylandComputerAdapter {
                 });
                 crate::platform_common::run_action_tool(
                     self.backend.as_ref(),
-                    "linux_wayland_desktop_control",
+                    PlatformTool::WaylandDesktopControl,
                     args,
                     "desktop control not found",
                 )
@@ -578,7 +578,7 @@ impl ComputerAdapter for WaylandComputerAdapter {
                 });
                 crate::platform_common::run_action_tool(
                     self.backend.as_ref(),
-                    "linux_wayland_desktop_control",
+                    PlatformTool::WaylandDesktopControl,
                     args,
                     "desktop control not found",
                 )
@@ -588,7 +588,7 @@ impl ComputerAdapter for WaylandComputerAdapter {
                 let args = serde_json::json!({ "action": "type", "text": text });
                 crate::platform_common::run_action_tool(
                     self.backend.as_ref(),
-                    "linux_wayland_desktop_control",
+                    PlatformTool::WaylandDesktopControl,
                     args,
                     "desktop control not found",
                 )
@@ -598,7 +598,7 @@ impl ComputerAdapter for WaylandComputerAdapter {
                 let args = serde_json::json!({ "action": "key", "keys": keys });
                 crate::platform_common::run_action_tool(
                     self.backend.as_ref(),
-                    "linux_wayland_desktop_control",
+                    PlatformTool::WaylandDesktopControl,
                     args,
                     "desktop control not found",
                 )
@@ -608,7 +608,7 @@ impl ComputerAdapter for WaylandComputerAdapter {
                 let args = serde_json::json!({ "action": "get" });
                 crate::platform_common::run_action_tool(
                     self.backend.as_ref(),
-                    "linux_wayland_clipboard",
+                    PlatformTool::WaylandClipboard,
                     args,
                     "clipboard tool not found",
                 )
@@ -618,7 +618,7 @@ impl ComputerAdapter for WaylandComputerAdapter {
                 let args = serde_json::json!({ "action": "set", "text": text });
                 crate::platform_common::run_action_tool(
                     self.backend.as_ref(),
-                    "linux_wayland_clipboard",
+                    PlatformTool::WaylandClipboard,
                     args,
                     "clipboard tool not found",
                 )
@@ -652,7 +652,7 @@ impl ComputerAdapter for WaylandComputerAdapter {
                 });
                 crate::platform_common::run_action_tool(
                     self.backend.as_ref(),
-                    "linux_wayland_desktop_control",
+                    PlatformTool::WaylandDesktopControl,
                     args,
                     "desktop control not found",
                 )
@@ -733,7 +733,7 @@ impl ComputerAdapter for WaylandComputerAdapter {
 impl WaylandComputerAdapter {
     /// The registry name of the desktop-control tool this backend uses.
     fn desktop_control_tool(&self) -> &'static str {
-        "linux_wayland_desktop_control"
+        PlatformTool::WaylandDesktopControl
     }
 
     /// Move the pointer to a point through the desktop-control tool.
@@ -791,7 +791,7 @@ impl crate::platform_common::WaitHost for X11ComputerAdapter {
         let args = serde_json::json!({ "action": "list_windows" });
         if let Some(Ok(result)) = self
             .backend
-            .execute("linux_x11_desktop_control", args)
+            .execute(PlatformTool::X11DesktopControl, args)
             .await
         {
             result.output.contains(pattern)

@@ -492,7 +492,12 @@ pub fn installed_paths() -> Option<Arc<SyscityPaths>> {
 }
 
 pub fn set_default_paths(paths: Arc<SyscityPaths>) -> Result<(), Arc<SyscityPaths>> {
-    DEFAULT_PATHS.set(paths)
+    let lock_root = paths.data_dir().join("locks");
+    let result = DEFAULT_PATHS.set(paths);
+    if result.is_ok() {
+        let _ = syscity_computer::paths::set_lock_root(lock_root);
+    }
+    result
 }
 
 /// Resolve the base directory from the `SYSCITY_HOME` override value,

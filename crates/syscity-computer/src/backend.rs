@@ -49,14 +49,135 @@ impl ToolResult {
     }
 }
 
-/// Run a named platform tool with JSON arguments.
+/// Native platform operation selected by a platform adapter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlatformTool {
+    #[cfg(any(target_os = "macos", test))]
+    MacosScreenshot,
+    #[cfg(any(target_os = "macos", test))]
+    MacosAccessibility,
+    #[cfg(any(target_os = "macos", test))]
+    MacosDesktopControl,
+    #[cfg(any(target_os = "macos", test))]
+    AppleScript,
+    WindowsScreenshot,
+    WindowsAccessibility,
+    WindowsDesktopControl,
+    WindowsClipboard,
+    WindowsPowershell,
+    X11Screenshot,
+    X11Accessibility,
+    X11DesktopControl,
+    X11Clipboard,
+    WaylandScreenshot,
+    WaylandAccessibility,
+    WaylandDesktopControl,
+    WaylandClipboard,
+}
+
+/// Run one typed platform operation with JSON arguments.
 ///
-/// `None` means no tool with that name is registered — the same distinction
-/// the embedding tool registry makes between an unknown tool and a tool that
-/// ran and failed. `Some(Err(message))` is a tool that ran or was refused and
-/// reported a failure.
+/// `None` means this backend has no implementation for that operation in this
+/// build (for example a macOS operation on a non-macOS target). `Some(Err(msg))`
+/// means the operation ran or was refused and reported a failure.
 #[async_trait::async_trait]
 pub trait PlatformBackend: Send + Sync {
     /// Execute `tool` with `args`.
-    async fn execute(&self, tool: &str, args: Value) -> Option<Result<ToolResult, String>>;
+    async fn execute(&self, tool: PlatformTool, args: Value) -> Option<Result<ToolResult, String>>;
+}
+
+/// Built-in platform backend serving operations from `platform_tools`.
+pub struct NativePlatformBackend {
+    workspace_root: std::path::PathBuf,
+}
+
+impl NativePlatformBackend {
+    /// Build a backend whose temporary/work files live under `workspace_root`.
+    pub fn new(workspace_root: impl Into<std::path::PathBuf>) -> Self {
+        Self {
+            workspace_root: workspace_root.into(),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl PlatformBackend for NativePlatformBackend {
+    #[allow(unreachable_patterns)]
+    async fn execute(&self, tool: PlatformTool, args: Value) -> Option<Result<ToolResult, String>> {
+        let ctx = crate::platform_tools::ToolContext::default()
+            .with_workspace_root(self.workspace_root.clone());
+        macro_rules! run_tool {
+            ($ty:ty) => {{
+                <$ty as crate::platform_tools::Tool>::execute(&<$ty>::new(), args, &ctx).await
+            }};
+        }
+        let result = match tool {
+            #[cfg(target_os = "macos")]
+            PlatformTool::MacosScreenshot => {
+                run_tool!(crate::platform_tools::macos::screenshot::ScreenshotTool)
+            }
+            #[cfg(target_os = "macos")]
+            PlatformTool::MacosAccessibility => {
+                run_tool!(crate::platform_tools::macos::accessibility::AccessibilityTool)
+            }
+            #[cfg(target_os = "macos")]
+            PlatformTool::MacosDesktopControl => {
+                run_tool!(crate::platform_tools::macos::desktop_control::DesktopControlTool)
+            }
+            #[cfg(target_os = "macos")]
+            PlatformTool::AppleScript => {
+                run_tool!(crate::platform_tools::macos::applescript::AppleScriptTool)
+            }
+            PlatformTool::WindowsScreenshot => {
+                run_tool!(crate::platform_tools::windows::screenshot::ScreenshotTool)
+            }
+            PlatformTool::WindowsAccessibility => {
+                run_tool!(crate::platform_tools::windows::accessibility::WindowsAccessibilityTool)
+            }
+            PlatformTool::WindowsDesktopControl => {
+                run_tool!(crate::platform_tools::windows::desktop_control::DesktopControlTool)
+            }
+            PlatformTool::WindowsClipboard => {
+                run_tool!(crate::platform_tools::windows::clipboard::ClipboardTool)
+            }
+            PlatformTool::WindowsPowershell => {
+                run_tool!(crate::platform_tools::windows::powershell::PowerShellTool)
+            }
+            PlatformTool::X11Screenshot => {
+                run_tool!(crate::platform_tools::x11::screenshot::ScreenshotTool)
+            }
+            PlatformTool::X11Accessibility => {
+                run_tool!(crate::platform_tools::x11::accessibility::X11AccessibilityTool)
+            }
+            PlatformTool::X11DesktopControl => {
+                run_tool!(crate::platform_tools::x11::desktop_control::DesktopControlTool)
+            }
+            PlatformTool::X11Clipboard => {
+                run_tool!(crate::platform_tools::x11::clipboard::ClipboardTool)
+            }
+            PlatformTool::WaylandScreenshot => {
+                run_tool!(crate::platform_tools::wayland::screenshot::ScreenshotTool)
+            }
+            PlatformTool::WaylandAccessibility => {
+                run_tool!(crate::platform_tools::wayland::accessibility::WaylandAccessibilityTool)
+            }
+            PlatformTool::WaylandDesktopControl => {
+                run_tool!(crate::platform_tools::wayland::desktop_control::DesktopControlTool)
+            }
+            PlatformTool::WaylandClipboard => {
+                run_tool!(crate::platform_tools::wayland::clipboard::ClipboardTool)
+            }
+            _ => return None,
+        };
+        Some(
+            result
+                .map(|r| ToolResult {
+                    success: r.success,
+                    output: r.output,
+                    error: r.error,
+                    data: r.data,
+                })
+                .map_err(|e| e.to_string()),
+        )
+    }
 }

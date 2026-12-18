@@ -19,6 +19,7 @@ use crate::tools::process_runner::{ProcessError, ProcessRequest};
 pub(crate) use crate::computer::types::ui_tree_contains;
 #[cfg(test)]
 pub(crate) use crate::computer::wait::wait_for_condition;
+#[cfg(test)]
 pub(crate) use syscity_computer::platform_common::{
     apple_script_escape, powershell_literal, preview_chars,
 };
