@@ -32,6 +32,9 @@ if no section matches, the release falls back to auto-generated notes.
 
 ### Fixed
 
+- **Downloaded FFmpeg executable magic**: archive extraction now verifies
+  ELF/Mach-O/PE header bytes before installing/running the binary; new test.
+
 - **Reflection trace/checkpoint**: failure reflection computed by the session
   is appended to the recorded step result so run traces, checkpoints and
   handoff notes keep the root cause instead of dropping it after

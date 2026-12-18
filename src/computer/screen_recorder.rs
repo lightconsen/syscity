@@ -185,6 +185,7 @@ async fn download_ffmpeg(dest: &Path) -> crate::computer::Result<()> {
                     buf.len()
                 )));
             }
+            validate_executable_bytes(&buf)?;
             // Write a sibling temp and rename so a truncated write cannot be
             // mistaken for a complete cached binary.
             let tmp = dest.with_extension(format!("tmp-{}", uuid::Uuid::new_v4()));
@@ -264,6 +265,10 @@ async fn download_ffmpeg(dest: &Path) -> crate::computer::Result<()> {
     let found = find_file_recursively(&extract_dir, "ffmpeg").ok_or_else(|| {
         crate::computer::ComputerError::Other("ffmpeg binary not found in extracted archive".into())
     })?;
+    let bytes = std::fs::read(&found).map_err(|e| {
+        crate::computer::ComputerError::Other(format!("Read {}: {}", found.display(), e))
+    })?;
+    validate_executable_bytes(&bytes)?;
     set_executable(&found)?;
     std::fs::rename(&found, dest)
         .map_err(|e| crate::computer::ComputerError::Other(format!("move ffmpeg: {}", e)))?;
@@ -331,6 +336,10 @@ async fn download_ffmpeg(dest: &Path) -> crate::computer::Result<()> {
     let found = find_file_recursively(&extract_dir, "ffmpeg.exe").ok_or_else(|| {
         crate::computer::ComputerError::Other("ffmpeg.exe not found in extracted archive".into())
     })?;
+    let bytes = std::fs::read(&found).map_err(|e| {
+        crate::computer::ComputerError::Other(format!("Read {}: {}", found.display(), e))
+    })?;
+    validate_executable_bytes(&bytes)?;
     std::fs::rename(&found, dest)
         .map_err(|e| crate::computer::ComputerError::Other(format!("move ffmpeg.exe: {}", e)))?;
     std::fs::remove_dir_all(&extract_dir).ok();
@@ -344,6 +353,38 @@ async fn download_ffmpeg(_dest: &Path) -> crate::computer::Result<()> {
         "Automatic ffmpeg download not supported on this platform. Please install ffmpeg manually."
             .into(),
     ))
+}
+
+/// A downloaded executable must at least carry the platform's binary magic.
+/// This does not replace a pinned checksum/signature, but it rejects an HTML
+/// page, a script, or the wrong platform's archive before it is made
+/// executable and run.
+#[cfg(desktop_os)]
+fn validate_executable_bytes(bytes: &[u8]) -> crate::computer::Result<()> {
+    let ok = if cfg!(target_os = "macos") {
+        // Mach-O 32/64 (either byte order) or a universal/fat binary.
+        bytes.starts_with(&[0xcf, 0xfa, 0xed, 0xfe])
+            || bytes.starts_with(&[0xfe, 0xed, 0xfa, 0xcf])
+            || bytes.starts_with(&[0xce, 0xfa, 0xed, 0xfe])
+            || bytes.starts_with(&[0xfe, 0xed, 0xfa, 0xce])
+            || bytes.starts_with(&[0xca, 0xfe, 0xba, 0xbe])
+            || bytes.starts_with(&[0xbe, 0xba, 0xfe, 0xca])
+    } else if cfg!(target_os = "linux") {
+        bytes.starts_with(b"\x7fELF")
+    } else if cfg!(target_os = "windows") {
+        bytes.starts_with(b"MZ")
+    } else {
+        true
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(crate::computer::ComputerError::Other(format!(
+            "downloaded ffmpeg does not look like a {}-executable (first bytes: {:02x?})",
+            std::env::consts::OS,
+            &bytes[..bytes.len().min(8)]
+        )))
+    }
 }
 
 // Desktop unixes (linux/macos) chmod the downloaded ffmpeg; Windows and
@@ -1176,6 +1217,20 @@ mod tests {
             width,
             height,
         }
+    }
+
+    #[cfg(desktop_os)]
+    #[test]
+    fn a_download_must_carry_the_platform_executable_magic() {
+        let good: &[u8] = if cfg!(target_os = "macos") {
+            &[0xcf, 0xfa, 0xed, 0xfe, 0, 0, 0]
+        } else if cfg!(target_os = "linux") {
+            b"\x7fELFrest"
+        } else {
+            b"MZrest"
+        };
+        assert!(validate_executable_bytes(good).is_ok());
+        assert!(validate_executable_bytes(b"<!DOCTYPE html>").is_err());
     }
 
     #[test]
