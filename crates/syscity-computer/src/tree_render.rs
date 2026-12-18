@@ -12,7 +12,7 @@
 
 use std::collections::HashMap;
 
-use crate::computer::types::UiElement;
+use crate::types::UiElement;
 
 /// The rendered tree section of a `screen_state` result.
 ///

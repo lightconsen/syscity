@@ -38,8 +38,6 @@
 
 use std::sync::{Arc, RwLock};
 
-use crate::hooks::matcher::glob_match;
-
 /// The apps a session may act on, shared with whoever can change the answer.
 ///
 /// Shared rather than copied because the tool's session outlives a `config.set`:
@@ -273,4 +271,20 @@ mod tests {
         assert!(shared.refusal(Some("Safari")).is_some(), "the clone sees the new list");
         assert_eq!(shared.refusal(Some("Finder")), None);
     }
+}
+
+fn glob_match(pattern: &str, text: &str) -> bool {
+    if pattern == "*" {
+        return true;
+    }
+    if let Some(rest) = pattern.strip_prefix('*') {
+        if let Some(needle) = rest.strip_suffix('*') {
+            return text.contains(needle);
+        }
+        return text.ends_with(rest);
+    }
+    if let Some(prefix) = pattern.strip_suffix('*') {
+        return text.starts_with(prefix);
+    }
+    text == pattern
 }

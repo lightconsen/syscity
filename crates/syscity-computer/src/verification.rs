@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::computer::{ActionResult, ComputerAdapter, ComputerError, Result, Screenshot};
+use crate::{ActionResult, ComputerAdapter, ComputerError, Result, Screenshot};
 
 /// Criteria used to verify that an action produced the expected outcome.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -99,11 +99,7 @@ impl VerificationEngine {
         match criteria {
             VerificationCriteria::UiTreeContains { role, label } => {
                 let tree = self.adapter.read_ui_tree(None).await?;
-                Ok(crate::computer::platform::common::ui_tree_contains(
-                    &tree,
-                    role,
-                    label.as_deref(),
-                ))
+                Ok(crate::types::ui_tree_contains(&tree, role, label.as_deref()))
             }
             VerificationCriteria::ScreenshotChanged { max_pixel_diff } => {
                 let before = baseline.ok_or_else(|| {
@@ -123,7 +119,7 @@ impl VerificationEngine {
             VerificationCriteria::ProcessRunning { name } => {
                 self.adapter
                     .wait_for(
-                        crate::computer::WaitCondition::ProcessRunning { name: name.clone() },
+                        crate::WaitCondition::ProcessRunning { name: name.clone() },
                         Duration::from_secs(1),
                     )
                     .await
@@ -131,7 +127,7 @@ impl VerificationEngine {
             VerificationCriteria::ProcessExited { name } => {
                 self.adapter
                     .wait_for(
-                        crate::computer::WaitCondition::ProcessExited { name: name.clone() },
+                        crate::WaitCondition::ProcessExited { name: name.clone() },
                         Duration::from_secs(1),
                     )
                     .await
@@ -139,9 +135,7 @@ impl VerificationEngine {
             VerificationCriteria::WindowTitleContains { pattern } => {
                 self.adapter
                     .wait_for(
-                        crate::computer::WaitCondition::WindowTitleContains {
-                            pattern: pattern.clone(),
-                        },
+                        crate::WaitCondition::WindowTitleContains { pattern: pattern.clone() },
                         Duration::from_secs(1),
                     )
                     .await
@@ -149,7 +143,7 @@ impl VerificationEngine {
             VerificationCriteria::FileExists { path } => {
                 self.adapter
                     .wait_for(
-                        crate::computer::WaitCondition::FileExists { path: path.clone() },
+                        crate::WaitCondition::FileExists { path: path.clone() },
                         Duration::from_secs(1),
                     )
                     .await
@@ -165,7 +159,7 @@ impl VerificationEngine {
 /// Returns 0 for identical images. Otherwise counts differing bytes
 /// between the decoded PNG data. A future enhancement could decode the
 /// PNGs and count per-pixel differences using the `image` crate.
-pub(crate) fn compute_screenshot_diff(a: &Screenshot, b: &Screenshot) -> u32 {
+pub fn compute_screenshot_diff(a: &Screenshot, b: &Screenshot) -> u32 {
     if a.base64 == b.base64 {
         return 0;
     }

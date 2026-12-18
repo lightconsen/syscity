@@ -28,8 +28,8 @@
 //! is folded: with no geometry there is no visibility question to answer, and
 //! guessing would silently hide windows on a machine that does have a screen.
 
-use crate::computer::display::DisplayGeometry;
-use crate::computer::types::{Rect, UiElement};
+use crate::display::DisplayGeometry;
+use crate::types::{Rect, UiElement};
 
 /// How a pruned tree came out, for the run summary.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
@@ -239,8 +239,8 @@ fn fold(root: &UiElement) -> UiElement {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::computer::display::{DisplayGeometry, DisplayInfo};
-    use crate::computer::types::Tri;
+    use crate::display::{DisplayGeometry, DisplayInfo};
+    use crate::types::Tri;
 
     fn display() -> DisplayGeometry {
         DisplayGeometry::new(vec![DisplayInfo::new(0, 0, 1920, 1080).primary()])
@@ -478,7 +478,7 @@ mod tests {
     /// hundred-line budget the main window must still be inside the outline.
     #[test]
     fn the_line_budget_reaches_the_main_window() {
-        use crate::computer::tree_render::TreeOutline;
+        use crate::tree_render::TreeOutline;
 
         let main = window(
             "Untitled Project",
@@ -516,7 +516,7 @@ mod tests {
     /// alone does not fix, and the reason `prune` orders as well as folds.
     #[test]
     fn a_tight_budget_reaches_the_main_window_when_both_windows_are_on_screen() {
-        use crate::computer::tree_render::TreeOutline;
+        use crate::tree_render::TreeOutline;
 
         let main = window(
             "Untitled Project",

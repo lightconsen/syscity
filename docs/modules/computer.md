@@ -14,6 +14,11 @@ ComputerAdapter  ←── Unified interface
 ToolRegistry ──→ CapabilitySet ──→ xdotool / SendKeys / AXUIElement
 ```
 
+- **`crates/syscity-computer`** — independent workspace crate holding the
+  driver-layer slice (adapter trait/errors, `types`, `display`, `element_index`,
+  `budget`, `verification`, `sensitive_ui`, `app_scope`, tree budget/render,
+  screenshot encoder, screen recorder, watch/watch registry); re-exported here
+  as `syscity::computer::*`
 - **`ComputerAdapter` trait** — Cross-platform adapter for desktop perception and action
 - **`types.rs`** — Core types: `DesktopAction`, `Screenshot`, `UiElement`, `Rect`, `Point`, etc.
 - **`system.rs`** — System information gathering
@@ -21,10 +26,6 @@ ToolRegistry ──→ CapabilitySet ──→ xdotool / SendKeys / AXUIElement
 - **`use_loop.rs`** — `ComputerUseLoop` with `LoopDecision` parsing for iterative desktop interaction
 - **`rollback.rs`** — `RollbackManager` with snapshot-based state restoration
 - **`headless.rs`** — `HeadlessComputerAdapter` with virtual display support
-- **`fs_watch.rs`** — `FileWatcher` for directory and file change monitoring
-- **`network.rs`** — `NetworkInspector` for port scanning and firewall inspection
-- **`log_aggregator.rs`** — `LogAggregator` for system log collection and alerting
-- **`audio.rs`** — `AudioCapture` for audio event detection
 - **`screen_recorder.rs`** — `ScreenRecorder` for video capture
 - **`screenshot_encoder.rs`** — Screenshot encoding utilities
 - **`sensitive_ui.rs`** — Sensitive UI element detection and masking

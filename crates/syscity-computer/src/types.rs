@@ -4,6 +4,7 @@
 //! behind a unified interface used by the Agent / Planner layers.
 
 use serde::{Deserialize, Serialize};
+use sha2::Digest;
 
 /// A point on screen in logical coordinates (0-1920 range, DPI independent).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -514,17 +515,17 @@ pub fn accessibility_read_error(
     data: Option<&serde_json::Value>,
     message: &str,
     timed_out: bool,
-) -> crate::computer::ComputerError {
+) -> crate::ComputerError {
     let needs_permission = data
         .and_then(|d| d.get("needs_permission"))
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
     if needs_permission {
-        crate::computer::ComputerError::AccessibilityDenied
+        crate::ComputerError::AccessibilityDenied
     } else if timed_out || message.to_ascii_lowercase().contains("timed out") {
-        crate::computer::ComputerError::Timeout
+        crate::ComputerError::Timeout
     } else {
-        crate::computer::ComputerError::ToolFailed(message.to_string())
+        crate::ComputerError::ToolFailed(message.to_string())
     }
 }
 
@@ -693,19 +694,41 @@ impl Screenshot {
     }
 }
 
-#[cfg(test)]
+/// Whether any element in the tree (including nested children) matches the
+/// role, and the label substring when one was named. Shared by verification
+/// and the adapter wait loops.
+pub fn ui_tree_contains(roots: &[UiElement], role: &str, label: Option<&str>) -> bool {
+    fn walk(nodes: &[UiElement], role: &str, label: Option<&str>) -> bool {
+        nodes.iter().any(|element| {
+            let role_ok = element.role.eq_ignore_ascii_case(role);
+            let label_ok = match label {
+                None => true,
+                Some(needle) => element
+                    .label
+                    .as_deref()
+                    .is_some_and(|el| el.contains(needle)),
+            };
+            (role_ok && label_ok) || walk(&element.children, role, label)
+        })
+    }
+    walk(roots, role, label)
+}
+
+/// Helpers for deterministic test frames.
 impl Screenshot {
     /// A real, decodable screenshot whose pixels vary deterministically with
     /// `tag`. Tests that compare frames must feed the pixel-diff path valid
     /// images (a tag string is not a PNG and is correctly rejected as
     /// unreadable by the vision decoder).
-    pub(crate) fn test_frame(tag: &str) -> Self {
+    #[doc(hidden)]
+    pub fn test_frame(tag: &str) -> Self {
         Self::test_frame_sized(tag, 64, 64)
     }
 
     /// A real, decodable `width × height` test frame whose solid colour is a
     /// deterministic function of `tag`.
-    pub(crate) fn test_frame_sized(tag: &str, width: u32, height: u32) -> Self {
+    #[doc(hidden)]
+    pub fn test_frame_sized(tag: &str, width: u32, height: u32) -> Self {
         #[cfg(feature = "vision")]
         {
             use base64::Engine as _;
@@ -751,7 +774,7 @@ impl Screenshot {
 /// store key.
 pub fn digest_of_base64(base64: &str) -> Option<String> {
     let bytes = base64_bytes(base64)?;
-    Some(crate::attachments::digest_of_bytes(&bytes))
+    Some(format!("sha256:{}", hex::encode(sha2::Sha256::digest(&bytes))))
 }
 
 /// Decode a standard base64 payload, or `None` when it is empty or invalid.
@@ -760,7 +783,7 @@ pub fn digest_of_base64(base64: &str) -> Option<String> {
 /// handed it — to read the picture's real size — before it can build a
 /// `Screenshot`, and decoding it a second way would be a second definition of
 /// what the payload is.
-pub(crate) fn base64_bytes(base64: &str) -> Option<Vec<u8>> {
+pub fn base64_bytes(base64: &str) -> Option<Vec<u8>> {
     if base64.is_empty() {
         return None;
     }
@@ -1739,23 +1762,23 @@ mod tests {
     fn a_missing_permission_is_not_a_timeout() {
         let data = serde_json::json!({ "needs_permission": true });
         let err = accessibility_read_error(Some(&data), "timed out", true);
-        assert!(matches!(err, crate::computer::ComputerError::AccessibilityDenied), "{err:?}");
+        assert!(matches!(err, crate::ComputerError::AccessibilityDenied), "{err:?}");
     }
 
     #[test]
     fn a_read_that_ran_out_of_time_is_a_timeout() {
         let err = accessibility_read_error(None, "osascript timed out after 15 seconds", false);
-        assert!(matches!(err, crate::computer::ComputerError::Timeout), "{err:?}");
+        assert!(matches!(err, crate::ComputerError::Timeout), "{err:?}");
         // Many producers only put the fact in the flag.
         let err = accessibility_read_error(None, "", true);
-        assert!(matches!(err, crate::computer::ComputerError::Timeout), "{err:?}");
+        assert!(matches!(err, crate::ComputerError::Timeout), "{err:?}");
     }
 
     #[test]
     fn any_other_read_failure_keeps_its_message() {
         let err = accessibility_read_error(None, "PowerShell spawn error: not found", false);
         match err {
-            crate::computer::ComputerError::ToolFailed(message) => {
+            crate::ComputerError::ToolFailed(message) => {
                 assert!(message.contains("PowerShell spawn error"), "{message}");
             }
             other => panic!("expected ToolFailed, got {other:?}"),

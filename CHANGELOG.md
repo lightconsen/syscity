@@ -30,6 +30,21 @@ if no section matches, the release falls back to auto-generated notes.
 - **UTF-8-safe previews**: clipboard/log truncation counts characters rather
   than slicing bytes (no panic on CJK/emoji boundaries).
 
+- **New workspace crate `crates/syscity-computer`** (first driver-layer slice):
+  the adapter trait/errors, `types`, `display`, `element_index`, `budget`,
+  `verification`, `sensitive_ui`, `app_scope`, tree budget/render,
+  screenshot encoder, screen recorder, and watch/watch-registry now live in
+  an independent crate; `syscity::computer::*` re-exports them unchanged.
+  CI and `scripts/ci-check.sh` run the crate's tests with and without
+  `vision`.
+
+### Removed
+
+- Unwired computer modules `audio` (cpal microphone capture), `network`,
+  `fs_watch`, `log_aggregator` and `ProcessMonitor` in `system.rs`, plus their
+  exports/tests and the now-unused `cpal` dependency. They had no production
+  callers; removal trims dead surface and dependency weight.
+
 ### Fixed
 
 - **Downloaded FFmpeg executable magic**: archive extraction now verifies

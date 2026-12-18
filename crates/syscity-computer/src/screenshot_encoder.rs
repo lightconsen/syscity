@@ -9,7 +9,7 @@
 //! ```rust,no_run
 //! use std::path::Path;
 //!
-//! use syscity::computer::screenshot_encoder::{NetworkCondition, ScreenshotEncoder};
+//! use syscity_computer::screenshot_encoder::{NetworkCondition, ScreenshotEncoder};
 //!
 //! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
 //! let encoder = ScreenshotEncoder::detect()
@@ -189,11 +189,7 @@ impl ScreenshotEncoder {
     ///
     /// Returns the path to the optimized file (may be the same as input if
     /// compression failed or the backend is unavailable).
-    pub async fn encode(
-        &self,
-        input: &Path,
-        network: NetworkCondition,
-    ) -> crate::computer::Result<PathBuf> {
+    pub async fn encode(&self, input: &Path, network: NetworkCondition) -> crate::Result<PathBuf> {
         let format = network.preferred_format();
         let is_png = format == "png";
         let out_path = input.with_extension(if is_png { "opt.png" } else { "opt.jpg" });

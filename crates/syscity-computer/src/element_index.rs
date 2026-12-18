@@ -32,7 +32,7 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::computer::types::{AxAction, ClickTarget, Point, Tri, UiElement};
+use crate::types::{AxAction, ClickTarget, Point, Tri, UiElement};
 
 /// Monotonic snapshot counter, process-wide.
 static NEXT_SNAPSHOT: AtomicU64 = AtomicU64::new(1);
@@ -136,7 +136,7 @@ pub struct ResolvedElement {
     /// A hit test cannot compare rectangles across calls (it reports the
     /// element the system would route an event to, from its own read), but
     /// the bounds are the one geometric fact the caller may want to show.
-    pub bounds: Option<crate::computer::types::Rect>,
+    pub bounds: Option<crate::types::Rect>,
     /// Child-index path from the window, for platforms that can address an
     /// element structurally (macOS `UI element N of ...`).
     pub path: Vec<usize>,
@@ -216,9 +216,9 @@ impl ActionTarget {
     }
 
     /// The coordinates of this target, or why there are none.
-    pub fn coordinates(&self) -> crate::computer::Result<Point> {
+    pub fn coordinates(&self) -> crate::Result<Point> {
         self.point.ok_or_else(|| {
-            crate::computer::ComputerError::ElementNotFound(
+            crate::ComputerError::ElementNotFound(
                 "the element has no readable geometry, so it cannot be clicked — target it by \
                  element id (the accessibility rung) or by screen coordinates"
                     .to_string(),
@@ -323,7 +323,7 @@ pub struct Candidate {
     pub id: String,
     pub role: String,
     pub label: Option<String>,
-    pub bounds: Option<crate::computer::Rect>,
+    pub bounds: Option<crate::Rect>,
 }
 
 impl Candidate {
@@ -390,8 +390,8 @@ impl ResolveError {
     /// place stayed wrong in the others — and the snapshot id in the stale
     /// message was formatted for the old 8-digit ids long after ids grew a
     /// salt.
-    pub fn into_computer_error(self) -> crate::computer::ComputerError {
-        use crate::computer::ComputerError as E;
+    pub fn into_computer_error(self) -> crate::ComputerError {
+        use crate::ComputerError as E;
         match self {
             // A stale id is its own class: re-reading the tree, not re-aiming,
             // is what fixes it.
@@ -763,7 +763,7 @@ impl SnapshotCache {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::computer::types::Rect;
+    use crate::types::Rect;
 
     fn element(role: &str, label: Option<&str>, x: i32, y: i32) -> UiElement {
         UiElement {
@@ -809,7 +809,7 @@ mod tests {
     /// Each resolution failure keeps its own class and its own next step.
     #[test]
     fn resolution_failures_map_to_their_own_error_classes() {
-        use crate::computer::ComputerError;
+        use crate::ComputerError;
         let stale = ResolveError::Stale {
             snapshot: 0x1234_5678_0000_0005,
             reason: StaleReason::NeverStored,
@@ -853,37 +853,6 @@ mod tests {
         let unread_text = ResolveError::Unread { query: "label~Save".into() }.to_string();
         assert!(unread_text.contains("no tree at all"), "{unread_text}");
         assert!(!unread_text.contains("max_depth"), "{unread_text}");
-        // The classes are what a caller branches on, so they must differ.
-        use crate::error::ComputerErrorCode;
-        let codes: Vec<&str> = [
-            ResolveError::Stale {
-                snapshot: 1,
-                reason: StaleReason::Evicted,
-            }
-            .into_computer_error(),
-            ResolveError::NotFound("x".into()).into_computer_error(),
-            ResolveError::Ambiguous {
-                query: "q".into(),
-                count: 2,
-                candidates: vec![],
-            }
-            .into_computer_error(),
-            ResolveError::Incomplete { query: "q".into(), searched: 1 }.into_computer_error(),
-            ResolveError::Unread { query: "q".into() }.into_computer_error(),
-        ]
-        .iter()
-        .map(|e| ComputerErrorCode::of(e).0.as_str())
-        .collect();
-        assert_eq!(
-            codes,
-            vec![
-                "desktop.stale_ref",
-                "desktop.element_not_found",
-                "desktop.ambiguous_target",
-                "desktop.tree_incomplete",
-                "desktop.tree_incomplete",
-            ]
-        );
     }
 
     /// The counter restarts in every process; the salt is what stops an id

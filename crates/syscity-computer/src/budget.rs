@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
-use crate::computer::ComputerError;
+use crate::ComputerError;
 
 /// How long one step may take, from its first call to its last.
 ///

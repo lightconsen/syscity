@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use super::types::{Rect, Screenshot};
+use crate::types::{Rect, Screenshot};
 
 /// How long a detected display layout is trusted.
 pub const GEOMETRY_TTL: Duration = Duration::from_secs(60);
@@ -209,7 +209,7 @@ impl CoordinateSpace {
     /// with no size is not a screen to map from, and a mapping invented for it
     /// would put every control at an arbitrary point.
     pub fn for_region(
-        region: crate::computer::types::Rect,
+        region: crate::types::Rect,
         image_width: u32,
         image_height: u32,
     ) -> Option<Self> {
@@ -370,7 +370,7 @@ async fn run_probe(program: &str, args: &[&str]) -> Option<String> {
 /// bottom-left-origin global space into the top-left-origin space that
 /// CGEvent clicks and accessibility bounds use.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub(crate) const MACOS_SCREEN_SCRIPT: &str = r#"
+pub const MACOS_SCREEN_SCRIPT: &str = r#"
 ObjC.import('AppKit');
 var screens = $.NSScreen.screens.js;
 if (screens.length === 0) throw new Error('no screens');
@@ -401,7 +401,7 @@ async fn probe_macos() -> DisplayGeometry {
 /// Only the caller is cfg-gated, so the tests below can cover the parser on
 /// any host.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub(crate) fn parse_macos_screens(output: &str) -> DisplayGeometry {
+pub fn parse_macos_screens(output: &str) -> DisplayGeometry {
     let mut displays = Vec::new();
     for line in output.lines().map(str::trim).filter(|l| !l.is_empty()) {
         if let Ok(value) = serde_json::from_str::<serde_json::Value>(line) {
@@ -433,7 +433,7 @@ fn display_from_json(value: &serde_json::Value) -> Option<DisplayInfo> {
 }
 
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-pub(crate) const WINDOWS_SCREEN_SCRIPT: &str = r#"
+pub const WINDOWS_SCREEN_SCRIPT: &str = r#"
 Add-Type -AssemblyName System.Windows.Forms
 [System.Windows.Forms.Screen]::AllScreens | ForEach-Object {
   '{0}|{1}|{2}|{3}|{4}|{5}' -f $_.Bounds.X, $_.Bounds.Y, $_.Bounds.Width, $_.Bounds.Height, $_.Primary, $_.DeviceName
@@ -460,7 +460,7 @@ async fn probe_windows() -> DisplayGeometry {
 
 /// Parse `x|y|w|h|primary|name` lines from `System.Windows.Forms.Screen`.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-pub(crate) fn parse_windows_screens(output: &str) -> DisplayGeometry {
+pub fn parse_windows_screens(output: &str) -> DisplayGeometry {
     let mut displays = Vec::new();
     for line in output.lines().map(str::trim).filter(|l| !l.is_empty()) {
         let fields: Vec<&str> = line.split('|').collect();
@@ -504,7 +504,7 @@ async fn probe_linux() -> DisplayGeometry {
 
 /// Parse `xrandr --query` output: connected outputs with a `WxH+X+Y` geometry.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(crate) fn parse_xrandr_query(output: &str) -> DisplayGeometry {
+pub fn parse_xrandr_query(output: &str) -> DisplayGeometry {
     let mut displays = Vec::new();
     for line in output.lines() {
         let mut fields = line.split_whitespace();
@@ -546,7 +546,7 @@ fn parse_x11_geometry(text: &str) -> Option<DisplayInfo> {
 
 /// Parse the single `dimensions: WxH pixels` line from `xdpyinfo`.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(crate) fn parse_xdpyinfo(output: &str) -> DisplayGeometry {
+pub fn parse_xdpyinfo(output: &str) -> DisplayGeometry {
     for line in output.lines() {
         if let Some(rest) = line.trim().strip_prefix("dimensions:") {
             if let Some(token) = rest.split_whitespace().next() {

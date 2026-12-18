@@ -9,8 +9,8 @@
 //! # Usage
 //!
 //! ```rust
-//! use syscity::computer::sensitive_ui::SensitiveUiDetector;
-//! use syscity::computer::types::{Rect, Tri, UiElement};
+//! use syscity_computer::sensitive_ui::SensitiveUiDetector;
+//! use syscity_computer::types::{Rect, Tri, UiElement};
 //!
 //! let detector = SensitiveUiDetector::new();
 //! let ui_tree = UiElement {
@@ -40,7 +40,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::computer::types::UiElement;
+use crate::types::UiElement;
 
 /// Category of sensitive UI detected.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -94,8 +94,8 @@ pub struct SensitiveUiFinding {
 /// a line the model cannot act on. [`scan_sensitive`] (which counts) is the one
 /// for the summary sentence.
 ///
-/// [`TreeOutline::push_tree`]: crate::computer::tree_render::TreeOutline::push_tree
-/// [`scan_sensitive`]: crate::computer::sensitive_ui::scan_sensitive
+/// [`TreeOutline::push_tree`]: crate::tree_render::TreeOutline::push_tree
+/// [`scan_sensitive`]: crate::sensitive_ui::scan_sensitive
 pub fn sensitive_markers(roots: &[UiElement]) -> std::collections::HashMap<String, &'static str> {
     let detector = SensitiveUiDetector::new();
     let mut markers = std::collections::HashMap::new();
@@ -353,9 +353,9 @@ mod tests {
             role: role.to_string(),
             label: label.map(String::from),
             value: None,
-            bounds: Some(crate::computer::types::Rect::new(0, 0, 100, 30)),
-            enabled: crate::computer::Tri::Known(true),
-            focused: crate::computer::Tri::Unknown,
+            bounds: Some(crate::types::Rect::new(0, 0, 100, 30)),
+            enabled: crate::Tri::Known(true),
+            focused: crate::Tri::Unknown,
             actions: None,
             children: vec![],
             children_count: None,
@@ -401,9 +401,9 @@ mod tests {
             role: "dialog".to_string(),
             label: Some("Are you sure you want to delete?".to_string()),
             value: None,
-            bounds: Some(crate::computer::types::Rect::new(0, 0, 400, 200)),
-            enabled: crate::computer::Tri::Known(true),
-            focused: crate::computer::Tri::Unknown,
+            bounds: Some(crate::types::Rect::new(0, 0, 400, 200)),
+            enabled: crate::Tri::Known(true),
+            focused: crate::Tri::Unknown,
             actions: None,
             children: vec![],
             children_count: None,

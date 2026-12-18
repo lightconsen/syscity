@@ -12,7 +12,7 @@
 //!
 //! # Frames, not a stream of bytes
 //!
-//! Each tick is one ordinary [`Screenshot`](crate::computer::Screenshot), the
+//! Each tick is one ordinary [`Screenshot`](crate::Screenshot), the
 //! same thing `computer.status` reports and the same thing a model is shown.
 //! Not a video codec: the viewer is a person checking "is it doing what I
 //! asked", a screenshot every second is legible for that, and a capture path
@@ -35,7 +35,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::computer::ComputerAdapter;
+use crate::ComputerAdapter;
 
 /// How long one capture may take before the frame is dropped.
 ///
@@ -131,9 +131,7 @@ pub struct CaptureFailure {
 ///
 /// Returns the screenshot or a reason — never hangs, which is the property that
 /// makes the loop safe to leave running.
-pub async fn capture_once(
-    adapter: &Arc<dyn ComputerAdapter>,
-) -> Result<crate::computer::Screenshot, String> {
+pub async fn capture_once(adapter: &Arc<dyn ComputerAdapter>) -> Result<crate::Screenshot, String> {
     match tokio::time::timeout(CAPTURE_TIMEOUT, adapter.screenshot(None)).await {
         Ok(Ok(shot)) => Ok(shot),
         Ok(Err(e)) => Err(e.to_string()),
@@ -154,7 +152,7 @@ pub fn frame_from(
     watch_id: &str,
     frame: u64,
     elapsed: Duration,
-    shot: &crate::computer::Screenshot,
+    shot: &crate::Screenshot,
 ) -> WatchedFrame {
     WatchedFrame {
         watch_id: watch_id.to_string(),
@@ -172,7 +170,7 @@ pub fn frame_from(
 /// capture path may hand back a re-encoded JPEG (`maybe_encode_screenshot`),
 /// and a mismatched type makes an `<img>` show a broken icon for a frame that
 /// is perfectly fine.
-fn media_type(shot: &crate::computer::Screenshot) -> &'static str {
+fn media_type(shot: &crate::Screenshot) -> &'static str {
     use base64::Engine;
     let Ok(bytes) = base64::engine::general_purpose::STANDARD
         .decode(shot.base64.get(..32).unwrap_or(&shot.base64))
@@ -195,8 +193,8 @@ fn media_type(shot: &crate::computer::Screenshot) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::computer::types::{Rect, Screenshot, UiElement};
-    use crate::computer::{ActionResult, ActionTarget, ComputerError, DesktopAction};
+    use crate::types::{Rect, Screenshot, UiElement};
+    use crate::{ActionResult, ActionTarget, ComputerError, DesktopAction};
     use async_trait::async_trait;
 
     fn png_shot() -> Screenshot {
@@ -266,36 +264,24 @@ mod tests {
 
     #[async_trait]
     impl ComputerAdapter for HungAdapter {
-        async fn screenshot(&self, _r: Option<Rect>) -> crate::computer::Result<Screenshot> {
+        async fn screenshot(&self, _r: Option<Rect>) -> crate::Result<Screenshot> {
             std::future::pending::<()>().await;
             unreachable!()
         }
-        async fn read_ui_tree(
-            &self,
-            _app: Option<&str>,
-        ) -> crate::computer::Result<Vec<UiElement>> {
+        async fn read_ui_tree(&self, _app: Option<&str>) -> crate::Result<Vec<UiElement>> {
             Ok(Vec::new())
         }
-        async fn execute(&self, _a: DesktopAction) -> crate::computer::Result<ActionResult> {
+        async fn execute(&self, _a: DesktopAction) -> crate::Result<ActionResult> {
             Ok(ActionResult::success("no"))
         }
-        async fn wait_for(
-            &self,
-            _c: crate::computer::WaitCondition,
-            _t: Duration,
-        ) -> crate::computer::Result<bool> {
+        async fn wait_for(&self, _c: crate::WaitCondition, _t: Duration) -> crate::Result<bool> {
             Ok(true)
         }
-        async fn resolve_target(
-            &self,
-            _t: &crate::computer::ClickTarget,
-        ) -> crate::computer::Result<ActionTarget> {
+        async fn resolve_target(&self, _t: &crate::ClickTarget) -> crate::Result<ActionTarget> {
             Err(ComputerError::UnsupportedPlatform("no".into()))
         }
-        async fn display_geometry(
-            &self,
-        ) -> crate::computer::Result<crate::computer::display::DisplayGeometry> {
-            Ok(crate::computer::display::DisplayGeometry::default())
+        async fn display_geometry(&self) -> crate::Result<crate::display::DisplayGeometry> {
+            Ok(crate::display::DisplayGeometry::default())
         }
     }
 

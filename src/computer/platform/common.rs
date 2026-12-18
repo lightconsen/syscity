@@ -491,20 +491,7 @@ pub(crate) fn ui_tree_contains(
     role: &str,
     label: Option<&str>,
 ) -> bool {
-    fn walk(nodes: &[crate::computer::types::UiElement], role: &str, label: Option<&str>) -> bool {
-        nodes.iter().any(|element| {
-            let role_ok = element.role.eq_ignore_ascii_case(role);
-            let label_ok = match label {
-                None => true,
-                Some(needle) => element
-                    .label
-                    .as_deref()
-                    .is_some_and(|el| el.contains(needle)),
-            };
-            (role_ok && label_ok) || walk(&element.children, role, label)
-        })
-    }
-    walk(roots, role, label)
+    crate::computer::types::ui_tree_contains(roots, role, label)
 }
 
 /// Whether a process with that exact name is no longer running.

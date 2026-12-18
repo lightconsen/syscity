@@ -10,7 +10,7 @@
 //! ```rust,no_run
 //! use std::time::Duration;
 //!
-//! use syscity::computer::screen_recorder::{RecorderConfig, ScreenRecorder};
+//! use syscity_computer::screen_recorder::{RecorderConfig, ScreenRecorder};
 //!
 //! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
 //! let mut recorder = ScreenRecorder::new(RecorderConfig::default())?;
@@ -68,7 +68,7 @@ async fn check_ffmpeg_on_path() -> Option<PathBuf> {
 }
 
 /// Resolve the ffmpeg binary: PATH → cache → auto-download.
-pub async fn resolve_or_download_ffmpeg() -> crate::computer::Result<PathBuf> {
+pub async fn resolve_or_download_ffmpeg() -> crate::Result<PathBuf> {
     // 1. Already on PATH
     if let Some(path) = check_ffmpeg_on_path().await {
         return Ok(path);
@@ -90,7 +90,7 @@ pub async fn resolve_or_download_ffmpeg() -> crate::computer::Result<PathBuf> {
     info!("ffmpeg not found on PATH — downloading static build to {}", cache.display());
     if let Some(parent) = cache.parent() {
         std::fs::create_dir_all(parent).map_err(|e| {
-            crate::computer::ComputerError::Other(format!(
+            crate::ComputerError::Other(format!(
                 "Cannot create cache dir {}: {}",
                 parent.display(),
                 e
@@ -103,20 +103,18 @@ pub async fn resolve_or_download_ffmpeg() -> crate::computer::Result<PathBuf> {
 
 /// Download raw bytes from a URL (up to 120 s timeout).
 #[cfg(desktop_os)] // only the desktop ffmpeg downloaders call this
-async fn download_bytes(url: &str) -> crate::computer::Result<Vec<u8>> {
+async fn download_bytes(url: &str) -> crate::Result<Vec<u8>> {
     let response = reqwest::Client::builder()
         .timeout(Duration::from_secs(120))
         .user_agent("syscity/0.1")
         .build()
-        .map_err(|e| crate::computer::ComputerError::Other(format!("HTTP client: {}", e)))?
+        .map_err(|e| crate::ComputerError::Other(format!("HTTP client: {}", e)))?
         .get(url)
         .send()
         .await
-        .map_err(|e| {
-            crate::computer::ComputerError::Other(format!("Download failed ({}): {}", url, e))
-        })?;
+        .map_err(|e| crate::ComputerError::Other(format!("Download failed ({}): {}", url, e)))?;
     if !response.status().is_success() {
-        return Err(crate::computer::ComputerError::Other(format!(
+        return Err(crate::ComputerError::Other(format!(
             "Download returned HTTP {} for {}",
             response.status(),
             url
@@ -126,7 +124,7 @@ async fn download_bytes(url: &str) -> crate::computer::Result<Vec<u8>> {
         .bytes()
         .await
         .map(|b| b.to_vec())
-        .map_err(|e| crate::computer::ComputerError::Other(format!("Download body: {}", e)))
+        .map_err(|e| crate::ComputerError::Other(format!("Download body: {}", e)))
 }
 
 /// Reject empty bodies and HTML error pages before handing bytes to an
@@ -134,9 +132,9 @@ async fn download_bytes(url: &str) -> crate::computer::Result<Vec<u8>> {
 /// release manifest; this at least stops the common captive-portal/error-page
 /// response from being treated as an archive.
 #[cfg(desktop_os)]
-fn ensure_plausible_download(data: &[u8]) -> crate::computer::Result<()> {
+fn ensure_plausible_download(data: &[u8]) -> crate::Result<()> {
     if data.len() < 1024 {
-        return Err(crate::computer::ComputerError::Other(format!(
+        return Err(crate::ComputerError::Other(format!(
             "download is implausibly small ({} bytes)",
             data.len()
         )));
@@ -144,7 +142,7 @@ fn ensure_plausible_download(data: &[u8]) -> crate::computer::Result<()> {
     let head = String::from_utf8_lossy(&data[..data.len().min(512)]);
     let trimmed = head.trim_start().to_ascii_lowercase();
     if trimmed.starts_with('<') || trimmed.contains("<!doctype html") || trimmed.contains("<html") {
-        return Err(crate::computer::ComputerError::Other(
+        return Err(crate::ComputerError::Other(
             "download returned an HTML page instead of an archive".to_string(),
         ));
     }
@@ -153,7 +151,7 @@ fn ensure_plausible_download(data: &[u8]) -> crate::computer::Result<()> {
 
 /// Download a static ffmpeg binary for the current platform.
 #[cfg(target_os = "macos")]
-async fn download_ffmpeg(dest: &Path) -> crate::computer::Result<()> {
+async fn download_ffmpeg(dest: &Path) -> crate::Result<()> {
     use std::io::Read;
 
     use zip::ZipArchive;
@@ -164,23 +162,23 @@ async fn download_ffmpeg(dest: &Path) -> crate::computer::Result<()> {
 
     let cursor = std::io::Cursor::new(data);
     let mut archive = ZipArchive::new(cursor)
-        .map_err(|e| crate::computer::ComputerError::Other(format!("Read zip: {}", e)))?;
+        .map_err(|e| crate::ComputerError::Other(format!("Read zip: {}", e)))?;
 
     let mut extracted = false;
     for i in 0..archive.len() {
-        let mut entry = archive.by_index(i).map_err(|e| {
-            crate::computer::ComputerError::Other(format!("Zip entry {}: {}", i, e))
-        })?;
-        let name = entry.name().map_err(|e| {
-            crate::computer::ComputerError::Other(format!("Zip entry name {}: {}", i, e))
-        })?;
+        let mut entry = archive
+            .by_index(i)
+            .map_err(|e| crate::ComputerError::Other(format!("Zip entry {}: {}", i, e)))?;
+        let name = entry
+            .name()
+            .map_err(|e| crate::ComputerError::Other(format!("Zip entry name {}: {}", i, e)))?;
         if name == "ffmpeg" {
             let mut buf = Vec::new();
-            entry.read_to_end(&mut buf).map_err(|e| {
-                crate::computer::ComputerError::Other(format!("Read zip entry: {}", e))
-            })?;
+            entry
+                .read_to_end(&mut buf)
+                .map_err(|e| crate::ComputerError::Other(format!("Read zip entry: {}", e)))?;
             if buf.len() < 1024 {
-                return Err(crate::computer::ComputerError::Other(format!(
+                return Err(crate::ComputerError::Other(format!(
                     "ffmpeg binary in archive is implausibly small ({} bytes)",
                     buf.len()
                 )));
@@ -190,12 +188,12 @@ async fn download_ffmpeg(dest: &Path) -> crate::computer::Result<()> {
             // mistaken for a complete cached binary.
             let tmp = dest.with_extension(format!("tmp-{}", uuid::Uuid::new_v4()));
             std::fs::write(&tmp, &buf).map_err(|e| {
-                crate::computer::ComputerError::Other(format!("Write {}: {}", tmp.display(), e))
+                crate::ComputerError::Other(format!("Write {}: {}", tmp.display(), e))
             })?;
             set_executable(&tmp)?;
             if let Err(e) = std::fs::rename(&tmp, dest) {
                 let _ = std::fs::remove_file(&tmp);
-                return Err(crate::computer::ComputerError::Other(format!(
+                return Err(crate::ComputerError::Other(format!(
                     "Install {}: {}",
                     dest.display(),
                     e
@@ -206,9 +204,7 @@ async fn download_ffmpeg(dest: &Path) -> crate::computer::Result<()> {
         }
     }
     if !extracted {
-        return Err(crate::computer::ComputerError::Other(
-            "ffmpeg binary not found in zip archive".into(),
-        ));
+        return Err(crate::ComputerError::Other("ffmpeg binary not found in zip archive".into()));
     }
     set_executable(dest)?;
     info!("Downloaded ffmpeg to {}", dest.display());
@@ -217,20 +213,20 @@ async fn download_ffmpeg(dest: &Path) -> crate::computer::Result<()> {
 
 /// Download static ffmpeg for Linux (johnvansickle tar.xz).
 #[cfg(target_os = "linux")]
-async fn download_ffmpeg(dest: &Path) -> crate::computer::Result<()> {
+async fn download_ffmpeg(dest: &Path) -> crate::Result<()> {
     let url = "https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-amd64-static.tar.xz";
     let data = download_bytes(url).await?;
     ensure_plausible_download(&data)?;
 
     let parent = dest.parent().ok_or_else(|| {
-        crate::computer::ComputerError::Other(format!("{} has no parent directory", dest.display()))
+        crate::ComputerError::Other(format!("{} has no parent directory", dest.display()))
     })?;
     let extract_dir = parent.join(".ffmpeg_extract");
     if extract_dir.exists() {
         std::fs::remove_dir_all(&extract_dir).ok();
     }
     std::fs::create_dir_all(&extract_dir).map_err(|e| {
-        crate::computer::ComputerError::Other(format!("Create {}: {}", extract_dir.display(), e))
+        crate::ComputerError::Other(format!("Create {}: {}", extract_dir.display(), e))
     })?;
 
     // pipe tar data to `tar -xJf -` (xz support is standard on modern Linux)
@@ -243,35 +239,35 @@ async fn download_ffmpeg(dest: &Path) -> crate::computer::Result<()> {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|e| crate::computer::ComputerError::Other(format!("spawn tar: {}", e)))?;
+        .map_err(|e| crate::ComputerError::Other(format!("spawn tar: {}", e)))?;
 
     if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(&data).await.map_err(|e| {
-            crate::computer::ComputerError::Other(format!("write to tar stdin: {}", e))
-        })?;
+        stdin
+            .write_all(&data)
+            .await
+            .map_err(|e| crate::ComputerError::Other(format!("write to tar stdin: {}", e)))?;
     }
 
     let status = child
         .wait()
         .await
-        .map_err(|e| crate::computer::ComputerError::Other(format!("wait tar: {}", e)))?;
+        .map_err(|e| crate::ComputerError::Other(format!("wait tar: {}", e)))?;
     if !status.success() {
-        return Err(crate::computer::ComputerError::Other(
+        return Err(crate::ComputerError::Other(
             "tar extraction failed (is xz-utils installed?)".into(),
         ));
     }
 
     // Find the ffmpeg binary inside the extracted directory tree
     let found = find_file_recursively(&extract_dir, "ffmpeg").ok_or_else(|| {
-        crate::computer::ComputerError::Other("ffmpeg binary not found in extracted archive".into())
+        crate::ComputerError::Other("ffmpeg binary not found in extracted archive".into())
     })?;
-    let bytes = std::fs::read(&found).map_err(|e| {
-        crate::computer::ComputerError::Other(format!("Read {}: {}", found.display(), e))
-    })?;
+    let bytes = std::fs::read(&found)
+        .map_err(|e| crate::ComputerError::Other(format!("Read {}: {}", found.display(), e)))?;
     validate_executable_bytes(&bytes)?;
     set_executable(&found)?;
     std::fs::rename(&found, dest)
-        .map_err(|e| crate::computer::ComputerError::Other(format!("move ffmpeg: {}", e)))?;
+        .map_err(|e| crate::ComputerError::Other(format!("move ffmpeg: {}", e)))?;
     std::fs::remove_dir_all(&extract_dir).ok();
     info!("Downloaded ffmpeg to {}", dest.display());
     Ok(())
@@ -279,7 +275,7 @@ async fn download_ffmpeg(dest: &Path) -> crate::computer::Result<()> {
 
 /// Download static ffmpeg for Windows (gyan.dev essentials zip).
 #[cfg(target_os = "windows")]
-async fn download_ffmpeg(dest: &Path) -> crate::computer::Result<()> {
+async fn download_ffmpeg(dest: &Path) -> crate::Result<()> {
     use std::io::Read;
 
     use zip::ZipArchive;
@@ -289,31 +285,29 @@ async fn download_ffmpeg(dest: &Path) -> crate::computer::Result<()> {
     ensure_plausible_download(&data)?;
 
     let parent = dest.parent().ok_or_else(|| {
-        crate::computer::ComputerError::Other(format!("{} has no parent directory", dest.display()))
+        crate::ComputerError::Other(format!("{} has no parent directory", dest.display()))
     })?;
     let extract_dir = parent.join(".ffmpeg_extract");
     if extract_dir.exists() {
         std::fs::remove_dir_all(&extract_dir).ok();
     }
     std::fs::create_dir_all(&extract_dir).map_err(|e| {
-        crate::computer::ComputerError::Other(format!("Create {}: {}", extract_dir.display(), e))
+        crate::ComputerError::Other(format!("Create {}: {}", extract_dir.display(), e))
     })?;
 
     let cursor = std::io::Cursor::new(data);
     let mut archive = ZipArchive::new(cursor)
-        .map_err(|e| crate::computer::ComputerError::Other(format!("Read zip: {}", e)))?;
+        .map_err(|e| crate::ComputerError::Other(format!("Read zip: {}", e)))?;
 
     for i in 0..archive.len() {
-        let mut entry = archive.by_index(i).map_err(|e| {
-            crate::computer::ComputerError::Other(format!("Zip entry {}: {}", i, e))
-        })?;
+        let mut entry = archive
+            .by_index(i)
+            .map_err(|e| crate::ComputerError::Other(format!("Zip entry {}: {}", i, e)))?;
         // zip 9 returns `Result<Cow<str>>` here; a name that is not valid
         // UTF-8 is a real failure, not something to lossily stringify.
         let name = entry
             .name()
-            .map_err(|e| {
-                crate::computer::ComputerError::Other(format!("Zip entry name {}: {}", i, e))
-            })?
+            .map_err(|e| crate::ComputerError::Other(format!("Zip entry name {}: {}", i, e)))?
             .to_string();
         if entry.is_dir() {
             std::fs::create_dir_all(extract_dir.join(&name)).ok();
@@ -323,33 +317,32 @@ async fn download_ffmpeg(dest: &Path) -> crate::computer::Result<()> {
                 std::fs::create_dir_all(p).ok();
             }
             let mut buf = Vec::new();
-            entry.read_to_end(&mut buf).map_err(|e| {
-                crate::computer::ComputerError::Other(format!("Read zip entry: {}", e))
-            })?;
+            entry
+                .read_to_end(&mut buf)
+                .map_err(|e| crate::ComputerError::Other(format!("Read zip entry: {}", e)))?;
             std::fs::write(&out, &buf).map_err(|e| {
-                crate::computer::ComputerError::Other(format!("Write {}: {}", out.display(), e))
+                crate::ComputerError::Other(format!("Write {}: {}", out.display(), e))
             })?;
         }
     }
 
     // Find ffmpeg.exe in the extracted tree
     let found = find_file_recursively(&extract_dir, "ffmpeg.exe").ok_or_else(|| {
-        crate::computer::ComputerError::Other("ffmpeg.exe not found in extracted archive".into())
+        crate::ComputerError::Other("ffmpeg.exe not found in extracted archive".into())
     })?;
-    let bytes = std::fs::read(&found).map_err(|e| {
-        crate::computer::ComputerError::Other(format!("Read {}: {}", found.display(), e))
-    })?;
+    let bytes = std::fs::read(&found)
+        .map_err(|e| crate::ComputerError::Other(format!("Read {}: {}", found.display(), e)))?;
     validate_executable_bytes(&bytes)?;
     std::fs::rename(&found, dest)
-        .map_err(|e| crate::computer::ComputerError::Other(format!("move ffmpeg.exe: {}", e)))?;
+        .map_err(|e| crate::ComputerError::Other(format!("move ffmpeg.exe: {}", e)))?;
     std::fs::remove_dir_all(&extract_dir).ok();
     info!("Downloaded ffmpeg to {}", dest.display());
     Ok(())
 }
 
 #[cfg(not(desktop_os))]
-async fn download_ffmpeg(_dest: &Path) -> crate::computer::Result<()> {
-    Err(crate::computer::ComputerError::Other(
+async fn download_ffmpeg(_dest: &Path) -> crate::Result<()> {
+    Err(crate::ComputerError::Other(
         "Automatic ffmpeg download not supported on this platform. Please install ffmpeg manually."
             .into(),
     ))
@@ -360,7 +353,7 @@ async fn download_ffmpeg(_dest: &Path) -> crate::computer::Result<()> {
 /// page, a script, or the wrong platform's archive before it is made
 /// executable and run.
 #[cfg(desktop_os)]
-fn validate_executable_bytes(bytes: &[u8]) -> crate::computer::Result<()> {
+fn validate_executable_bytes(bytes: &[u8]) -> crate::Result<()> {
     let ok = if cfg!(target_os = "macos") {
         // Mach-O 32/64 (either byte order) or a universal/fat binary.
         bytes.starts_with(&[0xcf, 0xfa, 0xed, 0xfe])
@@ -379,7 +372,7 @@ fn validate_executable_bytes(bytes: &[u8]) -> crate::computer::Result<()> {
     if ok {
         Ok(())
     } else {
-        Err(crate::computer::ComputerError::Other(format!(
+        Err(crate::ComputerError::Other(format!(
             "downloaded ffmpeg does not look like a {}-executable (first bytes: {:02x?})",
             std::env::consts::OS,
             &bytes[..bytes.len().min(8)]
@@ -391,20 +384,18 @@ fn validate_executable_bytes(bytes: &[u8]) -> crate::computer::Result<()> {
 // mobile use the no-op. `desktop_os` alone would misfire on Windows, plain
 // `unix` would misfire on Android/iOS — hence the intersection.
 #[cfg(all(unix, desktop_os))]
-fn set_executable(path: &Path) -> crate::computer::Result<()> {
+fn set_executable(path: &Path) -> crate::Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    let meta = std::fs::metadata(path).map_err(|e| {
-        crate::computer::ComputerError::Other(format!("stat {}: {}", path.display(), e))
-    })?;
+    let meta = std::fs::metadata(path)
+        .map_err(|e| crate::ComputerError::Other(format!("stat {}: {}", path.display(), e)))?;
     let mut perms = meta.permissions();
     perms.set_mode(0o755);
-    std::fs::set_permissions(path, perms).map_err(|e| {
-        crate::computer::ComputerError::Other(format!("chmod {}: {}", path.display(), e))
-    })
+    std::fs::set_permissions(path, perms)
+        .map_err(|e| crate::ComputerError::Other(format!("chmod {}: {}", path.display(), e)))
 }
 
 #[cfg(all(not(unix), desktop_os))] // Windows only; mobile has no caller
-fn set_executable(_path: &Path) -> crate::computer::Result<()> {
+fn set_executable(_path: &Path) -> crate::Result<()> {
     Ok(())
 }
 
@@ -497,7 +488,7 @@ pub struct ScreenRecorder {
 
 impl ScreenRecorder {
     /// Create a new recorder with the given configuration.
-    pub fn new(config: RecorderConfig) -> crate::computer::Result<Self> {
+    pub fn new(config: RecorderConfig) -> crate::Result<Self> {
         Ok(Self {
             config,
             frame_buffer: Arc::new(Mutex::new(VecDeque::new())),
@@ -509,11 +500,9 @@ impl ScreenRecorder {
     }
 
     /// Start capturing frames in the background.
-    pub async fn start(&mut self) -> crate::computer::Result<()> {
+    pub async fn start(&mut self) -> crate::Result<()> {
         if self.running.load(Ordering::SeqCst) {
-            return Err(crate::computer::ComputerError::Other(
-                "Recorder already running".to_string(),
-            ));
+            return Err(crate::ComputerError::Other("Recorder already running".to_string()));
         }
 
         let ffmpeg_bin = resolve_or_download_ffmpeg().await?;
@@ -541,7 +530,7 @@ impl ScreenRecorder {
     }
 
     /// Stop capturing and optionally save the buffer to a video file.
-    pub async fn stop(&mut self) -> crate::computer::Result<()> {
+    pub async fn stop(&mut self) -> crate::Result<()> {
         self.running.store(false, Ordering::SeqCst);
 
         if let Some(mut handle) = self.capture_task.take() {
@@ -629,7 +618,7 @@ impl ScreenRecorder {
     }
 
     /// Save the current frame buffer as an MP4 video using FFmpeg.
-    async fn save_buffer_to_video(&self, path: &Path) -> crate::computer::Result<()> {
+    async fn save_buffer_to_video(&self, path: &Path) -> crate::Result<()> {
         // Drain all frames from the buffer
         let frames: Vec<VideoFrame> = {
             let mut buf = self.frame_buffer.lock().await;
@@ -664,22 +653,19 @@ impl ScreenRecorder {
             .stdout(Stdio::null())
             .spawn()
             .map_err(|e| {
-                crate::computer::ComputerError::Other(format!(
+                crate::ComputerError::Other(format!(
                     "Failed to spawn ffmpeg for encoding: {}",
                     e
                 ))
             })?;
 
         let mut stdin = child.stdin.take().ok_or_else(|| {
-            crate::computer::ComputerError::Other("Failed to open ffmpeg stdin".to_string())
+            crate::ComputerError::Other("Failed to open ffmpeg stdin".to_string())
         })?;
 
         for frame in &frames {
             stdin.write_all(&frame.data).await.map_err(|e| {
-                crate::computer::ComputerError::Other(format!(
-                    "Failed to write frame to ffmpeg: {}",
-                    e
-                ))
+                crate::ComputerError::Other(format!("Failed to write frame to ffmpeg: {}", e))
             })?;
         }
 
@@ -687,12 +673,12 @@ impl ScreenRecorder {
         drop(stdin);
 
         let status = child.wait().await.map_err(|e| {
-            crate::computer::ComputerError::Other(format!("Failed to wait for ffmpeg: {}", e))
+            crate::ComputerError::Other(format!("Failed to wait for ffmpeg: {}", e))
         })?;
 
         if !status.success() {
             warn!("ffmpeg encoding exited with status: {}", status);
-            return Err(crate::computer::ComputerError::Other(format!(
+            return Err(crate::ComputerError::Other(format!(
                 "ffmpeg encoding failed with status: {}",
                 status
             )));
@@ -1030,11 +1016,11 @@ impl StreamingEncoder {
         width: u32,
         height: u32,
         fps: u32,
-    ) -> crate::computer::Result<Self> {
+    ) -> crate::Result<Self> {
         let path = path.into();
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| {
-                crate::computer::ComputerError::Other(format!(
+                crate::ComputerError::Other(format!(
                     "Cannot create {} for the recording: {e}",
                     parent.display()
                 ))
@@ -1068,13 +1054,13 @@ impl StreamingEncoder {
             .stdout(Stdio::null())
             .spawn()
             .map_err(|e| {
-                crate::computer::ComputerError::Other(format!(
+                crate::ComputerError::Other(format!(
                     "Failed to start the recording encoder: {e}"
                 ))
             })?;
 
         let stdin = child.stdin.take().ok_or_else(|| {
-            crate::computer::ComputerError::Other("the recording encoder has no stdin".to_string())
+            crate::ComputerError::Other("the recording encoder has no stdin".to_string())
         })?;
 
         info!("Recording to {} ({width}x{height} @ {fps} fps)", path.display());
@@ -1101,7 +1087,7 @@ impl StreamingEncoder {
 
     /// Write one frame. A frame whose size does not match is dropped, with a
     /// warning: handing ffmpeg a short buffer would corrupt the whole file.
-    pub async fn write(&mut self, frame: &VideoFrame) -> crate::computer::Result<()> {
+    pub async fn write(&mut self, frame: &VideoFrame) -> crate::Result<()> {
         if frame.width != self.width || frame.height != self.height {
             warn!(
                 "dropping a {}x{} frame; the recording is {}x{}",
@@ -1110,14 +1096,14 @@ impl StreamingEncoder {
             return Ok(());
         }
         let Some(stdin) = self.stdin.as_mut() else {
-            return Err(crate::computer::ComputerError::Other(
+            return Err(crate::ComputerError::Other(
                 "the recording has already been closed".to_string(),
             ));
         };
         stdin
             .write_all(&frame.data)
             .await
-            .map_err(|e| crate::computer::ComputerError::Other(format!("writing a frame: {e}")))?;
+            .map_err(|e| crate::ComputerError::Other(format!("writing a frame: {e}")))?;
         self.frames += 1;
         Ok(())
     }
@@ -1128,20 +1114,18 @@ impl StreamingEncoder {
     /// complete after `wait()` returns. A non-zero exit is an error even so:
     /// the file may exist and be truncated, and reporting a path to it as a
     /// success would be a lie a player would discover.
-    pub async fn finish(mut self) -> crate::computer::Result<PathBuf> {
+    pub async fn finish(mut self) -> crate::Result<PathBuf> {
         // Dropping the pipe is the signal ffmpeg waits for.
         drop(self.stdin.take());
 
         let status = match tokio::time::timeout(Duration::from_secs(10), self.child.wait()).await {
             Ok(Ok(status)) => status,
             Ok(Err(e)) => {
-                return Err(crate::computer::ComputerError::Other(format!(
-                    "waiting for the encoder: {e}"
-                )))
+                return Err(crate::ComputerError::Other(format!("waiting for the encoder: {e}")))
             }
             Err(_) => {
                 let _ = self.child.kill().await;
-                return Err(crate::computer::ComputerError::Other(format!(
+                return Err(crate::ComputerError::Other(format!(
                     "the recording encoder did not finish within 10s after closing input; {} \
                      may be incomplete",
                     self.path.display()
@@ -1149,7 +1133,7 @@ impl StreamingEncoder {
             }
         };
         if !status.success() {
-            return Err(crate::computer::ComputerError::Other(format!(
+            return Err(crate::ComputerError::Other(format!(
                 "the recorder exited {status} after {} frames; {} is incomplete",
                 self.frames,
                 self.path.display()
