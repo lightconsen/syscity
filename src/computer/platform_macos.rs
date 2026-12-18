@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use tracing::info;
 
-use crate::computer::element_index::{parse_element_id, ActionTarget, ResolveError, SnapshotCache};
+use crate::computer::element_index::{ActionTarget, SnapshotCache};
 use crate::computer::{
     ActionEffect, ActionEvidence, ActionResult, AxAction, ClickTarget, ComputerAdapter,
     ComputerError, DesktopAction, HitTestResult, Point, Rect, Result, Rung, Screenshot, Tri,
@@ -83,31 +83,12 @@ impl MacosComputerAdapter {
 #[async_trait::async_trait]
 impl ComputerAdapter for MacosComputerAdapter {
     async fn screenshot(&self, region: Option<Rect>) -> Result<Screenshot> {
-        let args = if let Some(r) = region {
-            serde_json::json!({
-                "region": { "x": r.x, "y": r.y, "width": r.width, "height": r.height }
-            })
-        } else {
-            serde_json::json!({})
-        };
-
-        let result = self
-            .registry
-            .execute("macos_screenshot", args, &crate::tools::ToolContext::default())
-            .await
-            .ok_or_else(|| ComputerError::ToolFailed("screenshot tool not found".to_string()))?
-            .map_err(|e| ComputerError::ToolFailed(e.to_string()))?;
-
-        if !result.success {
-            return Err(ComputerError::ScreenshotFailed(result.error.unwrap_or_default()));
-        }
-
-        let data = result.data.as_ref();
-
-        // One join for every platform: the key spelling and the size are read
-        // by the same code the x11 and Windows adapters use, so the three
-        // cannot drift into reading three different payload shapes again.
-        Ok(crate::computer::platform::common::screenshot_from_tool_data(data))
+        crate::computer::platform::common::screenshot_via_tool(
+            &self.registry,
+            "macos_screenshot",
+            region,
+        )
+        .await
     }
 
     async fn read_ui_tree(&self, app: Option<&str>) -> Result<Vec<UiElement>> {
@@ -709,28 +690,8 @@ end tell"#,
     }
 
     async fn resolve_target(&self, target: &ClickTarget) -> Result<ActionTarget> {
-        if let ClickTarget::Coordinate(p) = target {
-            return Ok(ActionTarget::point(p.x, p.y));
-        }
-
-        // Snapshot-path ids must resolve against the snapshot that produced
-        // them. Only a platform id or a label may trigger a lazy re-read,
-        // because those are meant to be looked up in the current tree.
-        let lazy = match target {
-            ClickTarget::ElementId(id) => parse_element_id(id).is_none(),
-            _ => true,
-        };
-
-        let mut resolution = self.snapshots.resolve(target).await;
-        if lazy
-            && matches!(resolution, Err(ResolveError::NotFound(_)) | Err(ResolveError::NoSnapshot))
-        {
-            // The caller may act on a label without having read the tree.
-            self.read_ui_tree(None).await?;
-            resolution = self.snapshots.resolve(target).await;
-        }
-
-        resolution.map_err(|e| e.into_computer_error())
+        crate::computer::platform::common::resolve_snapshot_target(self, &self.snapshots, target)
+            .await
     }
 
     async fn perform_ax_action(
@@ -930,54 +891,7 @@ end tell"#,
     }
 
     async fn wait_for(&self, condition: WaitCondition, timeout: Duration) -> Result<bool> {
-        let deadline = std::time::Instant::now() + timeout;
-        let poll_interval = Duration::from_millis(500);
-
-        while std::time::Instant::now() < deadline {
-            let matched = match &condition {
-                WaitCondition::UiTreeContains { role, label } => {
-                    let tree = self.read_ui_tree(None).await?;
-                    crate::computer::platform::common::ui_tree_contains(
-                        &tree,
-                        role,
-                        label.as_deref(),
-                    )
-                }
-                WaitCondition::WindowTitleContains { pattern } => {
-                    let script = r#"tell application "System Events" to return name of first process whose frontmost is true"#;
-                    match self.run_script(script.to_string(), None).await {
-                        Ok(run) if run.success => run.output.contains(pattern),
-                        _ => false,
-                    }
-                }
-                WaitCondition::ProcessRunning { name } => {
-                    let script = format!(
-                        r#"tell application "System Events" to return (name of processes) contains "{}""#,
-                        apple_script_escape(name)
-                    );
-                    match self.run_script(script, None).await {
-                        Ok(run) if run.success => run.output == "true",
-                        _ => false,
-                    }
-                }
-                WaitCondition::ProcessExited { name } => {
-                    crate::computer::platform::common::process_exited(name).await
-                }
-                WaitCondition::ScreenshotStable { max_pixel_diff, .. } => {
-                    crate::computer::platform::common::screenshot_is_stable(self, *max_pixel_diff)
-                        .await
-                }
-                WaitCondition::FileExists { path } => {
-                    tokio::fs::try_exists(path).await.unwrap_or(false)
-                }
-            };
-
-            if matched {
-                return Ok(true);
-            }
-            tokio::time::sleep(poll_interval).await;
-        }
-        Ok(false)
+        crate::computer::platform::common::wait_for_condition(self, &condition, timeout).await
     }
 }
 
@@ -1395,6 +1309,28 @@ for (var notch = 0; notch < {amount}; notch++) {{
 }}
 "scrolled at {x},{y}";"#
     )
+}
+
+#[async_trait::async_trait]
+impl crate::computer::platform::common::WaitHost for MacosComputerAdapter {
+    async fn window_title_matches(&self, pattern: &str) -> bool {
+        let script = r#"tell application "System Events" to return name of first process whose frontmost is true"#;
+        match self.run_script(script.to_string(), None).await {
+            Ok(run) if run.success => run.output.contains(pattern),
+            _ => false,
+        }
+    }
+
+    async fn process_running(&self, name: &str) -> bool {
+        let script = format!(
+            r#"tell application "System Events" to return (name of processes) contains "{}""#,
+            apple_script_escape(name)
+        );
+        match self.run_script(script, None).await {
+            Ok(run) if run.success => run.output == "true",
+            _ => false,
+        }
+    }
 }
 
 /// Factory for macOS.

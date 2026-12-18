@@ -710,55 +710,26 @@ impl ComputerAdapter for HeadlessComputerAdapter {
     }
 
     async fn wait_for(&self, condition: WaitCondition, timeout: Duration) -> Result<bool> {
-        let deadline = std::time::Instant::now() + timeout;
-        let poll_interval = Duration::from_millis(500);
+        crate::computer::platform::common::wait_for_condition(self, &condition, timeout).await
+    }
+}
 
-        while std::time::Instant::now() < deadline {
-            let matched = match &condition {
-                WaitCondition::ProcessRunning { name } => {
-                    let output = tokio::process::Command::new("pgrep")
-                        .arg(name)
-                        .output()
-                        .await;
-                    matches!(output, Ok(out) if out.status.success())
-                }
-                WaitCondition::ProcessExited { name } => {
-                    let output = tokio::process::Command::new("pgrep")
-                        .arg(name)
-                        .output()
-                        .await;
-                    !matches!(output, Ok(out) if out.status.success())
-                }
-                WaitCondition::FileExists { path } => {
-                    tokio::fs::try_exists(path).await.unwrap_or(false)
-                }
-                WaitCondition::WindowTitleContains { pattern } => {
-                    let output = tokio::process::Command::new("xdotool")
-                        .args(["search", "--name", pattern])
-                        .output()
-                        .await;
-                    matches!(output, Ok(out) if out.status.success())
-                }
-                WaitCondition::UiTreeContains { role, label } => {
-                    let tree = self.read_ui_tree(None).await?;
-                    crate::computer::platform::common::ui_tree_contains(
-                        &tree,
-                        role,
-                        label.as_deref(),
-                    )
-                }
-                WaitCondition::ScreenshotStable { max_pixel_diff, .. } => {
-                    crate::computer::platform::common::screenshot_is_stable(self, *max_pixel_diff)
-                        .await
-                }
-            };
+#[async_trait::async_trait]
+impl crate::computer::platform::common::WaitHost for HeadlessComputerAdapter {
+    async fn window_title_matches(&self, pattern: &str) -> bool {
+        let output = tokio::process::Command::new("xdotool")
+            .args(["search", "--name", pattern])
+            .output()
+            .await;
+        matches!(output, Ok(out) if out.status.success())
+    }
 
-            if matched {
-                return Ok(true);
-            }
-            tokio::time::sleep(poll_interval).await;
-        }
-        Ok(false)
+    async fn process_running(&self, name: &str) -> bool {
+        let output = tokio::process::Command::new("pgrep")
+            .arg(name)
+            .output()
+            .await;
+        matches!(output, Ok(out) if out.status.success())
     }
 }
 

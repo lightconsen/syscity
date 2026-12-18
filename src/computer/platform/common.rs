@@ -552,8 +552,8 @@ pub(crate) async fn process_exited(name: &str) -> bool {
 ///
 /// Shared by all adapters for `WaitCondition::ScreenshotStable`, which used to
 /// be unimplemented and always time out.
-pub(crate) async fn screenshot_is_stable(
-    adapter: &dyn crate::computer::ComputerAdapter,
+pub(crate) async fn screenshot_is_stable<A: crate::computer::ComputerAdapter + ?Sized>(
+    adapter: &A,
     max_pixel_diff: u32,
 ) -> bool {
     let Ok(first) = adapter.screenshot_fresh(None).await else {
@@ -622,4 +622,113 @@ mod audit_tests {
         assert!(ui_tree_contains(&[root.clone()], "button", Some("Save")));
         assert!(!ui_tree_contains(&[root], "button", Some("Discard")));
     }
+}
+
+/// The two conditions that need platform-specific queries, shared by every
+/// desktop adapter's `wait_for`.
+///
+/// Everything else (tree contains, process exited, file exists, screenshot
+/// stable) is answered by the common loop; the tree read and screenshots come
+/// from the `ComputerAdapter` supertrait.
+#[async_trait::async_trait]
+pub(crate) trait WaitHost: crate::computer::ComputerAdapter {
+    async fn window_title_matches(&self, pattern: &str) -> bool;
+    async fn process_running(&self, name: &str) -> bool;
+}
+
+/// One `wait_for` loop for every adapter.
+pub(crate) async fn wait_for_condition<H: WaitHost + ?Sized>(
+    host: &H,
+    condition: &crate::computer::types::WaitCondition,
+    timeout: std::time::Duration,
+) -> crate::computer::Result<bool> {
+    use crate::computer::types::WaitCondition;
+    let deadline = std::time::Instant::now() + timeout;
+    let poll_interval = std::time::Duration::from_millis(500);
+    loop {
+        let matched = match condition {
+            WaitCondition::UiTreeContains { role, label } => {
+                let tree = host.read_ui_tree(None).await?;
+                ui_tree_contains(&tree, role, label.as_deref())
+            }
+            WaitCondition::WindowTitleContains { pattern } => {
+                host.window_title_matches(pattern).await
+            }
+            WaitCondition::ProcessRunning { name } => host.process_running(name).await,
+            WaitCondition::ProcessExited { name } => process_exited(name).await,
+            WaitCondition::ScreenshotStable { max_pixel_diff, .. } => {
+                screenshot_is_stable(host, *max_pixel_diff).await
+            }
+            WaitCondition::FileExists { path } => {
+                tokio::fs::try_exists(path).await.unwrap_or(false)
+            }
+        };
+        if matched {
+            return Ok(true);
+        }
+        if std::time::Instant::now() >= deadline {
+            return Ok(false);
+        }
+        tokio::time::sleep(poll_interval).await;
+    }
+}
+
+/// Resolve a click target against an adapter's snapshot cache, lazily
+/// re-reading the tree for label/native-id targets that are not in memory.
+///
+/// Shared by every desktop adapter: the mac/Windows/Linux copies were
+/// identical and would drift on the lazy re-read rule.
+pub(crate) async fn resolve_snapshot_target<A: crate::computer::ComputerAdapter + ?Sized>(
+    adapter: &A,
+    snapshots: &crate::computer::element_index::SnapshotCache,
+    target: &crate::computer::types::ClickTarget,
+) -> crate::computer::Result<crate::computer::element_index::ActionTarget> {
+    use crate::computer::element_index::{parse_element_id, ActionTarget, ResolveError};
+    use crate::computer::types::ClickTarget;
+    if let ClickTarget::Coordinate(p) = target {
+        return Ok(ActionTarget::point(p.x, p.y));
+    }
+    // Snapshot-path ids must resolve against the snapshot that produced them.
+    // Only a platform id or a label may trigger a lazy re-read.
+    let lazy = match target {
+        ClickTarget::ElementId(id) => parse_element_id(id).is_none(),
+        _ => true,
+    };
+    let mut resolution = snapshots.resolve(target).await;
+    if lazy && matches!(resolution, Err(ResolveError::NotFound(_)) | Err(ResolveError::NoSnapshot))
+    {
+        adapter.read_ui_tree(None).await?;
+        resolution = snapshots.resolve(target).await;
+    }
+    resolution.map_err(|e| e.into_computer_error())
+}
+
+/// Invoke a platform screenshot tool through the registry and decode its
+/// standard payload. Shared by the macOS, Windows, X11 and Wayland adapters:
+/// each had the same region JSON and result checks copied out.
+pub(crate) async fn screenshot_via_tool(
+    registry: &crate::tools::ToolRegistry,
+    tool: &str,
+    region: Option<crate::computer::types::Rect>,
+) -> crate::computer::Result<crate::computer::types::Screenshot> {
+    let args = if let Some(r) = region {
+        serde_json::json!({
+            "region": { "x": r.x, "y": r.y, "width": r.width, "height": r.height }
+        })
+    } else {
+        serde_json::json!({})
+    };
+    let result = registry
+        .execute(tool, args, &crate::tools::ToolContext::default())
+        .await
+        .ok_or_else(|| {
+            crate::computer::ComputerError::ToolFailed("screenshot tool not found".to_string())
+        })?
+        .map_err(|e| crate::computer::ComputerError::ToolFailed(e.to_string()))?;
+    if !result.success {
+        return Err(crate::computer::ComputerError::ScreenshotFailed(
+            result.error.unwrap_or_default(),
+        ));
+    }
+    Ok(screenshot_from_tool_data(result.data.as_ref()))
 }

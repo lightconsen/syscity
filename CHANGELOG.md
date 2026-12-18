@@ -32,6 +32,13 @@ if no section matches, the release falls back to auto-generated notes.
 
 ### Fixed
 
+- **P2 adapter deduplication**: `WaitHost`/`wait_for_condition` now owns the
+  poll loop and most wait conditions for every desktop adapter;
+  `resolve_snapshot_target` and `screenshot_via_tool` replace duplicated
+  snapshot-resolution and screenshot-tool boilerplate in the macOS/Windows/X11/
+  Wayland adapters (and fixed the Linux `wait_for` match accidentally missing
+  ProcessExited/ScreenshotStable on Wayland and duplicating them on X11).
+
 - **macOS clicks use CoreGraphics**: left/right/middle single and double
   clicks are posted with the requested button and click state (previously the
   AppleScript path only left-clicked; right/middle now work instead of being

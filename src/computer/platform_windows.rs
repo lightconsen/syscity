@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::computer::element_index::{parse_element_id, ActionTarget, ResolveError, SnapshotCache};
+use crate::computer::element_index::{ActionTarget, SnapshotCache};
 use crate::computer::{
     ActionEffect, ActionEvidence, ActionResult, AxAction, ClickTarget, ComputerAdapter,
     ComputerError, DeliveryDisposition, DesktopAction, MouseButton, Rect, Result, Rung, Screenshot,
@@ -73,30 +73,12 @@ impl WindowsComputerAdapter {
 #[async_trait::async_trait]
 impl ComputerAdapter for WindowsComputerAdapter {
     async fn screenshot(&self, region: Option<Rect>) -> Result<Screenshot> {
-        let args = if let Some(r) = region {
-            serde_json::json!({
-                "region": { "x": r.x, "y": r.y, "width": r.width, "height": r.height }
-            })
-        } else {
-            serde_json::json!({})
-        };
-
-        let result = self
-            .registry
-            .execute("windows_screenshot", args, &crate::tools::ToolContext::default())
-            .await
-            .ok_or_else(|| ComputerError::ToolFailed("screenshot tool not found".to_string()))?
-            .map_err(|e| ComputerError::ToolFailed(e.to_string()))?;
-
-        if !result.success {
-            return Err(ComputerError::ScreenshotFailed(result.error.unwrap_or_default()));
-        }
-
-        // The tool emits `image_base64` and no `width`; reading `base64` here
-        // returned an empty 0×0 picture and called it a success.
-        Ok(crate::computer::platform::common::screenshot_from_tool_data(
-            result.data.as_ref(),
-        ))
+        crate::computer::platform::common::screenshot_via_tool(
+            &self.registry,
+            "windows_screenshot",
+            region,
+        )
+        .await
     }
 
     async fn read_ui_tree(&self, app: Option<&str>) -> Result<Vec<UiElement>> {
@@ -640,92 +622,14 @@ impl ComputerAdapter for WindowsComputerAdapter {
     }
 
     async fn wait_for(&self, condition: WaitCondition, timeout: Duration) -> Result<bool> {
-        let deadline = std::time::Instant::now() + timeout;
-        let poll_interval = Duration::from_millis(500);
-
-        while std::time::Instant::now() < deadline {
-            let matched = match &condition {
-                WaitCondition::UiTreeContains { role, label } => {
-                    let tree = self.read_ui_tree(None).await?;
-                    crate::computer::platform::common::ui_tree_contains(
-                        &tree,
-                        role,
-                        label.as_deref(),
-                    )
-                }
-                WaitCondition::WindowTitleContains { pattern } => {
-                    let args = serde_json::json!({ "action": "list_windows" });
-                    if let Some(Ok(result)) = self
-                        .registry
-                        .execute(
-                            "windows_desktop_control",
-                            args,
-                            &crate::tools::ToolContext::default(),
-                        )
-                        .await
-                    {
-                        result.output.contains(pattern)
-                    } else {
-                        false
-                    }
-                }
-                WaitCondition::ProcessRunning { name } => {
-                    let script = format!(
-                        r#"Get-Process -Name {} -ErrorAction SilentlyContinue | Select-Object -First 1"#,
-                        crate::computer::platform::common::powershell_literal(name)
-                    );
-                    let args = serde_json::json!({ "script": script });
-                    if let Some(Ok(result)) = self
-                        .registry
-                        .execute("windows_powershell", args, &crate::tools::ToolContext::default())
-                        .await
-                    {
-                        !result.output.trim().is_empty()
-                    } else {
-                        false
-                    }
-                }
-                WaitCondition::ProcessExited { name } => {
-                    crate::computer::platform::common::process_exited(name).await
-                }
-                WaitCondition::ScreenshotStable { max_pixel_diff, .. } => {
-                    crate::computer::platform::common::screenshot_is_stable(self, *max_pixel_diff)
-                        .await
-                }
-                WaitCondition::FileExists { path } => {
-                    tokio::fs::try_exists(path).await.unwrap_or(false)
-                }
-            };
-
-            if matched {
-                return Ok(true);
-            }
-            tokio::time::sleep(poll_interval).await;
-        }
-        Ok(false)
+        crate::computer::platform::common::wait_for_condition(self, &condition, timeout).await
     }
 }
 
 impl WindowsComputerAdapter {
     async fn resolve_target(&self, target: &ClickTarget) -> Result<ActionTarget> {
-        if let ClickTarget::Coordinate(p) = target {
-            return Ok(ActionTarget::point(p.x, p.y));
-        }
-
-        let lazy = match target {
-            ClickTarget::ElementId(id) => parse_element_id(id).is_none(),
-            _ => true,
-        };
-
-        let mut resolution = self.snapshots.resolve(target).await;
-        if lazy
-            && matches!(resolution, Err(ResolveError::NotFound(_)) | Err(ResolveError::NoSnapshot))
-        {
-            self.read_ui_tree(None).await?;
-            resolution = self.snapshots.resolve(target).await;
-        }
-
-        resolution.map_err(|e| e.into_computer_error())
+        crate::computer::platform::common::resolve_snapshot_target(self, &self.snapshots, target)
+            .await
     }
 
     async fn perform_ax_action(
@@ -784,6 +688,39 @@ impl WindowsComputerAdapter {
                 .unwrap_or("accessibility action failed")
                 .to_string();
             Err(ComputerError::ToolFailed(message))
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::computer::platform::common::WaitHost for WindowsComputerAdapter {
+    async fn window_title_matches(&self, pattern: &str) -> bool {
+        let args = serde_json::json!({ "action": "list_windows" });
+        if let Some(Ok(result)) = self
+            .registry
+            .execute("windows_desktop_control", args, &crate::tools::ToolContext::default())
+            .await
+        {
+            result.output.contains(pattern)
+        } else {
+            false
+        }
+    }
+
+    async fn process_running(&self, name: &str) -> bool {
+        let script = format!(
+            r#"Get-Process -Name {} -ErrorAction SilentlyContinue | Select-Object -First 1"#,
+            crate::computer::platform::common::powershell_literal(name)
+        );
+        let args = serde_json::json!({ "script": script });
+        if let Some(Ok(result)) = self
+            .registry
+            .execute("windows_powershell", args, &crate::tools::ToolContext::default())
+            .await
+        {
+            !result.output.trim().is_empty()
+        } else {
+            false
         }
     }
 }
