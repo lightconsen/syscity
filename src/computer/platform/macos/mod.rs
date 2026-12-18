@@ -3,9 +3,8 @@
 pub mod accessibility;
 pub mod applescript;
 pub mod desktop_control;
-pub mod hit_test;
+pub use syscity_computer::platform_macos::{hit_test, permissions};
 pub mod notification;
-pub mod permissions;
 pub mod screenshot;
 
 use super::{OsControlScope, PlatformConstraints, PlatformToolSet};

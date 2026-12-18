@@ -39,13 +39,7 @@ pub mod run_store;
 // `use_loop` and the computer/screen_state tools) is pure data structures.
 pub mod vision;
 
-// Platform adapters
-#[cfg(target_os = "linux")]
-pub mod platform_linux;
-#[cfg(target_os = "macos")]
-pub mod platform_macos;
-#[cfg(target_os = "windows")]
-pub mod platform_windows;
+mod registry_backend;
 
 pub mod platform;
 
@@ -62,37 +56,24 @@ pub use syscity_computer::*;
 /// - Linux headless → `HeadlessComputerAdapter` (starts Xvfb when available)
 #[allow(unreachable_code, unused_variables)] // mobile targets take none of the platform arms
 pub async fn create_adapter(registry: Arc<ToolRegistry>) -> Result<Box<dyn ComputerAdapter>> {
+    let backend: Arc<dyn syscity_computer::backend::PlatformBackend> =
+        Arc::new(registry_backend::RegistryPlatformBackend::new(registry));
     #[cfg(target_os = "macos")]
     {
-        return platform_macos::create(registry).await;
+        return platform_macos::create(backend).await;
     }
 
     #[cfg(target_os = "windows")]
     {
-        return platform_windows::create(registry).await;
+        return platform_windows::create(backend).await;
     }
 
     #[cfg(target_os = "linux")]
     {
-        return platform_linux::create(registry).await;
+        return platform_linux::create(backend).await;
     }
 
     Err(ComputerError::UnsupportedPlatform(std::env::consts::OS.to_string()))
-}
-
-/// Detect whether a display server is available at runtime.
-pub fn has_display_server() -> bool {
-    has_x11() || has_wayland() || cfg!(target_os = "macos") || cfg!(target_os = "windows")
-}
-
-/// Detect X11.
-pub fn has_x11() -> bool {
-    std::env::var("DISPLAY").is_ok() && std::env::var("WAYLAND_DISPLAY").is_err()
-}
-
-/// Detect Wayland.
-pub fn has_wayland() -> bool {
-    std::env::var("WAYLAND_DISPLAY").is_ok()
 }
 
 #[cfg(test)]

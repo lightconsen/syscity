@@ -37,9 +37,12 @@ if no section matches, the release falls back to auto-generated notes.
   hub, wait helpers, the step session, `ComputerUseLoop` orchestration,
   execution control (`ExecutionController`/`RuntimeState`), desktop approval
   task-local (`DesktopGrant`), the page actor seam, rule-based failure
-  reflection, rollback snapshots, system monitoring, and the headless
-  adapter now live in an independent crate; `syscity::computer::*`
-  re-exports them unchanged. Root-only pieces stay injected through seams
+  reflection, rollback snapshots, system monitoring, the headless adapter,
+  and the macOS/Linux/Windows platform adapters (with macOS hit-test and
+  permission helpers) now live in an independent crate; `syscity::computer::*`
+  re-exports them unchanged. Platform tools are reached through the
+  `PlatformBackend` seam, implemented in syscity by `RegistryPlatformBackend`
+  over `ToolRegistry`; root-only pieces stay injected through seams
   (`ReadBackOcr` for OCR read-back, `VisionConfigLike` for vision config).
   CI and `scripts/ci-check.sh` run the crate's tests with and without
   `vision`.

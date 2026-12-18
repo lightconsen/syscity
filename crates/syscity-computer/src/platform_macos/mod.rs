@@ -1,17 +1,20 @@
 //! macOS Computer adapter — wraps macOS CapabilitySet tools.
 
+pub mod hit_test;
+pub mod permissions;
+
 use std::sync::Arc;
 use std::time::Duration;
 
 use tracing::info;
 
-use crate::computer::element_index::{ActionTarget, SnapshotCache};
-use crate::computer::{
+use crate::backend::{PlatformBackend, ToolResult};
+use crate::element_index::{ActionTarget, SnapshotCache};
+use crate::{
     ActionEffect, ActionEvidence, ActionResult, AxAction, ClickTarget, ComputerAdapter,
     ComputerError, DesktopAction, HitTestResult, Point, Rect, Result, Rung, Screenshot, Tri,
     UiElement, WaitCondition,
 };
-use crate::tools::ToolRegistry;
 
 /// Extract the raw stdout from an AppleScript tool result.
 ///
@@ -19,7 +22,7 @@ use crate::tools::ToolRegistry;
 /// (`{ success, output, error }`), so the `output` field of `ToolExecutionResult`
 /// contains the serialized JSON rather than the raw AppleScript return value.
 /// The actual script stdout is in `data["output"]`.
-fn apple_script_output(result: &crate::tools::ToolExecutionResult) -> &str {
+fn apple_script_output(result: &ToolResult) -> &str {
     result
         .data
         .as_ref()
@@ -33,7 +36,7 @@ fn apple_script_output(result: &crate::tools::ToolExecutionResult) -> &str {
 /// The tool's `error` field is the transport's verdict ("osascript could not
 /// be spawned"); the script's is in the same envelope's `error`. Both are
 /// worth reporting, so this prefers the script's and falls back to the tool's.
-fn apple_script_error(result: &crate::tools::ToolExecutionResult) -> Option<String> {
+fn apple_script_error(result: &ToolResult) -> Option<String> {
     result
         .data
         .as_ref()
@@ -65,16 +68,16 @@ struct ScriptRun {
 /// macOS adapter backed by `macos_screenshot`, `macos_accessibility`,
 /// `macos_desktop_control`, and `macos_applescript` tools.
 pub struct MacosComputerAdapter {
-    registry: Arc<ToolRegistry>,
+    backend: Arc<dyn PlatformBackend>,
     /// Trees handed to callers, so an element id can be resolved back to the
-    /// element it named. See [`crate::computer::element_index`].
+    /// element it named. See [`crate::element_index`].
     snapshots: SnapshotCache,
 }
 
 impl MacosComputerAdapter {
-    pub fn new(registry: Arc<ToolRegistry>) -> Self {
+    pub fn new(backend: Arc<dyn PlatformBackend>) -> Self {
         Self {
-            registry,
+            backend,
             snapshots: SnapshotCache::new(8),
         }
     }
@@ -83,8 +86,8 @@ impl MacosComputerAdapter {
 #[async_trait::async_trait]
 impl ComputerAdapter for MacosComputerAdapter {
     async fn screenshot(&self, region: Option<Rect>) -> Result<Screenshot> {
-        crate::computer::platform::common::screenshot_via_tool(
-            &self.registry,
+        crate::platform_common::screenshot_via_tool(
+            self.backend.as_ref(),
             "macos_screenshot",
             region,
         )
@@ -97,8 +100,8 @@ impl ComputerAdapter for MacosComputerAdapter {
         } else {
             serde_json::json!({ "action": "tree" })
         };
-        let data = crate::computer::platform::common::accessibility_via_tool(
-            &self.registry,
+        let data = crate::platform_common::accessibility_via_tool(
+            self.backend.as_ref(),
             "macos_accessibility",
             args,
         )
@@ -312,8 +315,8 @@ end tell"#,
             DesktopAction::Type { text, .. } => {
                 let args = serde_json::json!({ "action": "type", "text": text });
                 let result = self
-                    .registry
-                    .execute("macos_desktop_control", args, &crate::tools::ToolContext::default())
+                    .backend
+                    .execute("macos_desktop_control", args)
                     .await
                     .ok_or_else(|| {
                         ComputerError::ToolFailed("desktop control not found".to_string())
@@ -333,8 +336,8 @@ end tell"#,
             DesktopAction::KeyPress { keys } => {
                 let args = serde_json::json!({ "action": "key_shortcut", "keys": keys });
                 let result = self
-                    .registry
-                    .execute("macos_desktop_control", args, &crate::tools::ToolContext::default())
+                    .backend
+                    .execute("macos_desktop_control", args)
                     .await
                     .ok_or_else(|| {
                         ComputerError::ToolFailed("desktop control not found".to_string())
@@ -446,7 +449,7 @@ end tell"#,
             }
             DesktopAction::GetSystemStatus => {
                 let status = tokio::task::spawn_blocking(|| {
-                    let mut monitor = crate::computer::system::SystemMonitor::new();
+                    let mut monitor = crate::system::SystemMonitor::new();
                     monitor.get_status()
                 })
                 .await
@@ -456,7 +459,7 @@ end tell"#,
             }
             DesktopAction::ListProcesses { filter, limit } => {
                 let procs = tokio::task::spawn_blocking(move || {
-                    let mut monitor = crate::computer::system::SystemMonitor::new();
+                    let mut monitor = crate::system::SystemMonitor::new();
                     monitor.list_processes(filter.as_deref(), limit)
                 })
                 .await
@@ -466,7 +469,7 @@ end tell"#,
             }
             DesktopAction::KillProcess { pid, name, force } => {
                 let killed_pid = tokio::task::spawn_blocking(move || {
-                    let mut monitor = crate::computer::system::SystemMonitor::new();
+                    let mut monitor = crate::system::SystemMonitor::new();
                     monitor.kill_process(pid, name.as_deref(), force)
                 })
                 .await
@@ -475,7 +478,7 @@ end tell"#,
             }
             DesktopAction::RestartProcess { pid, name, force } => {
                 let new_pid = tokio::task::spawn_blocking(move || {
-                    let mut monitor = crate::computer::system::SystemMonitor::new();
+                    let mut monitor = crate::system::SystemMonitor::new();
                     monitor.restart_process(pid, name.as_deref(), force)
                 })
                 .await
@@ -484,7 +487,7 @@ end tell"#,
             }
             DesktopAction::SetProcessPriority { pid, name, priority } => {
                 let updated_pid = tokio::task::spawn_blocking(move || {
-                    let mut monitor = crate::computer::system::SystemMonitor::new();
+                    let mut monitor = crate::system::SystemMonitor::new();
                     monitor.set_process_priority(pid, name.as_deref(), priority)
                 })
                 .await
@@ -539,12 +542,8 @@ end tell"#,
                     .filter_map(|s| s.trim().parse().ok())
                     .collect();
                 if coords.len() == 4 {
-                    let rect = crate::computer::Rect::new(
-                        coords[0],
-                        coords[1],
-                        coords[2] as u32,
-                        coords[3] as u32,
-                    );
+                    let rect =
+                        crate::Rect::new(coords[0], coords[1], coords[2] as u32, coords[3] as u32);
                     Ok(ActionResult::success(format!("Window geometry: {:?}", rect))
                         .with_data(serde_json::json!({ "bounds": rect })))
                 } else {
@@ -663,8 +662,7 @@ end tell"#,
     }
 
     async fn resolve_target(&self, target: &ClickTarget) -> Result<ActionTarget> {
-        crate::computer::platform::common::resolve_snapshot_target(self, &self.snapshots, target)
-            .await
+        crate::platform_common::resolve_snapshot_target(self, &self.snapshots, target).await
     }
 
     async fn perform_ax_action(
@@ -703,8 +701,8 @@ end tell"#,
         }
 
         let result = self
-            .registry
-            .execute("macos_accessibility", args, &crate::tools::ToolContext::default())
+            .backend
+            .execute("macos_accessibility", args)
             .await
             .ok_or_else(|| ComputerError::ToolFailed("accessibility tool not found".to_string()))?
             .map_err(|e| ComputerError::ToolFailed(e.to_string()))?;
@@ -724,7 +722,7 @@ end tell"#,
                 .to_string();
             Ok(ActionResult::success(outcome).with_evidence(
                 ActionEvidence::new(Rung::AxAction, ActionEffect::Unverifiable)
-                    .with_delivery(crate::computer::DeliveryDisposition::DeliveredUnverified),
+                    .with_delivery(crate::DeliveryDisposition::DeliveredUnverified),
             ))
         } else {
             let message = result
@@ -748,7 +746,7 @@ end tell"#,
     /// reports [`HitTestResult::Unknown`], which the session treats as "the
     /// check did not happen" and lets the action proceed.
     async fn hit_test(&self, point: Point, target: Option<&ActionTarget>) -> HitTestResult {
-        crate::computer::platform::macos::hit_test::check(point, target)
+        crate::platform_macos::hit_test::check(point, target)
     }
 
     /// The application that would receive an event at `point`.
@@ -759,7 +757,7 @@ end tell"#,
     /// not always the frontmost one — and for an element click that something
     /// else is covering.
     async fn application_at(&self, point: Point) -> Option<String> {
-        crate::computer::platform::macos::hit_test::application_at(point)
+        crate::platform_macos::hit_test::application_at(point)
     }
 
     /// The frontmost application, named the way `read_ui_tree` names apps.
@@ -772,12 +770,10 @@ end tell"#,
     /// raising a dialog: this runs between steps, where a modal prompt would
     /// be a hang.
     async fn active_app(&self) -> Option<String> {
-        tokio::task::spawn_blocking(
-            crate::computer::platform::macos::permissions::frontmost_application,
-        )
-        .await
-        .ok()
-        .flatten()
+        tokio::task::spawn_blocking(crate::platform_macos::permissions::frontmost_application)
+            .await
+            .ok()
+            .flatten()
     }
 
     /// AppKit accessibility actions reach the app through System Events, which
@@ -864,7 +860,7 @@ end tell"#,
     }
 
     async fn wait_for(&self, condition: WaitCondition, timeout: Duration) -> Result<bool> {
-        crate::computer::platform::common::wait_for_condition(self, &condition, timeout).await
+        crate::platform_common::wait_for_condition(self, &condition, timeout).await
     }
 }
 
@@ -878,8 +874,8 @@ impl MacosComputerAdapter {
             args["language"] = serde_json::json!(language);
         }
         let result = self
-            .registry
-            .execute("applescript", args, &crate::tools::ToolContext::default())
+            .backend
+            .execute("applescript", args)
             .await
             .ok_or_else(|| ComputerError::ToolFailed("applescript tool not found".to_string()))?
             .map_err(|e| ComputerError::ToolFailed(e.to_string()))?;
@@ -1043,7 +1039,7 @@ end tell"#
 /// fields before the title are machine-written, so a short line means the
 /// script produced something this parser does not understand, and guessing
 /// which field is which would put a process id in a title.
-fn parse_list_windows(output: &str) -> Vec<crate::computer::WindowInfo> {
+fn parse_list_windows(output: &str) -> Vec<crate::WindowInfo> {
     output
         .lines()
         .filter_map(|line| {
@@ -1052,7 +1048,7 @@ fn parse_list_windows(output: &str) -> Vec<crate::computer::WindowInfo> {
                 tracing::debug!("skipping an unparseable window line: {line:?}");
                 return None;
             }
-            Some(crate::computer::WindowInfo {
+            Some(crate::WindowInfo {
                 id: parts[1].to_string(),
                 title: parts[3].to_string(),
                 app_name: Some(parts[0].to_string()),
@@ -1190,15 +1186,15 @@ fn desktop_action_name(action: &DesktopAction) -> &'static str {
 /// state. AppleScript's `click at` only produces a left click and ignores the
 /// button argument; posting CoreGraphics events carries right/middle buttons
 /// and double clicks.
-fn mouse_click_script(x: i32, y: i32, button: crate::computer::MouseButton, clicks: u32) -> String {
+fn mouse_click_script(x: i32, y: i32, button: crate::MouseButton, clicks: u32) -> String {
     let (down, up, button_code) = match button {
-        crate::computer::MouseButton::Left => {
+        crate::MouseButton::Left => {
             ("kCGEventLeftMouseDown", "kCGEventLeftMouseUp", "kCGMouseButtonLeft")
         }
-        crate::computer::MouseButton::Right => {
+        crate::MouseButton::Right => {
             ("kCGEventRightMouseDown", "kCGEventRightMouseUp", "kCGMouseButtonRight")
         }
-        crate::computer::MouseButton::Middle => {
+        crate::MouseButton::Middle => {
             ("kCGEventOtherMouseDown", "kCGEventOtherMouseUp", "kCGMouseButtonCenter")
         }
     };
@@ -1259,17 +1255,12 @@ $.CGEventPost($.kCGHIDEventTap, event);
 /// convention, which is inverted from the words: a positive vertical amount
 /// scrolls *down* the document (the content moves up). A reversed scroll is not
 /// an error a caller can see, so the mapping is written out once, here.
-fn scroll_script(
-    x: i32,
-    y: i32,
-    direction: crate::computer::ScrollDirection,
-    amount: i32,
-) -> String {
+fn scroll_script(x: i32, y: i32, direction: crate::ScrollDirection, amount: i32) -> String {
     let (vertical, horizontal): (i32, i32) = match direction {
-        crate::computer::ScrollDirection::Up => (1, 0),
-        crate::computer::ScrollDirection::Down => (-1, 0),
-        crate::computer::ScrollDirection::Left => (0, 1),
-        crate::computer::ScrollDirection::Right => (0, -1),
+        crate::ScrollDirection::Up => (1, 0),
+        crate::ScrollDirection::Down => (-1, 0),
+        crate::ScrollDirection::Left => (0, 1),
+        crate::ScrollDirection::Right => (0, -1),
     };
     format!(
         r#"ObjC.import('CoreGraphics');
@@ -1285,7 +1276,7 @@ for (var notch = 0; notch < {amount}; notch++) {{
 }
 
 #[async_trait::async_trait]
-impl crate::computer::platform::common::WaitHost for MacosComputerAdapter {
+impl crate::platform_common::WaitHost for MacosComputerAdapter {
     async fn window_title_matches(&self, pattern: &str) -> bool {
         let script = r#"tell application "System Events" to return name of first process whose frontmost is true"#;
         match self.run_script(script.to_string(), None).await {
@@ -1307,8 +1298,8 @@ impl crate::computer::platform::common::WaitHost for MacosComputerAdapter {
 }
 
 /// Factory for macOS.
-pub async fn create(registry: Arc<ToolRegistry>) -> Result<Box<dyn ComputerAdapter>> {
-    Ok(Box::new(MacosComputerAdapter::new(registry)))
+pub async fn create(backend: Arc<dyn PlatformBackend>) -> Result<Box<dyn ComputerAdapter>> {
+    Ok(Box::new(MacosComputerAdapter::new(backend)))
 }
 
 /// JXA that presses at one point, moves with the button still down, and
@@ -1382,13 +1373,13 @@ mod tests {
 
     #[test]
     fn a_click_carries_the_requested_button_and_click_count() {
-        let right = mouse_click_script(10, 20, crate::computer::MouseButton::Right, 1);
+        let right = mouse_click_script(10, 20, crate::MouseButton::Right, 1);
         assert!(right.contains("kCGEventRightMouseDown"), "{right}");
         assert!(right.contains("kCGMouseButtonRight"), "{right}");
         assert!(right.contains("clicks = 1") || right.contains("click <= 1"), "{right}");
-        let middle = mouse_click_script(10, 20, crate::computer::MouseButton::Middle, 1);
+        let middle = mouse_click_script(10, 20, crate::MouseButton::Middle, 1);
         assert!(middle.contains("kCGEventOtherMouseDown"), "{middle}");
-        let double = mouse_click_script(10, 20, crate::computer::MouseButton::Left, 2);
+        let double = mouse_click_script(10, 20, crate::MouseButton::Left, 2);
         assert!(double.contains("click <= 2"), "{double}");
     }
 
@@ -1462,7 +1453,7 @@ mod tests {
     /// different window.
     #[test]
     fn a_scroll_aims_the_pointer_and_posts_a_wheel() {
-        let script = scroll_script(300, 250, crate::computer::ScrollDirection::Up, 3);
+        let script = scroll_script(300, 250, crate::ScrollDirection::Up, 3);
         let moved = script.find("kCGEventMouseMoved").expect("the pointer move");
         let wheel = script
             .find("kCGEventScrollWheelEvent")
@@ -1479,7 +1470,7 @@ mod tests {
         // must move the content down, so the vertical amount is positive.
         assert!(script.contains(", 1, 0, 0)"), "{script}");
 
-        let down = scroll_script(300, 250, crate::computer::ScrollDirection::Down, 1);
+        let down = scroll_script(300, 250, crate::ScrollDirection::Down, 1);
         assert!(down.contains(", -1, 0, 0)"), "{down}");
     }
 
@@ -1585,7 +1576,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn the_scroll_script_is_valid_javascript() {
-        assert_parses(&scroll_script(0, 0, crate::computer::ScrollDirection::Down, 1));
+        assert_parses(&scroll_script(0, 0, crate::ScrollDirection::Down, 1));
     }
 
     #[cfg(target_os = "macos")]
@@ -1728,8 +1719,7 @@ mod tests {
             "output": "emergency-release: something raised",
             "error": null,
         });
-        let result = crate::tools::ToolExecutionResult::success(envelope.to_string())
-            .with_data(envelope.clone());
+        let result = ToolResult::success(envelope.to_string()).with_data(envelope.clone());
 
         // What the old code read: the envelope, as text.
         assert!(result.output.starts_with('{'), "{}", result.output);
@@ -1768,9 +1758,7 @@ mod tests {
         // The tool surfaces that payload as an error result; the adapter still
         // has to read the flag out of it rather than returning at the first
         // `!success`.
-        let result =
-            crate::tools::ToolExecutionResult::error("emergency-release: Command was held")
-                .with_data(payload);
+        let result = ToolResult::error("emergency-release: Command was held").with_data(payload);
         let released = result
             .data
             .as_ref()

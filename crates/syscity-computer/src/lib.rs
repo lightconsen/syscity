@@ -14,6 +14,7 @@ pub use keys::{canonical_key, evdev_key_name};
 pub use ocr::{OcrText, ReadBackOcr};
 pub use page::{PageAction, PageActor, PageTarget};
 pub use perception::{PerceptionConfig, PerceptionHub};
+pub use platform_common::{has_display_server, has_wayland, has_x11};
 pub use rollback::{RollbackManager, Snapshot};
 pub use screen_recorder::{
     resolve_or_download_ffmpeg, RecorderConfig, Rect as RecorderRect, ScreenRecorder, StreamSink,
@@ -26,6 +27,7 @@ pub use verification::{VerificationConfig, VerificationCriteria, VerificationEng
 
 pub mod app_scope;
 pub mod approval;
+pub mod backend;
 pub mod budget;
 pub mod control;
 pub mod describe;
@@ -37,6 +39,13 @@ pub mod ocr;
 pub mod page;
 pub mod paths;
 pub mod perception;
+pub mod platform_common;
+#[cfg(target_os = "linux")]
+pub mod platform_linux;
+#[cfg(target_os = "macos")]
+pub mod platform_macos;
+#[cfg(target_os = "windows")]
+pub mod platform_windows;
 pub mod reflection;
 pub mod rollback;
 pub mod screen_recorder;

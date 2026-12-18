@@ -29,8 +29,8 @@
 
 use std::ffi::{c_char, c_void, CString};
 
-use crate::computer::element_index::ActionTarget;
-use crate::computer::types::{HitTestResult, Occluder, Point, Rect};
+use crate::element_index::ActionTarget;
+use crate::types::{HitTestResult, Occluder, Point, Rect};
 
 /// An `AXUIElementRef`. Opaque to everything outside Accessibility.
 type AxElementRef = *const c_void;

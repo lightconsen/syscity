@@ -3,27 +3,27 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::computer::element_index::{ActionTarget, SnapshotCache};
-use crate::computer::{
+use crate::backend::PlatformBackend;
+use crate::element_index::{ActionTarget, SnapshotCache};
+use crate::{
     ActionEffect, ActionEvidence, ActionResult, AxAction, ClickTarget, ComputerAdapter,
-    ComputerError, DeliveryDisposition, DesktopAction, MouseButton, Rect, Result, Rung, Screenshot,
-    UiElement, WaitCondition,
+    ComputerError, DesktopAction, MouseButton, Rect, Result, Rung, Screenshot, UiElement,
+    WaitCondition,
 };
-use crate::tools::ToolRegistry;
 
 /// Windows adapter backed by `windows_screenshot`, `windows_desktop_control`,
 /// `windows_clipboard`, and `windows_powershell` tools.
 pub struct WindowsComputerAdapter {
-    registry: Arc<ToolRegistry>,
+    backend: Arc<dyn PlatformBackend>,
     /// Trees handed to callers, so an element id can be resolved back to the
-    /// element it named. See [`crate::computer::element_index`].
+    /// element it named. See [`crate::element_index`].
     snapshots: SnapshotCache,
 }
 
 impl WindowsComputerAdapter {
-    pub fn new(registry: Arc<ToolRegistry>) -> Self {
+    pub fn new(backend: Arc<dyn PlatformBackend>) -> Self {
         Self {
-            registry,
+            backend,
             snapshots: SnapshotCache::new(8),
         }
     }
@@ -35,8 +35,8 @@ impl WindowsComputerAdapter {
     async fn move_pointer(&self, x: i32, y: i32, hovered: bool) -> Result<ActionResult> {
         let args = serde_json::json!({ "action": "move", "x": x, "y": y });
         let result = self
-            .registry
-            .execute("windows_desktop_control", args, &crate::tools::ToolContext::default())
+            .backend
+            .execute("windows_desktop_control", args)
             .await
             .ok_or_else(|| ComputerError::ToolFailed("desktop control not found".to_string()))?
             .map_err(|e| ComputerError::ToolFailed(e.to_string()))?;
@@ -71,8 +71,8 @@ impl WindowsComputerAdapter {
 #[async_trait::async_trait]
 impl ComputerAdapter for WindowsComputerAdapter {
     async fn screenshot(&self, region: Option<Rect>) -> Result<Screenshot> {
-        crate::computer::platform::common::screenshot_via_tool(
-            &self.registry,
+        crate::platform_common::screenshot_via_tool(
+            self.backend.as_ref(),
             "windows_screenshot",
             region,
         )
@@ -85,13 +85,13 @@ impl ComputerAdapter for WindowsComputerAdapter {
         } else {
             serde_json::json!({})
         };
-        let data = crate::computer::platform::common::accessibility_via_tool(
-            &self.registry,
+        let data = crate::platform_common::accessibility_via_tool(
+            self.backend.as_ref(),
             "windows_accessibility",
             args,
         )
         .await?;
-        let elements = crate::computer::parse_accessibility_elements(Some(&data));
+        let elements = crate::parse_accessibility_elements(Some(&data));
         let app_name = data.get("app").and_then(|v| v.as_str()).map(String::from);
         // The returned ids are only resolvable because the tree is cached.
         Ok(self.snapshots.store(elements, app_name).await.roots)
@@ -114,8 +114,8 @@ impl ComputerAdapter for WindowsComputerAdapter {
                 let args = serde_json::json!({
                     "action": "click", "x": x, "y": y, "button": btn_num,
                 });
-                crate::computer::platform::common::run_action_tool(
-                    &self.registry,
+                crate::platform_common::run_action_tool(
+                    self.backend.as_ref(),
                     "windows_desktop_control",
                     args,
                     "desktop control not found",
@@ -132,8 +132,8 @@ impl ComputerAdapter for WindowsComputerAdapter {
                 let args = serde_json::json!({
                     "action": "double_click", "x": x, "y": y, "button": btn_num,
                 });
-                crate::computer::platform::common::run_action_tool(
-                    &self.registry,
+                crate::platform_common::run_action_tool(
+                    self.backend.as_ref(),
                     "windows_desktop_control",
                     args,
                     "desktop control not found",
@@ -143,16 +143,16 @@ impl ComputerAdapter for WindowsComputerAdapter {
             DesktopAction::Scroll { target, direction, amount } => {
                 let (x, y) = self.resolve_click_point(target).await?;
                 let dir_str = match direction {
-                    crate::computer::ScrollDirection::Up => "up",
-                    crate::computer::ScrollDirection::Down => "down",
-                    crate::computer::ScrollDirection::Left => "left",
-                    crate::computer::ScrollDirection::Right => "right",
+                    crate::ScrollDirection::Up => "up",
+                    crate::ScrollDirection::Down => "down",
+                    crate::ScrollDirection::Left => "left",
+                    crate::ScrollDirection::Right => "right",
                 };
                 let args = serde_json::json!({
                     "action": "scroll", "x": x, "y": y, "direction": dir_str, "amount": amount,
                 });
-                crate::computer::platform::common::run_action_tool(
-                    &self.registry,
+                crate::platform_common::run_action_tool(
+                    self.backend.as_ref(),
                     "windows_desktop_control",
                     args,
                     "desktop control not found",
@@ -166,8 +166,8 @@ impl ComputerAdapter for WindowsComputerAdapter {
                     "action": "drag", "from_x": from_x, "from_y": from_y, "to_x": to_x, "to_y": to_y,
                 });
                 let result = self
-                    .registry
-                    .execute("windows_desktop_control", args, &crate::tools::ToolContext::default())
+                    .backend
+                    .execute("windows_desktop_control", args)
                     .await
                     .ok_or_else(|| {
                         ComputerError::ToolFailed("desktop control not found".to_string())
@@ -213,8 +213,8 @@ impl ComputerAdapter for WindowsComputerAdapter {
                 let args = serde_json::json!({
                     "action": "close_window", "name": title_pattern,
                 });
-                crate::computer::platform::common::run_action_tool(
-                    &self.registry,
+                crate::platform_common::run_action_tool(
+                    self.backend.as_ref(),
                     "windows_desktop_control",
                     args,
                     "desktop control not found",
@@ -223,8 +223,8 @@ impl ComputerAdapter for WindowsComputerAdapter {
             }
             DesktopAction::Type { text, .. } => {
                 let args = serde_json::json!({ "action": "type", "text": text });
-                crate::computer::platform::common::run_action_tool(
-                    &self.registry,
+                crate::platform_common::run_action_tool(
+                    self.backend.as_ref(),
                     "windows_desktop_control",
                     args,
                     "desktop control not found",
@@ -233,8 +233,8 @@ impl ComputerAdapter for WindowsComputerAdapter {
             }
             DesktopAction::KeyPress { keys } => {
                 let args = serde_json::json!({ "action": "key", "keys": keys });
-                crate::computer::platform::common::run_action_tool(
-                    &self.registry,
+                crate::platform_common::run_action_tool(
+                    self.backend.as_ref(),
                     "windows_desktop_control",
                     args,
                     "desktop control not found",
@@ -243,8 +243,8 @@ impl ComputerAdapter for WindowsComputerAdapter {
             }
             DesktopAction::ClipboardGet => {
                 let args = serde_json::json!({ "action": "get" });
-                crate::computer::platform::common::run_action_tool(
-                    &self.registry,
+                crate::platform_common::run_action_tool(
+                    self.backend.as_ref(),
                     "windows_clipboard",
                     args,
                     "clipboard tool not found",
@@ -253,8 +253,8 @@ impl ComputerAdapter for WindowsComputerAdapter {
             }
             DesktopAction::ClipboardSet { text } => {
                 let args = serde_json::json!({ "action": "set", "text": text });
-                crate::computer::platform::common::run_action_tool(
-                    &self.registry,
+                crate::platform_common::run_action_tool(
+                    self.backend.as_ref(),
                     "windows_clipboard",
                     args,
                     "clipboard tool not found",
@@ -264,8 +264,8 @@ impl ComputerAdapter for WindowsComputerAdapter {
             DesktopAction::LaunchApp { name, wait_for_ready, .. } => {
                 let script = format!(r#"Start-Process "{}""#, name.replace('"', r#"\""#),);
                 let args = serde_json::json!({ "script": script });
-                self.registry
-                    .execute("windows_powershell", args, &crate::tools::ToolContext::default())
+                self.backend
+                    .execute("windows_powershell", args)
                     .await
                     .ok_or_else(|| {
                         ComputerError::ToolFailed("powershell tool not found".to_string())
@@ -293,8 +293,8 @@ impl ComputerAdapter for WindowsComputerAdapter {
                     "action": "activate_window",
                     "name": title_pattern,
                 });
-                crate::computer::platform::common::run_action_tool(
-                    &self.registry,
+                crate::platform_common::run_action_tool(
+                    self.backend.as_ref(),
                     "windows_desktop_control",
                     args,
                     "desktop control not found",
@@ -307,7 +307,7 @@ impl ComputerAdapter for WindowsComputerAdapter {
             }
             DesktopAction::GetSystemStatus => {
                 let status = tokio::task::spawn_blocking(|| {
-                    let mut monitor = crate::computer::system::SystemMonitor::new();
+                    let mut monitor = crate::system::SystemMonitor::new();
                     monitor.get_status()
                 })
                 .await
@@ -317,7 +317,7 @@ impl ComputerAdapter for WindowsComputerAdapter {
             }
             DesktopAction::ListProcesses { filter, limit } => {
                 let procs = tokio::task::spawn_blocking(move || {
-                    let mut monitor = crate::computer::system::SystemMonitor::new();
+                    let mut monitor = crate::system::SystemMonitor::new();
                     monitor.list_processes(filter.as_deref(), limit)
                 })
                 .await
@@ -327,7 +327,7 @@ impl ComputerAdapter for WindowsComputerAdapter {
             }
             DesktopAction::KillProcess { pid, name, force } => {
                 let killed_pid = tokio::task::spawn_blocking(move || {
-                    let mut monitor = crate::computer::system::SystemMonitor::new();
+                    let mut monitor = crate::system::SystemMonitor::new();
                     monitor.kill_process(pid, name.as_deref(), force)
                 })
                 .await
@@ -336,7 +336,7 @@ impl ComputerAdapter for WindowsComputerAdapter {
             }
             DesktopAction::RestartProcess { pid, name, force } => {
                 let new_pid = tokio::task::spawn_blocking(move || {
-                    let mut monitor = crate::computer::system::SystemMonitor::new();
+                    let mut monitor = crate::system::SystemMonitor::new();
                     monitor.restart_process(pid, name.as_deref(), force)
                 })
                 .await
@@ -345,7 +345,7 @@ impl ComputerAdapter for WindowsComputerAdapter {
             }
             DesktopAction::SetProcessPriority { pid, name, priority } => {
                 let updated_pid = tokio::task::spawn_blocking(move || {
-                    let mut monitor = crate::computer::system::SystemMonitor::new();
+                    let mut monitor = crate::system::SystemMonitor::new();
                     monitor.set_process_priority(pid, name.as_deref(), priority)
                 })
                 .await
@@ -356,8 +356,8 @@ impl ComputerAdapter for WindowsComputerAdapter {
             DesktopAction::ListWindows => {
                 let args = serde_json::json!({ "action": "list_windows" });
                 let result = self
-                    .registry
-                    .execute("windows_desktop_control", args, &crate::tools::ToolContext::default())
+                    .backend
+                    .execute("windows_desktop_control", args)
                     .await
                     .ok_or_else(|| {
                         ComputerError::ToolFailed("desktop control not found".to_string())
@@ -401,8 +401,8 @@ impl ComputerAdapter for WindowsComputerAdapter {
             DesktopAction::GetWindowGeometry { title_pattern } => {
                 let args =
                     serde_json::json!({ "action": "get_window_geometry", "name": title_pattern });
-                crate::computer::platform::common::run_action_tool(
-                    &self.registry,
+                crate::platform_common::run_action_tool(
+                    self.backend.as_ref(),
                     "windows_desktop_control",
                     args,
                     "desktop control not found",
@@ -411,8 +411,8 @@ impl ComputerAdapter for WindowsComputerAdapter {
             }
             DesktopAction::MoveWindow { title_pattern, x, y } => {
                 let args = serde_json::json!({ "action": "move_window", "name": title_pattern, "x": x, "y": y });
-                crate::computer::platform::common::run_action_tool(
-                    &self.registry,
+                crate::platform_common::run_action_tool(
+                    self.backend.as_ref(),
                     "windows_desktop_control",
                     args,
                     "desktop control not found",
@@ -421,8 +421,8 @@ impl ComputerAdapter for WindowsComputerAdapter {
             }
             DesktopAction::ResizeWindow { title_pattern, width, height } => {
                 let args = serde_json::json!({ "action": "resize_window", "name": title_pattern, "width": width, "height": height });
-                crate::computer::platform::common::run_action_tool(
-                    &self.registry,
+                crate::platform_common::run_action_tool(
+                    self.backend.as_ref(),
                     "windows_desktop_control",
                     args,
                     "desktop control not found",
@@ -432,8 +432,8 @@ impl ComputerAdapter for WindowsComputerAdapter {
             DesktopAction::MinimizeWindow { title_pattern } => {
                 let args =
                     serde_json::json!({ "action": "minimize_window", "name": title_pattern });
-                crate::computer::platform::common::run_action_tool(
-                    &self.registry,
+                crate::platform_common::run_action_tool(
+                    self.backend.as_ref(),
                     "windows_desktop_control",
                     args,
                     "desktop control not found",
@@ -443,8 +443,8 @@ impl ComputerAdapter for WindowsComputerAdapter {
             DesktopAction::MaximizeWindow { title_pattern } => {
                 let args =
                     serde_json::json!({ "action": "maximize_window", "name": title_pattern });
-                crate::computer::platform::common::run_action_tool(
-                    &self.registry,
+                crate::platform_common::run_action_tool(
+                    self.backend.as_ref(),
                     "windows_desktop_control",
                     args,
                     "desktop control not found",
@@ -459,14 +459,13 @@ impl ComputerAdapter for WindowsComputerAdapter {
     }
 
     async fn wait_for(&self, condition: WaitCondition, timeout: Duration) -> Result<bool> {
-        crate::computer::platform::common::wait_for_condition(self, &condition, timeout).await
+        crate::platform_common::wait_for_condition(self, &condition, timeout).await
     }
 }
 
 impl WindowsComputerAdapter {
     async fn resolve_target(&self, target: &ClickTarget) -> Result<ActionTarget> {
-        crate::computer::platform::common::resolve_snapshot_target(self, &self.snapshots, target)
-            .await
+        crate::platform_common::resolve_snapshot_target(self, &self.snapshots, target).await
     }
 
     async fn perform_ax_action(
@@ -502,8 +501,8 @@ impl WindowsComputerAdapter {
         }
 
         let result = self
-            .registry
-            .execute("windows_accessibility", args, &crate::tools::ToolContext::default())
+            .backend
+            .execute("windows_accessibility", args)
             .await
             .ok_or_else(|| ComputerError::ToolFailed("accessibility tool not found".to_string()))?
             .map_err(|e| ComputerError::ToolFailed(e.to_string()))?;
@@ -514,7 +513,7 @@ impl WindowsComputerAdapter {
             // only what was observed.
             Ok(ActionResult::success("ok").with_evidence(
                 ActionEvidence::new(Rung::AxAction, ActionEffect::Unverifiable)
-                    .with_delivery(crate::computer::DeliveryDisposition::DeliveredUnverified),
+                    .with_delivery(crate::DeliveryDisposition::DeliveredUnverified),
             ))
         } else {
             let message = result
@@ -530,14 +529,10 @@ impl WindowsComputerAdapter {
 }
 
 #[async_trait::async_trait]
-impl crate::computer::platform::common::WaitHost for WindowsComputerAdapter {
+impl crate::platform_common::WaitHost for WindowsComputerAdapter {
     async fn window_title_matches(&self, pattern: &str) -> bool {
         let args = serde_json::json!({ "action": "list_windows" });
-        if let Some(Ok(result)) = self
-            .registry
-            .execute("windows_desktop_control", args, &crate::tools::ToolContext::default())
-            .await
-        {
+        if let Some(Ok(result)) = self.backend.execute("windows_desktop_control", args).await {
             result.output.contains(pattern)
         } else {
             false
@@ -547,14 +542,10 @@ impl crate::computer::platform::common::WaitHost for WindowsComputerAdapter {
     async fn process_running(&self, name: &str) -> bool {
         let script = format!(
             r#"Get-Process -Name {} -ErrorAction SilentlyContinue | Select-Object -First 1"#,
-            crate::computer::platform::common::powershell_literal(name)
+            crate::platform_common::powershell_literal(name)
         );
         let args = serde_json::json!({ "script": script });
-        if let Some(Ok(result)) = self
-            .registry
-            .execute("windows_powershell", args, &crate::tools::ToolContext::default())
-            .await
-        {
+        if let Some(Ok(result)) = self.backend.execute("windows_powershell", args).await {
             !result.output.trim().is_empty()
         } else {
             false
@@ -563,6 +554,6 @@ impl crate::computer::platform::common::WaitHost for WindowsComputerAdapter {
 }
 
 /// Factory for Windows.
-pub async fn create(registry: Arc<ToolRegistry>) -> Result<Box<dyn ComputerAdapter>> {
-    Ok(Box::new(WindowsComputerAdapter::new(registry)))
+pub async fn create(backend: Arc<dyn PlatformBackend>) -> Result<Box<dyn ComputerAdapter>> {
+    Ok(Box::new(WindowsComputerAdapter::new(backend)))
 }

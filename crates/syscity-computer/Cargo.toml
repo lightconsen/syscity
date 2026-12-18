@@ -26,7 +26,6 @@ tokio = { version = "1.35", features = ["full"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
 tracing = "0.1"
 uuid = { version = "1.6", features = ["v4", "serde"] }
-zip = "9"
 
 [features]
 default = []
@@ -34,3 +33,6 @@ vision = ["dep:image"]
 
 [dev-dependencies]
 tempfile = "3.10"
+
+[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
+zip = "9"
