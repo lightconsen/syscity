@@ -32,6 +32,13 @@ if no section matches, the release falls back to auto-generated notes.
 
 ### Fixed
 
+- **Reflection trace/checkpoint**: failure reflection computed by the session
+  is appended to the recorded step result so run traces, checkpoints and
+  handoff notes keep the root cause instead of dropping it after
+  `StepOutcome`.
+- **AudioCapture lifecycle**: `Drop` stops the capture loop and a second
+  `start()` refuses while running (was leaking blocking capture threads).
+
 - **Action dispatch helper**: Windows and Linux adapters now route their 39
   standard desktop-control/clipboard arms through `common::run_action_tool`
   (one missing-tool/error/success mapping implementation, net -447 lines).

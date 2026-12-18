@@ -868,7 +868,17 @@ impl ComputerUseLoop {
                 .execute_in_batch(action.clone(), observed)
                 .await
             {
-                Ok(outcome) => {
+                Ok(mut outcome) => {
+                    // The session already computed root-cause reflection for a
+                    // failed step; keep it on the recorded result so the run
+                    // trace, checkpoint and handoff do not drop it (the tool
+                    // path surfaces it separately in `build_tool_result`).
+                    if let Some(analysis) = outcome.reflection.as_ref() {
+                        outcome.result.message.push_str(&format!(
+                            "\n[failure] cause={:?} confidence={:.2}: {}",
+                            analysis.root_cause, analysis.confidence, analysis.details
+                        ));
+                    }
                     let verification = outcome.verification;
                     let sensitive = outcome.sensitive_target;
                     // An adapter can dispatch and return an `ActionResult` with
@@ -2191,5 +2201,38 @@ mod tests {
         assert_eq!(result.history.len(), 1, "batch stopped after the error result");
         assert_eq!(adapter.executed.load(Ordering::SeqCst), 1);
         assert!(!result.history[0].result.success);
+    }
+
+    /// A failed step's reflection must survive past StepOutcome into the
+    /// StepRecord that run traces/checkpoints/handoff read.
+    #[tokio::test]
+    async fn a_failed_step_keeps_its_reflection_on_the_record() {
+        let adapter = Arc::new(ProbeAdapter::new());
+        let loop_ = ComputerUseLoop::new(adapter).with_config(LoopConfig {
+            max_steps: 2,
+            settle_delay_ms: 0,
+            ..LoopConfig::default()
+        });
+        let result = loop_
+            .run("click the thing", move |state| async move {
+                if !state.history.is_empty() {
+                    return Ok(LoopDecision::Done { message: "done".to_string() });
+                }
+                Ok(LoopDecision::Action(DesktopAction::Click {
+                    target: crate::computer::ClickTarget::Coordinate(crate::computer::Point::new(
+                        5, 5,
+                    )),
+                    button: crate::computer::MouseButton::Left,
+                }))
+            })
+            .await
+            .expect("a run");
+        let record = &result.history[0];
+        assert_eq!(record.verification, StepVerification::Failed);
+        assert!(
+            record.result.message.contains("[failure]"),
+            "reflection must be kept on the recorded result: {}",
+            record.result.message
+        );
     }
 }

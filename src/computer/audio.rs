@@ -203,6 +203,11 @@ impl AudioCapture {
         &mut self,
         source: AudioSource,
     ) -> crate::computer::Result<mpsc::Receiver<AudioSegment>> {
+        if self.running.load(Ordering::SeqCst) {
+            return Err(crate::computer::ComputerError::ToolFailed(
+                "audio capture is already running; call stop() before starting again".to_string(),
+            ));
+        }
         let (tx, rx) = mpsc::channel(64);
         self.running.store(true, Ordering::SeqCst);
 
@@ -265,6 +270,15 @@ impl AudioCapture {
         }
 
         events
+    }
+}
+
+impl Drop for AudioCapture {
+    fn drop(&mut self) {
+        // Dropping the handle must stop the blocking cpal capture loop; it had
+        // no Drop, so a dropped capture kept holding the device/thread until
+        // the process exited, and a later `start` spawned a second one.
+        self.stop();
     }
 }
 
