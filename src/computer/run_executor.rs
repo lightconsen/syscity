@@ -141,6 +141,9 @@ pub struct RunPlan {
     /// the loop's starting state, and carries it forward so the next
     /// interruption has the same information this one did.
     pub checkpoint: Option<crate::computer::run_store::Checkpoint>,
+    /// Filesystem paths snapshotted before mutating steps (`[computer]
+    /// snapshot_paths`). Empty means snapshot/undo/auto-rollback is off.
+    pub snapshot_paths: Vec<String>,
     /// The apps this run may act on (`[computer] allow_apps`).
     ///
     /// Shared rather than copied: a run outlives a config edit, and the edit
@@ -328,6 +331,20 @@ async fn run_loop(
         .with_read_back(plan.read_back.clone())
         .with_approval_provenance(plan.approved_by.clone(), plan.conversation_id.clone())
         .with_execution_controller(controller.clone());
+    if !plan.snapshot_paths.is_empty() {
+        match crate::computer::RollbackManager::new() {
+            Ok(manager) => {
+                computer_loop = computer_loop
+                    .with_rollback_manager(Arc::new(Mutex::new(manager)))
+                    .with_snapshot_paths(plan.snapshot_paths.clone());
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "run snapshots disabled: rollback manager could not be created: {e}"
+                );
+            }
+        }
+    }
     if resume.start_step > 0 {
         // A resumed run's status must read like the run it continues, not like
         // a new one that happens to start at step 4: seed the visible steps and
@@ -1358,6 +1375,7 @@ mod tests {
             store: None,
             checkpoint: None,
             allow_apps: Default::default(),
+            snapshot_paths: Vec::new(),
             // A unit-test plan is not an approved run; it drives a fake adapter
             // that reaches no registry, so nothing inherits this.
             approved_by: String::new(),

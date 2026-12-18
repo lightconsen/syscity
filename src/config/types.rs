@@ -588,6 +588,14 @@ pub struct ComputerConfig {
     /// JPEG quality for images sent to the model.
     #[serde(default = "default_screenshot_jpeg_quality")]
     pub screenshot_jpeg_quality: u8,
+    /// Filesystem files/directories snapshotted before each screen-mutating
+    /// action, enabling `undo` and auto-rollback after repeated failures.
+    ///
+    /// Empty (the default) means no snapshots are taken: rollback covers
+    /// filesystem state only, never desktop/UI state, and copying large trees
+    /// is opt-in on purpose.
+    #[serde(default)]
+    pub snapshot_paths: Vec<String>,
     /// Capture a video alongside `computer.record_start`/`.record_stop`.
     ///
     /// Off by default, and not because it is expensive to run: it starts a
@@ -902,6 +910,7 @@ impl Default for ComputerConfig {
             screenshot_max_width: default_screenshot_max_width(),
             screenshot_format: default_screenshot_format(),
             screenshot_jpeg_quality: default_screenshot_jpeg_quality(),
+            snapshot_paths: Vec::new(),
             record_video: false,
         }
     }

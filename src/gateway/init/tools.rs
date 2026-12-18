@@ -483,19 +483,22 @@ pub async fn init_tools(config: &GatewayConfig, deps: ToolSystemDeps) -> crate::
             )))
             .with_recording(recording.clone())
             .with_allow_apps(allow_apps.clone())
-            .with_read_back(read_back.clone());
+            .with_read_back(read_back.clone())
+            .with_snapshot_paths(config.computer.snapshot_paths.clone());
         #[cfg(not(feature = "browser"))]
         let computer = crate::tools::computer::ComputerTool::new(Some(adapter.clone()))
             .with_recording(recording.clone())
             .with_allow_apps(allow_apps.clone())
-            .with_read_back(read_back.clone());
+            .with_read_back(read_back.clone())
+            .with_snapshot_paths(config.computer.snapshot_paths.clone());
         tool_registry.register_dynamic(Arc::new(computer));
     } else {
         tool_registry.register_dynamic(Arc::new(
             crate::tools::computer::ComputerTool::new(None)
                 .with_recording(recording.clone())
                 .with_allow_apps(allow_apps.clone())
-                .with_read_back(read_back.clone()),
+                .with_read_back(read_back.clone())
+                .with_snapshot_paths(config.computer.snapshot_paths.clone()),
         ));
     }
 

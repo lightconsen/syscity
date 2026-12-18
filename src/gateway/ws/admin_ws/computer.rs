@@ -468,6 +468,7 @@ async fn launch(
         observer: Some(observer),
         store: Some(Arc::new(crate::computer::run_store::RunStore::for_paths(&state.paths))),
         checkpoint,
+        snapshot_paths: config.computer.snapshot_paths.clone(),
         allow_apps: state.tools.computer_allow_apps.as_ref().clone(),
         // This run exists because a `computer.run` request asked for it, and
         // that request passed the gate. The adapter's inner calls inherit that

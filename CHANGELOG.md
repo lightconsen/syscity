@@ -32,6 +32,12 @@ if no section matches, the release falls back to auto-generated notes.
 
 ### Fixed
 
+- **Rollback/snapshot paths wired**: new `[computer] snapshot_paths` config
+  list gives ComputerTool sessions and RunExecutor runs a per-run
+  RollbackManager with those snapshot paths, so pre-action filesystem
+  snapshots, `undo`, and auto-rollback actually run when configured (empty by
+  default keeps the old no-op behavior). Filesystem-only, never UI state.
+
 - **P2 follow-ups**: tree-budget priority now ranks by area visible inside
   the display layout (mostly off-screen windows no longer outrank smaller
   visible ones); the `computer` tool description only advertises implemented
