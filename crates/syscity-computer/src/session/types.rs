@@ -101,6 +101,9 @@ pub struct StepOutcome {
     pub reflection: Option<FailureAnalysis>,
     /// Number of filesystem snapshots taken before the action.
     pub snapshots_taken: usize,
+    /// Identifier of the most recent filesystem snapshot taken for this step,
+    /// when one exists. Filesystem only — never evidence of UI undo.
+    pub rollback_snapshot_id: Option<String>,
     /// Whether the auto-rollback fired on this step.
     pub rolled_back: bool,
     /// Time spent waiting for the screen to stop changing, when a screenshot

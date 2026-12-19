@@ -656,6 +656,19 @@ pub(super) fn names_an_app(action: &DesktopAction) -> bool {
     )
 }
 
+/// Every click target an action carries, in delivery order.
+pub(super) fn click_targets(action: &DesktopAction) -> Vec<&ClickTarget> {
+    match action {
+        DesktopAction::Click { target, .. }
+        | DesktopAction::DoubleClick { target, .. }
+        | DesktopAction::Hover { target }
+        | DesktopAction::Scroll { target, .. } => vec![target],
+        DesktopAction::Type { target: Some(target), .. } => vec![target],
+        DesktopAction::Drag { from, to } => vec![from, to],
+        _ => Vec::new(),
+    }
+}
+
 /// What the caller must change when an action was refused before it ran.
 ///
 /// Only errors the *caller* can fix are listed: a timeout or a tool failure

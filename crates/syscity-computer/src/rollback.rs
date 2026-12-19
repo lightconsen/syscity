@@ -1,7 +1,13 @@
-//! Rollback manager — create snapshots before risky operations and restore
-//! them on failure.
+//! Rollback manager — filesystem snapshots taken before risky operations and
+//! restored on failure.
 //!
-//! Used by session auto-rollback and undo to make multi-step workflows safe.
+//! Used by session auto-rollback and undo for *files and directories* that the
+//! caller explicitly listed in `snapshot_paths`. This is not a desktop UI undo:
+//! clicks, window moves, typed values and accessibility mutations cannot be
+//! reversed by restoring a file, and nothing here claims otherwise. Desktop
+//! effects are established only by verification and fresh observation. When a
+//! snapshot is taken its id travels with the step evidence so a caller can tell
+//! which file snapshot exists (and which ones do not).
 
 use std::path::{Path, PathBuf};
 
@@ -37,6 +43,32 @@ pub enum Snapshot {
         subvolume: PathBuf,
         snapshot_path: PathBuf,
     },
+}
+
+impl Snapshot {
+    /// Stable identifier for this snapshot record.
+    ///
+    /// Used in step evidence (`rollback_snapshot_id`) and checkpoints so a
+    /// caller can point at the *filesystem* backup that was taken. It never
+    /// denotes UI state.
+    pub fn id(&self) -> String {
+        match self {
+            Snapshot::FileBackup { backup_path, .. } => {
+                format!("file:{}", backup_path.display())
+            }
+            Snapshot::DirectoryBackup { backup_path, .. } => {
+                format!("directory:{}", backup_path.display())
+            }
+            #[cfg(target_os = "macos")]
+            Snapshot::ApfsSnapshot { snapshot_name, .. } => {
+                format!("apfs:{snapshot_name}")
+            }
+            #[cfg(target_os = "linux")]
+            Snapshot::BtrfsSnapshot { snapshot_path, .. } => {
+                format!("btrfs:{}", snapshot_path.display())
+            }
+        }
+    }
 }
 
 /// Manages snapshots and rollbacks for safe execution.
@@ -86,6 +118,14 @@ impl RollbackManager {
             snapshots: Vec::new(),
             backup_dir,
         }
+    }
+
+    /// Identifier of the most recently recorded filesystem snapshot, if any.
+    ///
+    /// Recorded in step evidence; only filesystem restores are described by
+    /// it, never desktop UI undo.
+    pub fn last_snapshot_id(&self) -> Option<String> {
+        self.snapshots.last().map(Snapshot::id)
     }
 
     /// Snapshot a single file before modifying it.
@@ -296,10 +336,12 @@ Checkpoint-Computer -Description $description -RestorePointType 'MODIFY_SETTINGS
         Ok(self.last_snapshot())
     }
 
-    /// Restore all snapshots in reverse order (LIFO).
+    /// Restore all filesystem snapshots in reverse order (LIFO).
     ///
-    /// This is safe to call multiple times — after the first successful
-    /// rollback the snapshot list is cleared.
+    /// Only files/directories captured by this manager are restored; desktop
+    /// window and input state is unaffected and must be re-observed. This is
+    /// safe to call multiple times — after the first successful rollback the
+    /// snapshot list is cleared.
     pub async fn rollback(&mut self) -> crate::Result<()> {
         let mut errors = Vec::new();
 
@@ -425,10 +467,10 @@ Checkpoint-Computer -Description $description -RestorePointType 'MODIFY_SETTINGS
         Ok(())
     }
 
-    /// Roll back the last `n` snapshots (most recent first).
+    /// Roll back the last `n` filesystem snapshots (most recent first).
     ///
-    /// This is useful for step-by-step undo where each step may have
-    /// created one or more snapshots.
+    /// This restores only files/directories snapshotted explicitly; it is not
+    /// a desktop UI undo and must not be presented as one.
     pub async fn rollback_last(&mut self, n: usize) -> crate::Result<()> {
         let n = n.min(self.snapshots.len());
         if n == 0 {

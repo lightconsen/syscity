@@ -35,6 +35,8 @@ pub struct UiElement {
     /// Whether the depth limit stopped this node's walk with children unread.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub truncated: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub protected: bool,
     pub children: Vec<UiElement>,
 }
 
@@ -46,6 +48,25 @@ pub struct AccessibilityResult {
     pub elements: Vec<UiElement>,
     pub raw_output: Option<String>,
     pub error: Option<String>,
+    /// Provider that produced (or failed to produce) this result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<String>,
+    /// AT-SPI worker generation when the native provider answered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<u64>,
+    #[serde(default)]
+    pub protected_count: usize,
+    /// True when bounded traversal or a provider bound cut the tree.
+    #[serde(default)]
+    pub truncated: bool,
+    /// Whether the result is a complete actionable tree. Any fallback or
+    /// cut traversal sets this false, so callers cannot mistake a geometry
+    /// summary for the application's controls.
+    #[serde(default)]
+    pub tree_complete: bool,
+    /// True when this payload came from a legacy window-info fallback.
+    #[serde(default)]
+    pub legacy_fallback: bool,
 }
 
 /// Query the Linux X11 accessibility tree using AT-SPI2.
@@ -116,7 +137,143 @@ impl X11AccessibilityTool {
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false),
             children,
+            protected: obj
+                .get("protected")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
         })
+    }
+
+    /// Read through the persistent native AT-SPI worker using an exact root.
+    fn read_native(
+        args: &Value,
+        max_depth: u32,
+    ) -> Result<(crate::platform_linux::atspi::SemanticTree, Option<String>), String> {
+        let requested = args
+            .get("app")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|a| !a.is_empty());
+        let selector = match requested {
+            Some(app) => match app.parse::<i32>() {
+                Ok(pid) if pid > 0 => {
+                    let mut selector =
+                        crate::platform_linux::atspi_worker::RootSelector::by_pid(pid);
+                    selector.process_generation =
+                        crate::platform_linux::x11_native::process_generation(pid);
+                    selector
+                }
+                _ => crate::platform_linux::atspi_worker::RootSelector {
+                    app_name: Some(app.to_string()),
+                    ..Default::default()
+                },
+            },
+            None => {
+                // Bind to the genuinely active X11 window's PID, never a
+                // title substring or focus guess.
+                let native = crate::platform_linux::x11_native::LinuxNativeBackend::connect();
+                let observation = native.observe();
+                let Some(pid) = observation.active_pid else {
+                    return Err(format!(
+                        "no exact active root is available ({})",
+                        observation
+                            .error
+                            .unwrap_or_else(|| "active window has no _NET_WM_PID".to_string())
+                    ));
+                };
+                let mut selector = crate::platform_linux::atspi_worker::RootSelector::by_pid(pid);
+                selector.process_generation = observation.process_generation;
+                selector
+            }
+        };
+        let limits = crate::platform_linux::atspi::TreeLimits {
+            max_depth: max_depth as usize,
+            ..Default::default()
+        };
+        let mut service = crate::platform_linux::atspi::shared_service();
+        let tree = service
+            .read_tree(&selector, &limits)
+            .map_err(|e| e.to_string())?;
+        Ok((tree, requested.map(String::from)))
+    }
+
+    fn tree_truncated(nodes: &[UiElement]) -> bool {
+        nodes.iter().any(|n| {
+            n.truncated
+                || n.children_count
+                    .is_some_and(|count| count as usize > n.children.len())
+                || Self::tree_truncated(&n.children)
+        })
+    }
+
+    fn from_semantic(element: &crate::UiElement) -> UiElement {
+        let (x, y, width, height) = match element.bounds {
+            Some(bounds) => (bounds.x, bounds.y, bounds.width as i32, bounds.height as i32),
+            None => (0, 0, 0, 0),
+        };
+        UiElement {
+            role: element.role.clone(),
+            name: element.label.clone().unwrap_or_default(),
+            value: element.value.clone(),
+            enabled: element.enabled.known(),
+            x,
+            y,
+            width,
+            height,
+            focused: element.focused.known(),
+            children_count: element.children_count,
+            truncated: element.truncated,
+            protected: element.protected,
+            children: element.children.iter().map(Self::from_semantic).collect(),
+        }
+    }
+
+    /// X11 window-info fallback: honest failure with non-tree diagnostics.
+    ///
+    /// This reads only window titles/geometry; it is not an actionable tree.
+    /// It never returns `success: true`, and marks `tree_complete=false` and
+    /// `legacy_fallback=true` so tree-less refusal and sensitive controls
+    /// remain fail-closed.
+    async fn legacy_window_fallback(
+        primary_error: &str,
+        requested_app: Option<&str>,
+    ) -> crate::Result<ToolExecutionResult> {
+        info!("AT-SPI unavailable; collecting explicit xdotool/xwininfo diagnostic");
+        let (fb_success, fb_stdout, fb_stderr) =
+            atspi::run_python(Self::build_xwininfo_fallback()).await?;
+        let mut window_elements = Vec::new();
+        if fb_success {
+            if let Ok(json) = serde_json::from_str::<Value>(&fb_stdout) {
+                window_elements = Self::parse_json_tree(&json);
+            }
+        }
+        let err_msg = format!(
+            "AT-SPI2 unavailable ({primary_error}); xdotool/xwininfo fallback provides only \
+             window geometry/title, not an actionable UI tree"
+        );
+        let result = AccessibilityResult {
+            success: false,
+            app: requested_app.map(String::from),
+            elements: window_elements,
+            raw_output: if fb_stdout.trim().is_empty() {
+                None
+            } else {
+                Some(fb_stdout)
+            },
+            error: Some(if fb_stderr.trim().is_empty() {
+                err_msg
+            } else {
+                format!("{err_msg}; fallback stderr: {}", fb_stderr.trim())
+            }),
+            backend: Some("x11_legacy_windowinfo".to_string()),
+            generation: None,
+            protected_count: 0,
+            truncated: true,
+            tree_complete: false,
+            legacy_fallback: true,
+        };
+        Ok(ToolExecutionResult::error(result.error.clone().unwrap_or_default())
+            .with_data(serde_json::to_value(result)?))
     }
 }
 
@@ -154,25 +311,64 @@ impl Tool for X11AccessibilityTool {
         _args: Value,
         _context: &ToolContext,
     ) -> crate::Result<ToolExecutionResult> {
-        // Strategy 1: the shared AT-SPI2 read (the same one the Wayland tool
-        // uses — the bus is not an X11 feature).
-        info!("Querying X11 accessibility tree via AT-SPI2");
         let max_depth = _args["max_depth"]
             .as_u64()
             .map(|d| d.clamp(1, 16) as u32)
             .unwrap_or(3);
         let app = _args["app"].as_str().filter(|a| !a.trim().is_empty());
-        let read = atspi::read_app(max_depth, app).await;
 
+        // Native persistent AT-SPI worker is the default. The legacy
+        // per-read pyatspi script is only reachable with the explicit
+        // compatibility switch, and is labelled as such in diagnostics.
+        if crate::platform_linux::atspi_worker::native_atspi_enabled() {
+            info!("Querying X11 accessibility tree via native AT-SPI worker");
+            let read = Self::read_native(&_args, max_depth);
+            return match read {
+                Ok((tree, app_name)) => {
+                    let result = AccessibilityResult {
+                        success: true,
+                        app: app_name.or_else(|| tree.roots.first().and_then(|r| r.label.clone())),
+                        elements: tree.roots.iter().map(Self::from_semantic).collect(),
+                        raw_output: None,
+                        error: None,
+                        backend: Some(tree.backend.clone()),
+                        generation: Some(tree.generation),
+                        protected_count: tree.protected_count,
+                        truncated: !tree.is_complete(),
+                        tree_complete: tree.is_complete(),
+                        legacy_fallback: false,
+                    };
+                    let json_str = serde_json::to_string_pretty(&result)
+                        .map_err(crate::ComputerError::from)?;
+                    Ok(ToolExecutionResult::success(json_str)
+                        .with_data(serde_json::to_value(result)?))
+                }
+                Err(reason) => {
+                    warn!("native AT-SPI read failed: {}", reason);
+                    Self::legacy_window_fallback(&reason, app).await
+                }
+            };
+        }
+
+        // Explicit legacy pyatspi reader (SYSCITY_LINUX_NATIVE_ATSPI=0).
+        info!("Querying X11 accessibility tree via legacy pyatspi reader");
+        let read = atspi::read_app(max_depth, app).await;
         if read.ok {
             let json = read.tree.unwrap_or(Value::Null);
             let elements = Self::parse_json_tree(&json);
+            let truncated = Self::tree_truncated(&elements);
             let result = AccessibilityResult {
                 success: true,
                 app: read.app.clone(),
                 elements,
                 raw_output: read.raw.clone(),
                 error: None,
+                backend: Some("x11_legacy_pyatspi".to_string()),
+                generation: None,
+                protected_count: 0,
+                truncated,
+                tree_complete: !truncated,
+                legacy_fallback: false,
             };
             let json_str =
                 serde_json::to_string_pretty(&result).map_err(crate::ComputerError::from)?;
@@ -181,47 +377,8 @@ impl Tool for X11AccessibilityTool {
             );
         }
         let stderr = read.error.unwrap_or_default();
-        warn!("AT-SPI2 (pyatspi) failed: {}", stderr);
-
-        // Strategy 2: xdotool + xwininfo fallback
-        info!("Falling back to xdotool/xwininfo");
-        let (fb_success, fb_stdout, fb_stderr) =
-            atspi::run_python(Self::build_xwininfo_fallback()).await?;
-
-        if fb_success {
-            match serde_json::from_str::<Value>(&fb_stdout) {
-                Ok(json) => {
-                    let app = json.get("name").and_then(|v| v.as_str()).map(String::from);
-                    let elements = Self::parse_json_tree(&json);
-                    let result = AccessibilityResult {
-                        success: true,
-                        app,
-                        elements,
-                        raw_output: Some(fb_stdout),
-                        error: Some(format!("AT-SPI2 fallback; original: {}", stderr)),
-                    };
-                    let json_str = serde_json::to_string_pretty(&result)
-                        .map_err(crate::ComputerError::from)?;
-                    return Ok(ToolExecutionResult::success(json_str)
-                        .with_data(serde_json::to_value(result)?));
-                }
-                Err(e) => {
-                    warn!("Fallback JSON parse failed: {}", e);
-                }
-            }
-        }
-
-        // All strategies failed
-        let err_msg =
-            format!("AT-SPI2 unavailable and xdotool fallback failed: {} / {}", stderr, fb_stderr);
-        let result = AccessibilityResult {
-            success: false,
-            app: None,
-            elements: Vec::new(),
-            raw_output: None,
-            error: Some(err_msg.clone()),
-        };
-        Ok(ToolExecutionResult::error(err_msg).with_data(serde_json::to_value(result)?))
+        warn!("legacy AT-SPI2 read failed: {}", stderr);
+        Self::legacy_window_fallback(&stderr, app).await
     }
 
     fn is_available(&self, _context: &ToolContext) -> bool {

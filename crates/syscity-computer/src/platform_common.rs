@@ -713,6 +713,7 @@ mod audit_tests {
             children: vec![],
             children_count: Some(0),
             truncated: false,
+            protected: false,
         };
         let root = UiElement {
             id: "root".to_string(),
@@ -726,6 +727,7 @@ mod audit_tests {
             children: vec![leaf],
             children_count: Some(1),
             truncated: false,
+            protected: false,
         };
         assert!(ui_tree_contains(&[root.clone()], "button", Some("Save")));
         assert!(!ui_tree_contains(&[root], "button", Some("Discard")));

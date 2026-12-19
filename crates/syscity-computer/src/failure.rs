@@ -234,6 +234,11 @@ mod tests {
             rung,
             effect: None,
             aim_missed: None,
+            observation: None,
+            mutation_epoch: None,
+            backend: None,
+            held_input: None,
+            rollback_snapshot_id: None,
         }
     }
 
@@ -370,6 +375,11 @@ mod tests {
                 rung: None,
                 effect: None,
                 aim_missed: None,
+                observation: None,
+                mutation_epoch: None,
+                backend: None,
+                held_input: None,
+                rollback_snapshot_id: None,
             })
             .collect()
     }

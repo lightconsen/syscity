@@ -124,6 +124,7 @@ impl ComputerAdapter for LadderAdapter {
                 path: vec![0, 0],
                 actions: None,
                 enabled: self.enabled,
+                protected: false,
             }),
             app: Some("Test".to_string()),
             snapshot: None,
@@ -244,6 +245,7 @@ pub(super) fn field(role: &str, value: &str) -> UiElement {
         children: Vec::new(),
         children_count: None,
         truncated: false,
+        protected: false,
     }
 }
 
@@ -302,6 +304,7 @@ impl ComputerAdapter for BackgroundAdapter {
                 path: Vec::new(),
                 actions: None,
                 enabled: crate::Tri::Known(true),
+                protected: false,
             }),
             app: Some("Test".to_string()),
             snapshot: None,

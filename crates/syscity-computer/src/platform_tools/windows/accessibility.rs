@@ -41,6 +41,8 @@ pub struct UiElement {
     /// Whether the depth limit stopped this node's walk with children unread.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub truncated: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub protected: bool,
     pub children: Vec<UiElement>,
 }
 
@@ -216,6 +218,7 @@ if ($target) {
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false),
             children,
+            protected: false,
         })
     }
 

@@ -38,6 +38,12 @@
 
 use std::sync::{Arc, RwLock};
 
+/// Stable refusal code when the app allowlist is configured and the receiving
+/// app could not be established.
+pub const ALLOWLIST_UNRESOLVED: &str = crate::platform_linux::preflight::ALLOWLIST_UNRESOLVED;
+/// Stable refusal code when an identified app is not on the allowlist.
+pub const ALLOWLIST_DENIED: &str = "allowlist_denied";
+
 /// The apps a session may act on, shared with whoever can change the answer.
 ///
 /// Shared rather than copied because the tool's session outlives a `config.set`:
@@ -89,6 +95,15 @@ impl AppAllowlist {
     /// says `Safari` and Windows says `safari`, and a list that cared about the
     /// difference would refuse the app it names.
     pub fn refusal(&self, app: Option<&str>) -> Option<String> {
+        self.refusal_detailed(app).map(|(_, message)| message)
+    }
+
+    /// Like [`refusal`](Self::refusal), but with the stable refusal code the
+    /// upper layers put in evidence and result payloads.
+    ///
+    /// `allowlist_unresolved` is used only when the receiver is unknown; an
+    /// app that is positively identified but off the list is a plain denial.
+    pub fn refusal_detailed(&self, app: Option<&str>) -> Option<(&'static str, String)> {
         let entries = self
             .entries
             .read()
@@ -100,15 +115,22 @@ impl AppAllowlist {
         let listed = entries.join(", ");
         match app {
             Some(app) if entries.iter().any(|entry| matches(entry, app)) => None,
-            Some(app) => Some(format!(
-                "{app:?} is not on the [computer] allow_apps list ({listed}); the action was not \
-                 sent"
+            Some(app) => Some((
+                ALLOWLIST_DENIED,
+                format!(
+                    "{app:?} is not on the [computer] allow_apps list ({listed}); the action was \
+                     not sent"
+                ),
             )),
-            None => Some(format!(
-                "this action names no application, and [computer] allow_apps is set ({listed}) — a \
-                 coordinate click, a bare key press and typing into whatever holds focus reach \
-                 whatever is in front, so none of them can be shown to stay inside the list. \
-                 Target an element in an allowed app instead; the action was not sent"
+            None => Some((
+                ALLOWLIST_UNRESOLVED,
+                format!(
+                    "this action names no application, and [computer] allow_apps is set \
+                     ({listed}) — a coordinate click, a bare key press and typing into whatever \
+                     holds focus reach whatever is in front, so none of them can be shown to stay \
+                     inside the list. Target an element in an allowed app instead; the action \
+                     was not sent"
+                ),
             )),
         }
     }
@@ -136,6 +158,15 @@ impl AppAllowlist {
     /// passing `None` means the platform could not answer that question, and
     /// the honest verdict for that is the old one — refuse, and say why.
     pub fn refusal_reaching(&self, receiving: Option<&str>) -> Option<String> {
+        self.refusal_reaching_detailed(receiving)
+            .map(|(_, message)| message)
+    }
+
+    /// Like [`refusal_reaching`](Self::refusal_reaching), with a stable code.
+    pub fn refusal_reaching_detailed(
+        &self,
+        receiving: Option<&str>,
+    ) -> Option<(&'static str, String)> {
         let entries = self
             .entries
             .read()
@@ -147,14 +178,22 @@ impl AppAllowlist {
         let listed = entries.join(", ");
         match receiving {
             Some(app) if entries.iter().any(|entry| matches(entry, app)) => None,
-            Some(app) => Some(format!(
-                "this action names no application, and the one that would receive it — {app:?} — \
-                 is not on the [computer] allow_apps list ({listed}); the action was not sent"
+            Some(app) => Some((
+                ALLOWLIST_DENIED,
+                format!(
+                    "this action names no application, and the one that would receive it — \
+                     {app:?} — is not on the [computer] allow_apps list ({listed}); the action \
+                     was not sent"
+                ),
             )),
-            None => Some(format!(
-                "this action names no application, and the platform could not say which one would \
-                 receive it, so it cannot be shown to stay inside [computer] allow_apps \
-                 ({listed}). Target an element in an allowed app instead; the action was not sent"
+            None => Some((
+                ALLOWLIST_UNRESOLVED,
+                format!(
+                    "this action names no application, and the platform could not say which one \
+                     would receive it, so it cannot be shown to stay inside [computer] allow_apps \
+                     ({listed}). Target an element in an allowed app instead; the action was not \
+                     sent"
+                ),
             )),
         }
     }

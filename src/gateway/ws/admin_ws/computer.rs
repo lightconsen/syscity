@@ -134,7 +134,8 @@ pub(crate) async fn handle_computer_runs(req: &WsRequest, state: &Arc<GatewaySta
 
 /// `computer.resume` — continue an interrupted run from step N+1.
 ///
-/// Params: `{ "run_id": "...", "confirm_sensitive": false, "max_steps": 60? }`.
+/// Params: `{ "run_id": "...", "confirm_sensitive": false, "max_steps": 60?,
+/// "confirm_pending_cleanup": false? }`.
 ///
 /// Resuming is a decision, not a repair: the file says what the run had done,
 /// and this method starts a *new* loop that carries that history, continues the
@@ -143,6 +144,11 @@ pub(crate) async fn handle_computer_runs(req: &WsRequest, state: &Arc<GatewaySta
 /// requires `confirm_sensitive: true` — the person approving the resume is
 /// approving the goal, not the password field a previous model call happened to
 /// aim at.
+///
+/// The checkpoint's old observation binding is compared with a fresh probe and
+/// marked stale rather than reused; a pending held-input cleanup must succeed
+/// before continuing, or the caller must pass `confirm_pending_cleanup: true`
+/// (and input still refuses while `input_ready` is false).
 pub(crate) async fn handle_computer_resume(
     req: &WsRequest,
     state: &Arc<GatewayState>,
@@ -254,6 +260,82 @@ pub(crate) async fn handle_computer_resume(
         }
     }
 
+    // Resume validation: the old observation is never treated as live, and
+    // pending held input blocks continuation until cleanup is confirmed.
+    let mut stale_observation: Option<String> = None;
+    let mut resume_changed = false;
+    let resume_adapter = state.tools.computer_adapter.read().await.clone();
+    if let Some(adapter) = resume_adapter.as_ref() {
+        let current_binding = adapter.observation_binding().await;
+        if let Some(reason) = checkpoint.resume_stale_reason(current_binding.as_ref()) {
+            tracing::warn!(
+                run_id = %run_id,
+                reason = %reason,
+                "resumed run's observation binding is stale; requiring a fresh observation"
+            );
+            stale_observation = Some(reason.clone());
+            checkpoint.stale_observation = Some(reason);
+            // Never carry the old binding forward as though it were live.
+            checkpoint.observation = None;
+            resume_changed = true;
+        }
+        if let Some(pending) = checkpoint.pending_held_input() {
+            if params.confirm_pending_cleanup {
+                tracing::warn!(
+                    run_id = %run_id,
+                    pending = %pending,
+                    "resume confirmed with pending held input; input stays blocked while input_ready is false"
+                );
+            } else {
+                match adapter.cleanup_input().await {
+                    Ok(report) if report.verified && adapter.input_ready() => {
+                        checkpoint.held_input = None;
+                        if let Some(step) = checkpoint
+                            .completed
+                            .iter_mut()
+                            .rev()
+                            .find(|s| s.held_input.is_some())
+                        {
+                            step.held_input = None;
+                        }
+                        resume_changed = true;
+                        tracing::info!(run_id = %run_id, "held input cleanup confirmed before resume");
+                    }
+                    Ok(report) => {
+                        return WsResponse::err(
+                            &req.id,
+                            "PENDING_INPUT_CLEANUP",
+                            format!(
+                                "Run {run_id} has pending held input ({pending}); cleanup did not \
+                                 confirm (verified={}, remaining={}, input_ready={}). Clean up \
+                                 held input or resend with `confirm_pending_cleanup: true`",
+                                report.verified,
+                                report.remaining,
+                                adapter.input_ready()
+                            ),
+                        );
+                    }
+                    Err(e) => {
+                        return WsResponse::err(
+                            &req.id,
+                            "PENDING_INPUT_CLEANUP",
+                            format!(
+                                "Run {run_id} has pending held input ({pending}); cleanup failed: \
+                                 {e}. Clean up held input or resend with \
+                                 `confirm_pending_cleanup: true`"
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+    }
+    if resume_changed {
+        if let Err(e) = store.save(&checkpoint).await {
+            tracing::warn!(run_id = %run_id, "could not persist resume validation state: {e}");
+        }
+    }
+
     let started_from = checkpoint.next_step();
     let run = state
         .tools
@@ -284,6 +366,7 @@ pub(crate) async fn handle_computer_resume(
             "max_steps": started.max_steps,
             "resumed_from_step": started_from,
             "sensitive_steps": sensitive,
+            "stale_observation": stale_observation,
         }),
     )
 }
@@ -1809,6 +1892,11 @@ struct ResumeParams {
     /// `[computer] max_steps` is used if it is higher.
     #[serde(default)]
     max_steps: Option<usize>,
+    /// Explicit human confirmation to resume when the checkpoint may have
+    /// pending held input and cleanup cannot be confirmed first. Input still
+    /// stays refused by the adapter while `input_ready` is false.
+    #[serde(default)]
+    confirm_pending_cleanup: bool,
 }
 
 #[derive(serde::Deserialize)]
@@ -2009,6 +2097,11 @@ mod tests {
             rung: None,
             effect: None,
             aim_missed: None,
+            observation: None,
+            mutation_epoch: None,
+            backend: None,
+            held_input: None,
+            rollback_snapshot_id: None,
         });
         cp.model_calls = 1;
         RunStore::for_paths(&state.paths)

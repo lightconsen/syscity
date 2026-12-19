@@ -858,6 +858,33 @@ async fn announce_new_steps(
                 // click was "unchecked", never that its change landed away
                 // from where it pointed.
                 aim_missed: record.aim_missed,
+                // Optional native observation metadata, absent on platforms
+                // that do not report it (and in old checkpoints).
+                observation: record
+                    .result
+                    .evidence
+                    .as_ref()
+                    .and_then(|e| e.observation.clone()),
+                mutation_epoch: record
+                    .result
+                    .evidence
+                    .as_ref()
+                    .and_then(|e| e.mutation_epoch),
+                backend: record
+                    .result
+                    .evidence
+                    .as_ref()
+                    .and_then(|e| e.backend.clone()),
+                held_input: record
+                    .result
+                    .evidence
+                    .as_ref()
+                    .and_then(|e| e.held_input.clone()),
+                rollback_snapshot_id: record
+                    .result
+                    .evidence
+                    .as_ref()
+                    .and_then(|e| e.rollback_snapshot_id.clone()),
             };
             let spent = { budget.lock().await.clone() };
             checkpointer.step(&completed, &spent).await;
@@ -1298,6 +1325,7 @@ mod tests {
                 children: Vec::new(),
                 children_count: None,
                 truncated: self.tree_incomplete,
+                protected: false,
             }])
         }
 

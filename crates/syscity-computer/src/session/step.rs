@@ -109,13 +109,19 @@ impl ComputerSession {
                     .await)
             }
         };
-        if let Some(reason) = app_refusal {
+        if let Some(refusal) = app_refusal {
+            let recovery = "act only on the apps on the [computer] allow_apps list, or ask the \
+                            operator to add this one — the action was not sent";
             return Ok(self
-                .refused_outcome(
+                .coded_refusal_outcome(
                     action,
-                    &reason,
-                    "act only on the apps on the [computer] allow_apps list, or ask the operator \
-                     to add this one — the action was not sent",
+                    refusal.code,
+                    &refusal.reason,
+                    recovery,
+                    Rung::AxAction,
+                    Vec::new(),
+                    None,
+                    None,
                     0,
                     &budget,
                 )
@@ -123,7 +129,7 @@ impl ComputerSession {
         }
 
         // Filesystem snapshots, so a step that wrecks something can be undone.
-        let snapshots_taken = match crate::budget::within(
+        let (snapshots_taken, rollback_snapshot_id) = match crate::budget::within(
             &budget,
             "the pre-action filesystem snapshot",
             self.snapshot_before(),
@@ -147,6 +153,8 @@ impl ComputerSession {
         if snapshots_taken > 0 {
             self.push_snapshot_count(snapshots_taken).await;
         }
+        self.set_last_rollback_snapshot_id(rollback_snapshot_id.clone())
+            .await;
 
         let ladder = match crate::budget::within(
             &budget,
@@ -351,6 +359,7 @@ impl ComputerSession {
                     sensitive_target: true,
                     reflection,
                     snapshots_taken,
+                    rollback_snapshot_id: rollback_snapshot_id.clone(),
                     rolled_back,
                     settle_ms: None,
                     budget: Some(budget.summary()),
@@ -408,6 +417,7 @@ impl ComputerSession {
                         sensitive_target: false,
                         reflection,
                         snapshots_taken,
+                        rollback_snapshot_id: rollback_snapshot_id.clone(),
                         rolled_back,
                         settle_ms: None,
                         budget: Some(budget.summary()),
@@ -449,40 +459,21 @@ impl ComputerSession {
                         .await)
                 }
             };
-            if let Some(reason) = border_refusal {
-                let mut evidence = crate::ActionEvidence::new(rung, ActionEffect::Refused)
-                    .with_delivery(crate::DeliveryDisposition::NotDelivered)
-                    .with_recovery(reason.clone())
-                    .with_tried(tried.clone());
-                evidence.escalation = None;
-                let mut result = ActionResult::error(format!("refused: {reason}"));
-                result.evidence = Some(evidence.clone());
-                let (rolled_back, reflection) = self
-                    .account(
-                        &action,
-                        &result,
-                        StepVerification::Unverifiable,
-                        ActionEffect::Refused,
+            if let Some(refusal) = border_refusal {
+                return Ok(self
+                    .coded_refusal_outcome(
+                        action,
+                        refusal.code,
+                        &refusal.reason,
+                        &refusal.reason,
+                        rung,
+                        tried.clone(),
+                        None,
+                        None,
+                        snapshots_taken,
+                        &budget,
                     )
-                    .await;
-                return Ok(StepOutcome {
-                    action,
-                    result,
-                    verification: StepVerification::Unverifiable,
-                    evidence: Some(evidence),
-                    state_after: None,
-                    screenshot_before: None,
-                    diff: None,
-                    sensitive_before: Vec::new(),
-                    sensitive_after: self.sensitive_findings().await,
-                    sensitive_target: false,
-                    reflection,
-                    snapshots_taken,
-                    rolled_back,
-                    settle_ms: None,
-                    budget: Some(budget.summary()),
-                    timing: StepTiming::default(),
-                });
+                    .await);
             }
 
             // Safety gate, seq-bound: with a perception hub attached, a frame
@@ -562,6 +553,122 @@ impl ComputerSession {
                 }
             }
             safety_ms = Some(safety_start.elapsed().as_millis() as u64);
+
+            // Native observation/preflight gate. This runs after every
+            // pre-dispatch safety check and immediately before dispatch: a
+            // refusal here means the adapter's native execute is never called.
+            if action.needs_input_lock() {
+                if let Some(element) = self.protected_target(&action).await {
+                    let refusal = crate::platform_linux::preflight::PreflightRefusal::for_code(
+                        crate::platform_linux::preflight::PROTECTED_CONTROL,
+                    );
+                    let what = match element.label.as_deref().filter(|l| !l.is_empty()) {
+                        Some(label) => format!("{} {:?}", element.role, label),
+                        None => element.role.clone(),
+                    };
+                    let reason = format!("the target {what} is a protected control");
+                    return Ok(self
+                        .coded_refusal_outcome(
+                            action,
+                            &refusal.code,
+                            &reason,
+                            &refusal.recovery,
+                            rung,
+                            tried.clone(),
+                            None,
+                            None,
+                            snapshots_taken,
+                            &budget,
+                        )
+                        .await);
+                }
+
+                if !self.adapter.input_ready() {
+                    let cleanup_error = self
+                        .adapter
+                        .cleanup_input()
+                        .await
+                        .err()
+                        .map(|e| e.to_string());
+                    if !self.adapter.input_ready() {
+                        let reason = match cleanup_error {
+                            Some(error) => format!(
+                                "held input cleanup did not complete before dispatch: {error}"
+                            ),
+                            None => "held input cleanup from an earlier action is still pending"
+                                .to_string(),
+                        };
+                        let recovery = "clean up held input and confirm input_ready before \
+                                        sending more input; the action was not sent";
+                        return Ok(self
+                            .coded_refusal_outcome(
+                                action,
+                                crate::platform_linux::preflight::STALE_OBSERVATION,
+                                &reason,
+                                recovery,
+                                rung,
+                                tried.clone(),
+                                None,
+                                None,
+                                snapshots_taken,
+                                &budget,
+                            )
+                            .await);
+                    }
+                }
+
+                // Remote adapters have no native observation provider unless
+                // a remote helper returns one; they report capability
+                // unavailable from `preflight` and keep their own command
+                // path rather than consulting this machine's desktop.
+                if self.adapter.native_preflight_supported() {
+                    let target = self.preflight_target(&action).await;
+                    let binding = self.adapter.observation_binding().await;
+                    let expected_epoch = self.adapter.mutation_epoch();
+                    let request = crate::PreflightRequest::new(action.clone(), expected_epoch)
+                        .with_target(target)
+                        .with_binding(binding);
+                    let verdict = match crate::budget::within(
+                        &budget,
+                        "the native preflight check",
+                        self.adapter.preflight(&request),
+                    )
+                    .await
+                    {
+                        Ok(verdict) => verdict,
+                        Err(e) => {
+                            return Ok(self
+                                .refused_outcome(
+                                    action,
+                                    &e.to_string(),
+                                    "the step ran out of time before it could act — raise the \
+                                     step budget or retry",
+                                    snapshots_taken,
+                                    &budget,
+                                )
+                                .await)
+                        }
+                    };
+                    if let crate::PreflightVerdict::Refused(refusal) = verdict {
+                        let reason =
+                            format!("native preflight refused the action ({})", refusal.code);
+                        return Ok(self
+                            .coded_refusal_outcome(
+                                action.clone(),
+                                &refusal.code,
+                                &reason,
+                                &refusal.recovery,
+                                rung,
+                                tried.clone(),
+                                refusal.occluder.clone(),
+                                refusal.current_app.clone(),
+                                snapshots_taken,
+                                &budget,
+                            )
+                            .await);
+                    }
+                }
+            }
 
             let dispatch_start = std::time::Instant::now();
             let dispatch_result = self.dispatch(&action, rung, &budget).await;
@@ -713,6 +820,7 @@ impl ComputerSession {
                 sensitive_target,
                 reflection,
                 snapshots_taken,
+                rollback_snapshot_id: rollback_snapshot_id.clone(),
                 rolled_back,
                 settle_ms,
                 budget: Some(budget.summary()),
@@ -763,6 +871,7 @@ impl ComputerSession {
                 sensitive_target: false,
                 reflection,
                 snapshots_taken,
+                rollback_snapshot_id: rollback_snapshot_id.clone(),
                 rolled_back,
                 settle_ms: None,
                 budget: Some(budget.summary()),

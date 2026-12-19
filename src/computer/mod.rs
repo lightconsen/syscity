@@ -92,9 +92,11 @@ mod tests {
                 children: vec![],
                 children_count: None,
                 truncated: false,
+                protected: false,
             }],
             children_count: None,
             truncated: false,
+            protected: false,
         };
 
         let btn = tree.find_by_role("button");
@@ -116,6 +118,7 @@ mod tests {
             children: vec![],
             children_count: None,
             truncated: false,
+            protected: false,
         };
         assert_eq!(el.center(), Some(Point::new(60, 45)));
     }
@@ -133,6 +136,7 @@ mod tests {
             children,
             children_count,
             truncated,
+            protected: false,
         }
     }
 

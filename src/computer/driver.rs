@@ -1485,6 +1485,7 @@ mod tests {
             children: vec![],
             children_count: Some(if complete { 0 } else { 9 }),
             truncated: !complete,
+            protected: false,
         }
     }
 
@@ -1751,6 +1752,7 @@ mod tests {
             children: vec![],
             children_count: None,
             truncated: false,
+            protected: false,
         }];
         let (_system, user) = driver().render_prompt(&state(), &context);
 
@@ -1786,6 +1788,7 @@ mod tests {
             children: vec![],
             children_count: None,
             truncated: false,
+            protected: false,
         }];
         let id = crate::computer::element_index::next_snapshot_id();
         crate::computer::element_index::assign_ids(&mut roots, id);

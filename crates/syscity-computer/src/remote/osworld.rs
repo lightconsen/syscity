@@ -401,6 +401,36 @@ impl ComputerAdapter for OsworldDesktop {
         resolution.map_err(|e| e.into_computer_error())
     }
 
+    fn native_preflight_supported(&self) -> bool {
+        // The VM is another computer. Its screenshots and clicks live in the
+        // VM's pixel space; this host's X11 state and display geometry must
+        // never be used to preflight them. Keep the remote protocol path.
+        false
+    }
+
+    async fn observation_binding(&self) -> Option<crate::ObservationBinding> {
+        // No helper on the VM returns an ObservationBinding; a local one
+        // would describe the wrong machine.
+        None
+    }
+
+    async fn preflight(&self, _request: &crate::PreflightRequest) -> crate::PreflightVerdict {
+        let mut refusal = crate::PreflightRefusal::for_code(
+            crate::platform_linux::preflight::PROVIDER_UNAVAILABLE,
+        );
+        refusal.recovery = "the OSWorld VM protocol has no native preflight helper returning \
+             an ObservationBinding; relying on this host's desktop state would mix coordinate \
+             spaces (the action was not sent)"
+            .to_string();
+        crate::PreflightVerdict::Refused(refusal)
+    }
+
+    async fn cleanup_input(&self) -> Result<crate::CleanupReport> {
+        Err(ComputerError::ToolFailed(
+            "OSWorld VM actions have no held-input ledger to clean up or verify".to_string(),
+        ))
+    }
+
     async fn display_geometry(&self) -> Result<DisplayGeometry> {
         let (width, height) = self.screen_size().await?;
         // OSWorld captures and clicks in the same pixel space, so the mapping
@@ -618,6 +648,7 @@ fn element_from_node(node: roxmltree::Node<'_, '_>) -> UiElement {
             .collect(),
         children_count: None,
         truncated: false,
+        protected: false,
     }
 }
 
@@ -1274,5 +1305,38 @@ mod tests {
     fn a_screen_size_envelope_may_be_a_stringified_object() {
         let body = br#"{"output": "{\"width\": 1024, \"height\": 768}", "error": null}"#;
         assert_eq!(parse_screen_size(Some("application/json"), body).unwrap(), (1024, 768));
+    }
+
+    /// The VM is another computer: its desktop protocol has no native
+    /// observation model on this host, so preflight refuses with
+    /// `provider_unavailable` rather than borrowing the local X11 display,
+    /// the session skips the local native gate, and cleanup does not claim a
+    /// ledger it does not have.
+    #[tokio::test]
+    async fn osworld_reports_native_preflight_provider_unavailable() {
+        let adapter = desktop("http://127.0.0.1:1");
+        assert!(!adapter.native_preflight_supported());
+        assert!(adapter.observation_binding().await.is_none());
+        assert_eq!(adapter.mutation_epoch(), 0);
+
+        let request = crate::PreflightRequest::new(
+            DesktopAction::Click {
+                target: ClickTarget::Coordinate(Point::new(10, 20)),
+                button: MouseButton::Left,
+            },
+            0,
+        );
+        match adapter.preflight(&request).await {
+            crate::PreflightVerdict::Refused(refusal) => {
+                assert_eq!(refusal.code, crate::platform_linux::preflight::PROVIDER_UNAVAILABLE);
+                assert!(refusal.recovery.contains("ObservationBinding"), "{}", refusal.recovery);
+                assert!(refusal.recovery.contains("OSWorld"), "{}", refusal.recovery);
+            }
+            other => panic!("expected provider_unavailable refusal, got {other:?}"),
+        }
+
+        let cleanup = adapter.cleanup_input().await;
+        assert!(cleanup.is_err(), "OSWorld has no held-input ledger to verify");
+        assert!(cleanup.unwrap_err().to_string().contains("OSWorld"));
     }
 }

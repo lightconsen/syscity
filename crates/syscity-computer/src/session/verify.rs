@@ -5,12 +5,16 @@ use super::*;
 
 impl ComputerSession {
     /// Take the pre-action filesystem snapshots.
-    pub(super) async fn snapshot_before(&self) -> usize {
+    /// Take filesystem snapshots of the configured paths before a step.
+    ///
+    /// Returns how many snapshots were taken and the id of the last one (the
+    /// most recent rollback checkpoint). This never snapshots desktop/UI state.
+    pub(super) async fn snapshot_before(&self) -> (usize, Option<String>) {
         if self.config.snapshot_paths.is_empty() {
-            return 0;
+            return (0, None);
         }
         let Some(ref mgr) = self.rollback_manager else {
-            return 0;
+            return (0, None);
         };
         let mut taken = 0;
         let mut mgr = mgr.lock().await;
@@ -30,7 +34,12 @@ impl ComputerSession {
                 Err(e) => tracing::warn!("failed to snapshot '{}': {}", path_str, e),
             }
         }
-        taken
+        let id = if taken > 0 {
+            mgr.last_snapshot_id()
+        } else {
+            None
+        };
+        (taken, id)
     }
 
     /// Wait for the screen to stop changing, returning the settled state.

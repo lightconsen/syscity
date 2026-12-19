@@ -673,9 +673,11 @@ PowerShell 的 `EnumAll()` 把每个窗口写成七个 `|||` 分隔字段，状�
 **逐行文本读不出状态，这本身就是一种状态丢失**——和 macOS 当初把 `minimized` 硬编码成
 `false` 是同一类错误，只是换了个平台犯。
 
-Linux 仍是纯文本：`wmctrl -l -p` 不带 EWMH 状态位，要报 `minimised` 得对每个窗口
-再发一次 `xprop -id <wid> _NET_WM_STATE`，N 次子进程调用，且本机无 X 会话无法验证。
-留作已知残留，不在这条 commit 里做。
+Linux X11 的原生 EWMH observation 现在会读取窗口状态位（`minimized`、bounds、PID/
+process generation 等，见 [`linux-computer-use.md`](linux-computer-use.md)），但
+`list_windows` 的文本输出目前仍只有四列，legacy 路径也还是 `wmctrl -l -p` 的纯文本；
+窗口管理动作同样仍走 legacy `xdotool`/`wmctrl`（结果标 `backend=legacy_cli`）。要
+让模型在文本里直接看到 `[minimised]` 仍是已知残留。
 
 **但补完之后立刻暴露了一个动作层的单向门，值得单独记一笔**：`minimize_window`
 交出去以后，唯一能把它叫回来的动作是 `activate_window`，而三个平台的实现并不

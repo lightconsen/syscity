@@ -1112,6 +1112,7 @@ public class SCMouse {{
                         children: vec![],
                         children_count: None,
                         truncated: false,
+                        protected: false,
                     });
                 }
             }
@@ -1204,6 +1205,7 @@ Dump-Tree $desktop 0
                                 children: vec![],
                                 children_count: None,
                                 truncated: false,
+                                protected: false,
                             });
                         }
                     }
@@ -1253,6 +1255,39 @@ impl ComputerAdapter for RemoteControlAdapter {
                 self.screenshot_linux(region).await
             }
         }
+    }
+
+    fn native_preflight_supported(&self) -> bool {
+        // SSH drives another machine: this host's X11 state and display
+        // geometry describe the wrong desktop, so no local native preflight
+        // model applies. Keep the remote command path.
+        false
+    }
+
+    async fn observation_binding(&self) -> Option<crate::ObservationBinding> {
+        // A remote helper would have to return the binding from the remote
+        // desktop; nothing local may be substituted for it.
+        None
+    }
+
+    async fn preflight(&self, _request: &crate::PreflightRequest) -> crate::PreflightVerdict {
+        let mut refusal = crate::PreflightRefusal::for_code(
+            crate::platform_linux::preflight::PROVIDER_UNAVAILABLE,
+        );
+        refusal.recovery = format!(
+            "remote SSH control of {} has no native observation/preflight helper; a remote \
+             helper returning an ObservationBinding is required before native preflight can \
+             gate actions (the action was not sent)",
+            self.config.host
+        );
+        crate::PreflightVerdict::Refused(refusal)
+    }
+
+    async fn cleanup_input(&self) -> Result<crate::CleanupReport> {
+        Err(ComputerError::ToolFailed(format!(
+            "remote SSH control of {} has no held-input ledger to clean up or verify",
+            self.config.host
+        )))
     }
 
     async fn display_geometry(&self) -> Result<crate::display::DisplayGeometry> {
@@ -2014,6 +2049,7 @@ mod tests {
             children: vec![],
             children_count: None,
             truncated: false,
+            protected: false,
         }
     }
 
@@ -2097,5 +2133,40 @@ mod tests {
             }
             other => panic!("expected a stale-id refusal, got {other:?}"),
         }
+    }
+
+    /// SSH drives *another* machine: it must not borrow this host's X11
+    /// geometry or observation model. No remote helper returns a binding yet,
+    /// so direct preflight refuses with the capability named, cleanup reports
+    /// there is no ledger, and the session skips the native preflight gate.
+    #[tokio::test]
+    async fn remote_ssh_reports_native_preflight_capability_unavailable() {
+        let adapter = adapter();
+        assert!(!adapter.native_preflight_supported());
+        assert!(adapter.observation_binding().await.is_none());
+        assert_eq!(adapter.mutation_epoch(), 0);
+
+        let request = crate::PreflightRequest::new(
+            DesktopAction::Click {
+                target: ClickTarget::Coordinate(Point::new(10, 20)),
+                button: MouseButton::Left,
+            },
+            0,
+        );
+        match adapter.preflight(&request).await {
+            crate::PreflightVerdict::Refused(refusal) => {
+                assert_eq!(refusal.code, crate::platform_linux::preflight::PROVIDER_UNAVAILABLE);
+                assert!(refusal.recovery.contains("localhost"), "{}", refusal.recovery);
+                assert!(refusal.recovery.contains("ObservationBinding"), "{}", refusal.recovery);
+            }
+            other => panic!("expected provider_unavailable refusal, got {other:?}"),
+        }
+
+        let cleanup = adapter.cleanup_input().await;
+        assert!(cleanup.is_err(), "remote SSH has no held-input ledger to verify");
+        assert!(
+            cleanup.unwrap_err().to_string().contains("localhost"),
+            "cleanup error should name the remote host"
+        );
     }
 }

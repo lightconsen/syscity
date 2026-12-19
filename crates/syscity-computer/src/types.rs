@@ -397,6 +397,13 @@ pub struct UiElement {
     /// this; for trees read through a budget the walker stamps it itself.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub truncated: bool,
+    /// Whether the platform marks this control as protected/sensitive (for
+    /// example an AT-SPI password text field with the `PROTECTED` state).
+    ///
+    /// This is a platform fact, not a heuristic: callers must refuse to read
+    /// or mutate a protected control regardless of its label.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub protected: bool,
 }
 
 /// Parse a UI element from accessibility tool JSON output.
@@ -461,6 +468,11 @@ pub fn ui_element_from_accessibility_json(value: &serde_json::Value) -> Option<U
         .get("truncated")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    let protected = obj
+        .get("protected")
+        .or_else(|| obj.get("protected_control"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
 
     Some(UiElement {
         // `AutomationId` when the application publishes one; snapshot-path
@@ -484,6 +496,7 @@ pub fn ui_element_from_accessibility_json(value: &serde_json::Value) -> Option<U
         children,
         children_count,
         truncated,
+        protected,
     })
 }
 
@@ -1292,7 +1305,7 @@ pub enum DeliveryMode {
 
 /// Evidence attached to an action result: which rung ran and what it
 /// established.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ActionEvidence {
     pub rung: Rung,
     pub effect: ActionEffect,
@@ -1323,6 +1336,26 @@ pub struct ActionEvidence {
     /// click did nothing" and "the click went to the dialog on top".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub occluder: Option<Occluder>,
+    /// The native observation this action ran against, when the adapter can
+    /// describe it. Carried into run checkpoints so a resume can tell whether
+    /// the old binding is stale and require a fresh observation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observation: Option<crate::ObservationBinding>,
+    /// Mutation epoch after the action's dispatch, when the adapter keeps one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mutation_epoch: Option<u64>,
+    /// Backend label that produced the observation (`x11_native`, `wayland_cli`,
+    /// `headless`, ...). Optional because older evidence had no such record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<String>,
+    /// Pending held-input cleanup that blocks further input, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_input: Option<String>,
+    /// Identifier of the filesystem rollback snapshot taken before this step,
+    /// when one exists. This is only a file/directory snapshot — never a UI
+    /// undo claim.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollback_snapshot_id: Option<String>,
 }
 
 /// Something other than the target that receives events at the action point.
@@ -1407,6 +1440,11 @@ impl ActionEvidence {
             tried: Vec::new(),
             recovery: None,
             occluder: None,
+            observation: None,
+            mutation_epoch: None,
+            backend: None,
+            held_input: None,
+            rollback_snapshot_id: None,
         }
     }
 
@@ -1440,6 +1478,23 @@ impl ActionEvidence {
 
     pub fn with_tried(mut self, tried: Vec<Rung>) -> Self {
         self.tried = tried;
+        self
+    }
+
+    /// Attach the observation/epoch/cleanup facts a checkpoint needs.
+    pub fn with_checkpoint_state(
+        mut self,
+        observation: Option<crate::ObservationBinding>,
+        mutation_epoch: Option<u64>,
+        backend: Option<String>,
+        held_input: Option<String>,
+        rollback_snapshot_id: Option<String>,
+    ) -> Self {
+        self.observation = observation;
+        self.mutation_epoch = mutation_epoch;
+        self.backend = backend;
+        self.held_input = held_input;
+        self.rollback_snapshot_id = rollback_snapshot_id;
         self
     }
 

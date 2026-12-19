@@ -150,6 +150,24 @@ pub struct CompletedStep {
     /// this field existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aim_missed: Option<crate::Rect>,
+    /// Native observation the step is associated with, when the adapter
+    /// reports one. A resumed process must re-observe and compare this before
+    /// acting; the old binding is never reused as a live observation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observation: Option<crate::ObservationBinding>,
+    /// Mutation epoch after this step's dispatch, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mutation_epoch: Option<u64>,
+    /// Platform backend label (`x11_native`, `headless`, ...).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<String>,
+    /// Pending held-input cleanup that must be confirmed before resume sends
+    /// more input. `None` means no known pending cleanup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_input: Option<String>,
+    /// Most recent filesystem-only rollback snapshot id for this step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollback_snapshot_id: Option<String>,
 }
 
 /// What a checkpoint needs to rebuild a run.
@@ -204,6 +222,24 @@ pub struct Checkpoint {
     /// resumable — it exists only until the file is swept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_reason: Option<StopReason>,
+    /// Latest native observation summary, for stale-binding checks on resume.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observation: Option<crate::ObservationBinding>,
+    /// Mutation epoch at the checkpoint, when the backend tracks one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mutation_epoch: Option<u64>,
+    /// Backend label of the latest observation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<String>,
+    /// Pending held-input cleanup (blocks input until confirmed). `None` with
+    /// observation metadata means input was ready at the last check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_input: Option<String>,
+    /// Set when a resume compared the checkpoint's old observation with a
+    /// fresh observation and found it stale. Cleared once a new observed step
+    /// is checkpointed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale_observation: Option<String>,
     /// When the checkpoint was last written (RFC 3339).
     pub updated_at: String,
 }
@@ -227,6 +263,11 @@ impl Checkpoint {
             tokens_in: 0,
             tokens_out: 0,
             stop_reason: None,
+            observation: None,
+            mutation_epoch: None,
+            backend: None,
+            held_input: None,
+            stale_observation: None,
             updated_at: chrono::Utc::now().to_rfc3339(),
         }
     }
@@ -263,6 +304,146 @@ impl Checkpoint {
         !matches!(self.stop_reason, Some(StopReason::Done | StopReason::Cancelled))
     }
 
+    /// Latest observation binding recorded by the checkpoint.
+    ///
+    /// Falls back to the last completed step for checkpoints written before
+    /// the top-level summary existed.
+    pub fn latest_observation(&self) -> Option<&crate::ObservationBinding> {
+        self.observation.as_ref().or_else(|| {
+            self.completed
+                .iter()
+                .rev()
+                .find_map(|s| s.observation.as_ref())
+        })
+    }
+
+    /// Whether any native observation metadata was recorded at all.
+    ///
+    /// An old checkpoint has none: it must still deserialize and resume, but
+    /// it cannot claim to carry a still-valid binding.
+    pub fn has_observation_metadata(&self) -> bool {
+        self.observation.is_some()
+            || self.backend.is_some()
+            || self.mutation_epoch.is_some()
+            || self.held_input.is_some()
+            || self.completed.iter().any(|s| {
+                s.observation.is_some()
+                    || s.backend.is_some()
+                    || s.mutation_epoch.is_some()
+                    || s.held_input.is_some()
+            })
+    }
+
+    /// Pending held-input cleanup that blocks sending input after a resume.
+    ///
+    /// A checkpoint written with metadata but no top-level `held_input` means
+    /// the last check found input ready; an old checkpoint only blocks if one
+    /// of its steps recorded a pending cleanup.
+    pub fn pending_held_input(&self) -> Option<String> {
+        if self.observation.is_some() || self.backend.is_some() || self.mutation_epoch.is_some() {
+            return self.held_input.clone();
+        }
+        if let Some(reason) = self.held_input.as_ref() {
+            return Some(reason.clone());
+        }
+        self.completed
+            .iter()
+            .rev()
+            .find_map(|s| s.held_input.clone())
+    }
+
+    /// Whether resume may send new input without first confirming cleanup.
+    pub fn resume_input_ready(&self) -> bool {
+        self.pending_held_input().is_none()
+    }
+
+    /// Why the checkpoint's observation binding is stale relative to a fresh
+    /// observation, or `None` when the binding still describes the same
+    /// session/display/window generation.
+    ///
+    /// Resume is always required to observe afresh; this check decides whether
+    /// the saved binding can still be compared or must be marked stale. An old
+    /// checkpoint with no binding is stale by construction and cannot skip the
+    /// fresh observation. A fresh process normally has a new session
+    /// generation, so the old binding is marked stale rather than reused; the
+    /// old epoch is never carried into the resumed loop.
+    pub fn resume_stale_reason(
+        &self,
+        current: Option<&crate::ObservationBinding>,
+    ) -> Option<String> {
+        let Some(saved) = self.latest_observation() else {
+            return Some(
+                "checkpoint has no observation binding; observe the screen afresh before acting"
+                    .to_string(),
+            );
+        };
+        let Some(current) = current else {
+            return Some(
+                "current observation is unavailable; re-observe before continuing".to_string(),
+            );
+        };
+        let mut reasons = Vec::new();
+        if saved.backend != current.backend {
+            reasons.push(format!("backend changed ({} -> {})", saved.backend, current.backend));
+        }
+        if saved.session_generation.is_some()
+            && saved.session_generation != current.session_generation
+        {
+            reasons.push(format!(
+                "session generation changed ({:?} -> {:?})",
+                saved.session_generation, current.session_generation
+            ));
+        }
+        if saved.display_id != current.display_id
+            || saved.display_bounds != current.display_bounds
+            || (saved.display_scale - current.display_scale).abs() > 1e-9
+        {
+            reasons.push(format!(
+                "display changed ({} {:?} @ {} -> {} {:?} @ {})",
+                saved.display_id.as_deref().unwrap_or("unknown"),
+                saved.display_bounds,
+                saved.display_scale,
+                current.display_id.as_deref().unwrap_or("unknown"),
+                current.display_bounds,
+                current.display_scale
+            ));
+        }
+        if saved.window_id.is_some() && saved.window_id != current.window_id {
+            reasons.push(format!(
+                "bound window changed ({:?} -> {:?})",
+                saved.window_id, current.window_id
+            ));
+        }
+        if saved.app_pid.is_some() && saved.app_pid != current.app_pid {
+            reasons.push(format!(
+                "application pid changed ({:?} -> {:?})",
+                saved.app_pid, current.app_pid
+            ));
+        }
+        if saved.process_generation.is_some()
+            && saved.process_generation != current.process_generation
+        {
+            reasons.push(format!(
+                "process generation changed ({:?} -> {:?})",
+                saved.process_generation, current.process_generation
+            ));
+        }
+        if saved.active_window.is_some() && saved.active_window != current.active_window {
+            reasons.push("active window changed".to_string());
+        }
+        if saved.focus_window.is_some() && saved.focus_window != current.focus_window {
+            reasons.push("focus window changed".to_string());
+        }
+        if saved.coordinate_space_known && !current.coordinate_space_known {
+            reasons.push("coordinate space is no longer known".to_string());
+        }
+        if reasons.is_empty() {
+            None
+        } else {
+            Some(reasons.join("; "))
+        }
+    }
+
     /// The listing `computer.runs` returns for one file.
     pub fn view(&self) -> serde_json::Value {
         serde_json::json!({
@@ -287,6 +468,15 @@ impl Checkpoint {
             "stop_reason": self.stop_reason,
             "sensitive_steps": self.sensitive_steps(),
             "updated_at": self.updated_at,
+            // Native observation/input metadata, when the adapter reported
+            // it. Optional so a checkpoint from another platform or an older
+            // release stays a valid listing row.
+            "observation": self.latest_observation(),
+            "mutation_epoch": self.mutation_epoch,
+            "backend": self.backend,
+            "held_input": self.pending_held_input(),
+            "input_ready": self.resume_input_ready(),
+            "stale_observation": self.stale_observation,
             "completed_steps": self
                 .completed
                 .iter()
@@ -324,6 +514,13 @@ impl Checkpoint {
                         // target, so the timeline can distinguish "nothing
                         // could check this" from "it visibly missed".
                         "aim_missed": s.aim_missed,
+                        // Optional native observation/input facts for this
+                        // step; absent on older/other-platform checkpoints.
+                        "observation": s.observation,
+                        "mutation_epoch": s.mutation_epoch,
+                        "backend": s.backend,
+                        "held_input": s.held_input,
+                        "rollback_snapshot_id": s.rollback_snapshot_id,
                     })
                 })
                 .collect::<Vec<_>>(),
@@ -704,6 +901,22 @@ impl RunCheckpointer {
         let snapshot = {
             let mut checkpoint = self.checkpoint.lock().await;
             checkpoint.completed.push(step.clone());
+            let recorded = step.observation.is_some()
+                || step.backend.is_some()
+                || step.mutation_epoch.is_some();
+            if let Some(observation) = step.observation.clone() {
+                checkpoint.observation = Some(observation);
+                checkpoint.stale_observation = None;
+            }
+            if let Some(epoch) = step.mutation_epoch {
+                checkpoint.mutation_epoch = Some(epoch);
+            }
+            if let Some(backend) = step.backend.clone() {
+                checkpoint.backend = Some(backend);
+            }
+            if recorded || step.held_input.is_some() {
+                checkpoint.held_input = step.held_input.clone();
+            }
             checkpoint.model_calls = spent.model_calls();
             checkpoint.images_attached = spent.images_attached();
             checkpoint.images_repeated = spent.images_repeated();
@@ -769,6 +982,11 @@ mod tests {
             rung: Some(crate::types::Rung::AxAction),
             effect: Some(crate::types::ActionEffect::Confirmed),
             aim_missed: None,
+            observation: None,
+            mutation_epoch: None,
+            backend: None,
+            held_input: None,
+            rollback_snapshot_id: None,
         });
         cp.model_calls = 1;
         cp
@@ -855,6 +1073,11 @@ mod tests {
             rung: None,
             effect: None,
             aim_missed: None,
+            observation: None,
+            mutation_epoch: None,
+            backend: None,
+            held_input: None,
+            rollback_snapshot_id: None,
         });
         assert_eq!(cp.next_step(), 2);
     }
@@ -1059,5 +1282,207 @@ mod tests {
             dir.path().join("corrupt.json").exists(),
             "an unreadable file is evidence, not rubbish"
         );
+    }
+
+    // ── Native observation / input metadata ─────────────────────────────
+
+    fn native_binding() -> crate::ObservationBinding {
+        crate::ObservationBinding::new("x11_native")
+            .with_display("x11:display:primary", crate::Rect::new(-100, 0, 1920, 1080), 1.0)
+            .with_generation(4)
+            .with_window(
+                "x11:window:0x1200007",
+                Some(crate::Rect::new(10, 20, 400, 300)),
+                Some("Editor".to_string()),
+                Some(4242),
+                Some(9),
+            )
+            .with_active_focus(
+                Some("x11:window:0x1200007".to_string()),
+                Some("x11:window:0x1200009".to_string()),
+            )
+    }
+
+    /// A checkpoint written before observation metadata existed must load
+    /// unchanged, and must not pretend it has a binding or pending cleanup.
+    #[test]
+    fn an_old_checkpoint_without_native_metadata_still_loads() {
+        let cp = checkpoint("r-old");
+        let mut json = serde_json::to_value(&cp).expect("serialize");
+        let obj = json.as_object_mut().expect("object");
+        for key in [
+            "observation",
+            "mutation_epoch",
+            "backend",
+            "held_input",
+            "stale_observation",
+        ] {
+            obj.remove(key);
+        }
+        let step = obj["completed"][0].as_object_mut().expect("step");
+        for key in [
+            "observation",
+            "mutation_epoch",
+            "backend",
+            "held_input",
+            "rollback_snapshot_id",
+        ] {
+            step.remove(key);
+        }
+
+        let back: Checkpoint = serde_json::from_value(json).expect("old checkpoint deserializes");
+        assert!(back.observation.is_none());
+        assert!(back.completed[0].observation.is_none());
+        assert!(!back.has_observation_metadata());
+        assert!(back.resume_input_ready(), "no recorded pending cleanup to block on");
+        assert!(back.pending_held_input().is_none());
+        assert!(
+            back.resume_stale_reason(Some(&native_binding()))
+                .is_some_and(|reason| reason.contains("no observation binding")),
+            "an old checkpoint has no live binding to reuse"
+        );
+        assert_eq!(back.view()["observation"], serde_json::Value::Null);
+    }
+
+    #[tokio::test]
+    async fn native_metadata_round_trips_and_reaches_the_listing_and_step_view() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = RunStore::with_dir(dir.path().to_path_buf());
+        let binding = native_binding();
+        let mut cp = checkpoint("r-meta");
+        cp.observation = Some(binding.clone());
+        cp.mutation_epoch = Some(11);
+        cp.backend = Some("x11_native".to_string());
+        cp.held_input = Some("mouse button 1 still held".to_string());
+        cp.stale_observation = Some("session generation changed".to_string());
+        cp.completed[0].observation = Some(binding.clone());
+        cp.completed[0].mutation_epoch = Some(10);
+        cp.completed[0].backend = Some("x11_native".to_string());
+        cp.completed[0].held_input = Some("button 1 released, cleanup unconfirmed".to_string());
+        cp.completed[0].rollback_snapshot_id = Some("snap-42".to_string());
+        store.save(&cp).await.expect("save");
+
+        let loaded = store.load("r-meta").await.expect("load");
+        assert_eq!(loaded.observation.as_ref(), Some(&binding));
+        assert_eq!(loaded.mutation_epoch, Some(11));
+        assert_eq!(loaded.backend.as_deref(), Some("x11_native"));
+        assert_eq!(loaded.held_input.as_deref(), Some("mouse button 1 still held"));
+        assert_eq!(loaded.latest_observation(), Some(&binding));
+        assert!(loaded.has_observation_metadata());
+        assert_eq!(loaded.pending_held_input().as_deref(), Some("mouse button 1 still held"));
+        assert!(!loaded.resume_input_ready());
+        assert_eq!(loaded.completed[0].rollback_snapshot_id.as_deref(), Some("snap-42"));
+
+        let view = loaded.view();
+        assert_eq!(view["observation"]["backend"], "x11_native");
+        assert_eq!(view["observation"]["display_bounds"]["x"], -100);
+        assert_eq!(view["mutation_epoch"], 11);
+        assert_eq!(view["backend"], "x11_native");
+        assert_eq!(view["held_input"], "mouse button 1 still held");
+        assert_eq!(view["input_ready"], false);
+        assert_eq!(view["stale_observation"], "session generation changed");
+        assert_eq!(view["steps"][0]["backend"], "x11_native");
+        assert_eq!(view["steps"][0]["mutation_epoch"], 10);
+        assert_eq!(view["steps"][0]["rollback_snapshot_id"], "snap-42");
+        assert_eq!(view["steps"][0]["held_input"], "button 1 released, cleanup unconfirmed");
+    }
+
+    #[test]
+    fn resume_treats_a_different_session_display_or_window_as_stale() {
+        let saved = native_binding();
+        let mut cp = checkpoint("r1");
+        cp.observation = Some(saved.clone());
+        cp.completed[0].observation = Some(saved.clone());
+
+        assert!(cp.resume_stale_reason(None).is_some());
+
+        assert_eq!(cp.resume_stale_reason(Some(&saved)), None);
+
+        let mut generation = saved.clone();
+        generation.session_generation = Some(5);
+        let reason = cp.resume_stale_reason(Some(&generation)).expect("stale");
+        assert!(reason.contains("session generation"), "{reason}");
+
+        let mut display = saved.clone();
+        display.display_id = Some("x11:display:secondary".to_string());
+        let reason = cp.resume_stale_reason(Some(&display)).expect("stale");
+        assert!(reason.contains("display changed") || reason.contains("display"), "{reason}");
+
+        let mut window = saved.clone();
+        window.window_id = Some("x11:window:0x9999999".to_string());
+        let reason = cp.resume_stale_reason(Some(&window)).expect("stale");
+        assert!(reason.contains("bound window changed"), "{reason}");
+
+        let mut process = saved.clone();
+        process.process_generation = Some(10);
+        let reason = cp.resume_stale_reason(Some(&process)).expect("stale");
+        assert!(reason.contains("process generation changed"), "{reason}");
+
+        let mut backend = saved.clone();
+        backend.backend = "wayland_cli".to_string();
+        let reason = cp.resume_stale_reason(Some(&backend)).expect("stale");
+        assert!(reason.contains("backend changed"), "{reason}");
+    }
+
+    #[test]
+    fn a_binding_recorded_only_on_a_step_is_still_checked_on_resume() {
+        let saved = native_binding();
+        let mut cp = checkpoint("r1");
+        cp.completed[0].observation = Some(saved.clone());
+        assert_eq!(cp.latest_observation(), Some(&saved));
+        assert_eq!(cp.resume_stale_reason(Some(&saved)), None);
+
+        let mut changed = saved;
+        changed.focus_window = Some("x11:window:0x1200099".to_string());
+        let reason = cp.resume_stale_reason(Some(&changed)).expect("stale");
+        assert!(reason.contains("focus window changed"), "{reason}");
+    }
+
+    #[test]
+    fn old_style_pending_cleanup_on_a_step_still_blocks_resume() {
+        let mut cp = checkpoint("r1");
+        // No top-level native metadata, exactly like an older checkpoint, but
+        // the completed step already carried a pending cleanup marker.
+        cp.completed[0].held_input = Some("key modifier still held".to_string());
+        assert_eq!(cp.pending_held_input().as_deref(), Some("key modifier still held"));
+        assert!(!cp.resume_input_ready());
+
+        // Top-level metadata with `held_input: None` means the last check was
+        // ready, even if an earlier step had recorded pending cleanup.
+        cp.observation = Some(native_binding());
+        assert_eq!(cp.pending_held_input(), None);
+        assert!(cp.resume_input_ready());
+    }
+
+    #[tokio::test]
+    async fn checkpointing_a_new_observed_step_clears_stale_and_pending_cleanup() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = Arc::new(RunStore::with_dir(dir.path().to_path_buf()));
+        let mut start = checkpoint("r1");
+        start.observation = Some(crate::ObservationBinding::new("x11_native"));
+        start.held_input = Some("button 1 still held".to_string());
+        start.stale_observation = Some("old session".to_string());
+        let checkpointer = RunCheckpointer::new(store.clone(), start.clone());
+        let binding = native_binding();
+
+        let mut step = start.completed[0].clone();
+        step.step = 1;
+        step.observation = Some(binding.clone());
+        step.mutation_epoch = Some(12);
+        step.backend = Some("x11_native".to_string());
+        step.held_input = None;
+        step.rollback_snapshot_id = Some("snap-7".to_string());
+        let spent = RunBudget::new(crate::run_budget::RunBudgetConfig::default());
+        checkpointer.step(&step, &spent).await;
+
+        let saved = store.load("r1").await.expect("checkpoint");
+        assert_eq!(saved.observation.as_ref(), Some(&binding));
+        assert_eq!(saved.mutation_epoch, Some(12));
+        assert_eq!(saved.backend.as_deref(), Some("x11_native"));
+        assert_eq!(saved.held_input, None, "cleanup confirmed before the new step");
+        assert_eq!(saved.stale_observation, None, "re-observation refreshed the binding");
+        assert_eq!(saved.completed.len(), 2);
+        assert_eq!(saved.completed[1].rollback_snapshot_id.as_deref(), Some("snap-7"));
+        assert_eq!(saved.pending_held_input(), None);
     }
 }

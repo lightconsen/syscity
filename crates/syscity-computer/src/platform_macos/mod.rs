@@ -957,6 +957,7 @@ fn ui_element_from_macos_json(value: &serde_json::Value) -> Option<UiElement> {
         children,
         children_count,
         truncated,
+        protected: false,
     })
 }
 

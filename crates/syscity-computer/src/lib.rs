@@ -15,6 +15,11 @@ pub use ocr::{OcrText, ReadBackOcr};
 pub use page::{PageAction, PageActor, PageTarget};
 pub use perception::{PerceptionConfig, PerceptionHub};
 pub use platform_common::{has_display_server, has_wayland, has_x11};
+pub use platform_linux::preflight::{
+    ObservationBinding, ObservationTracker, PreflightFacts, PreflightRefusal, PreflightRequest,
+    PreflightVerdict, TrackerSnapshot,
+};
+pub use platform_linux::x11_input::CleanupReport;
 pub use remote_control::{RemoteControlAdapter, RemoteControlConfig, RemoteProtocol};
 pub use rollback::{RollbackManager, Snapshot};
 pub use screen_recorder::{
@@ -48,7 +53,6 @@ pub mod page;
 pub mod paths;
 pub mod perception;
 pub mod platform_common;
-#[cfg(target_os = "linux")]
 pub mod platform_linux;
 #[cfg(target_os = "macos")]
 pub mod platform_macos;
@@ -309,6 +313,61 @@ pub trait ComputerAdapter: Send + Sync {
     /// the wrong geometry.
     async fn display_geometry(&self) -> Result<crate::display::DisplayGeometry> {
         Ok(crate::display::detect().await)
+    }
+
+    /// The observation an action would be bound to right now.
+    ///
+    /// Adapters with a native observation model override this; the default
+    /// says there is none, which makes a preflight that needs a binding fail
+    /// closed as `stale_observation` rather than inventing one.
+    async fn observation_binding(&self) -> Option<ObservationBinding> {
+        None
+    }
+
+    /// Current mutation epoch of the adapter's observation tracker.
+    ///
+    /// Preflight requests carry this as `expected_epoch`: a dispatch that may
+    /// have changed the desktop increments the epoch, so an action planned
+    /// before it is refused as stale. Adapters without a tracker return 0.
+    fn mutation_epoch(&self) -> u64 {
+        0
+    }
+
+    /// Re-check the live desktop against the observation an action was
+    /// planned from, immediately before dispatch.
+    ///
+    /// Defaults to `Proceed` so platforms that have no preflight model keep
+    /// working unchanged; Linux adapters override this with native facts.
+    async fn preflight(&self, _request: &PreflightRequest) -> PreflightVerdict {
+        PreflightVerdict::Proceed
+    }
+
+    /// Whether the session should consult [`preflight`](Self::preflight)
+    /// before dispatching input.
+    ///
+    /// True by default so native desktop adapters gate input. Remote adapters
+    /// that drive another machine have no native observation model unless a
+    /// remote helper supplies [`ObservationBinding`]s; they override this to
+    /// false and report `provider_unavailable` from `preflight`, keeping the
+    /// remote command path rather than consulting a local desktop's geometry.
+    fn native_preflight_supported(&self) -> bool {
+        true
+    }
+
+    /// Whether new input can safely be dispatched: no held input whose
+    /// cleanup is still pending.
+    fn input_ready(&self) -> bool {
+        true
+    }
+
+    /// Release any input the platform still considers held (mouse buttons,
+    /// non-modifier keys, then modifiers in reverse order) and confirm it.
+    async fn cleanup_input(&self) -> Result<CleanupReport> {
+        Ok(CleanupReport {
+            owner: "default".to_string(),
+            verified: true,
+            ..CleanupReport::default()
+        })
     }
 
     /// Convenience: click at a logical coordinate.

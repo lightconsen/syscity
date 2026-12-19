@@ -11,7 +11,7 @@ Agent / Planner
       │
 ComputerAdapter  ←── Unified interface
       │
-ToolRegistry ──→ CapabilitySet ──→ xdotool / SendKeys / AXUIElement
+ToolRegistry ──→ CapabilitySet ──→ XTest / SendKeys / AXUIElement
 ```
 
 - **`crates/syscity-computer`** — independent workspace crate holding the
@@ -114,7 +114,12 @@ the runtime caveat about execution providers.
 |----------|--------|---------|
 | macOS | `platform_macos.rs` | AXUIElement, AppleScript |
 | Windows | `platform_windows.rs` | UIAutomation, SendKeys |
-| Linux | `platform_linux.rs` | xdotool, AT-SPI |
+| Linux | `platform_linux/` | Native X11 (x11rb: RandR/XFixes/XTest/EWMH), persistent AT-SPI worker, honest Wayland capability probe; legacy CLI paths labelled `legacy_cli` |
+
+Linux details — native vs legacy switches, the X11/Wayland support matrix,
+AT-SPI dependencies and permissions, preflight/refusal codes, held-input
+cleanup, headless Xvfb and the NOCA sidecar fallback — live in
+[`docs/linux-computer-use.md`](../linux-computer-use.md).
 
 ### Checkpoints and resume
 
@@ -530,7 +535,7 @@ ComputerUseLoop::run()
     │       │
     │       ├──▶ macOS → AXUIElement
     │       ├──▶ Windows → UIAutomation
-    │       └──▶ Linux → xdotool
+    │       └──▶ Linux → native X11 / AT-SPI (legacy CLI fallback)
     │
     └──▶ verification engine ──▶ success check
 ```

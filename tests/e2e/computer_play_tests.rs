@@ -149,6 +149,7 @@ impl ComputerAdapter for FinderDesktop {
                     children: Vec::new(),
                     children_count: None,
                     truncated: false,
+                    protected: false,
                 },
                 UiElement {
                     id: "field-name".to_string(),
@@ -162,10 +163,12 @@ impl ComputerAdapter for FinderDesktop {
                     children: Vec::new(),
                     children_count: None,
                     truncated: false,
+                    protected: false,
                 },
             ],
             children_count: None,
             truncated: false,
+            protected: false,
         }];
         if duplicate {
             // A second window on the same screen, with its own "New Folder".
@@ -192,9 +195,11 @@ impl ComputerAdapter for FinderDesktop {
                     children: Vec::new(),
                     children_count: None,
                     truncated: false,
+                    protected: false,
                 }],
                 children_count: None,
                 truncated: false,
+                protected: false,
             });
         }
         Ok(roots)
@@ -267,6 +272,7 @@ impl ComputerAdapter for FinderDesktop {
                 path: vec![0, 1],
                 actions: None,
                 enabled: Tri::Known(true),
+                protected: false,
             }),
             app: Some("Finder".to_string()),
             snapshot: None,

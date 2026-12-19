@@ -37,6 +37,8 @@ pub struct UiElement {
     /// Whether the walk stopped here instead of at the bottom of the tree.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub truncated: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub protected: bool,
     pub children: Vec<UiElement>,
 }
 
@@ -527,6 +529,7 @@ end tell"#,
                     children_count: entries[i].children_count,
                     truncated: entries[i].truncated || children.iter().any(|c| c.truncated),
                     children,
+                    protected: false,
                 });
                 i = next;
             }

@@ -463,6 +463,7 @@ fn the_display_value_is_what_the_screen_read_returns() {
         actions: None,
         children_count: None,
         truncated: false,
+        protected: false,
         children: vec![UiElement {
             id: "calc-display".into(),
             role: "text_field".into(),
@@ -475,6 +476,7 @@ fn the_display_value_is_what_the_screen_read_returns() {
             children: Vec::new(),
             children_count: None,
             truncated: false,
+            protected: false,
         }],
     }];
 
