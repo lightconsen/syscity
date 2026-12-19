@@ -390,8 +390,8 @@ impl ComputerAdapter for X11ComputerAdapter {
 }
 
 impl X11ComputerAdapter {
-    /// The registry name of the desktop-control tool this backend uses.
-    fn desktop_control_tool(&self) -> &'static str {
+    /// The desktop-control operation this backend uses.
+    fn desktop_control_tool(&self) -> PlatformTool {
         PlatformTool::X11DesktopControl
     }
 
@@ -731,8 +731,8 @@ impl ComputerAdapter for WaylandComputerAdapter {
 }
 
 impl WaylandComputerAdapter {
-    /// The registry name of the desktop-control tool this backend uses.
-    fn desktop_control_tool(&self) -> &'static str {
+    /// The desktop-control operation this backend uses.
+    fn desktop_control_tool(&self) -> PlatformTool {
         PlatformTool::WaylandDesktopControl
     }
 
