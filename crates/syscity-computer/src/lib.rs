@@ -55,7 +55,6 @@ pub mod platform_macos;
 pub mod platform_screen;
 pub mod platform_sets;
 pub mod platform_tools;
-#[cfg(target_os = "windows")]
 pub mod platform_windows;
 pub mod recording;
 pub mod reflection;
@@ -268,6 +267,43 @@ pub trait ComputerAdapter: Send + Sync {
         None
     }
 
+    /// Whether this adapter supplies process/executable/window identity for
+    /// allowlist checks. When true, missing identity is refused rather than
+    /// silently falling back to a caller-supplied app name.
+    fn supports_app_identity(&self) -> bool {
+        false
+    }
+
+    /// Process/executable/window identity of the foreground app, when the
+    /// platform can establish it. Used by allowlist checks so a claimed app
+    /// name cannot stand in for an unlisted executable or foreign PID.
+    fn active_app_identity(&self) -> Option<crate::app_scope::AppTargetIdentity> {
+        None
+    }
+
+    /// Process/executable/window identity of the receiver at `point`.
+    fn application_identity_at(
+        &self,
+        _point: Point,
+    ) -> Option<crate::app_scope::AppTargetIdentity> {
+        None
+    }
+
+    /// Process/executable/window identity of an element target, when known.
+    fn target_identity(
+        &self,
+        _target: Option<&ActionTarget>,
+    ) -> Option<crate::app_scope::AppTargetIdentity> {
+        None
+    }
+
+    /// Whether the adapter's own accessibility layer marks the target
+    /// password/protected. This is the second, provider-side refusal that
+    /// must hold even when tree heuristics miss the control.
+    fn target_protected(&self, _target: Option<&ActionTarget>) -> bool {
+        false
+    }
+
     /// Whether this adapter can deliver input without taking the foreground.
     ///
     /// Accessibility actions and page actions are not input-layer delivery:
@@ -391,6 +427,51 @@ pub trait ComputerAdapter: Send + Sync {
     /// than guessing wrong.
     fn target_os(&self) -> Option<&'static str> {
         None
+    }
+
+    /// The observation binding the adapter's latest capture/tree belongs to.
+    ///
+    /// Platforms that can bind an action to a window/process generation and
+    /// display geometry return it here. The default is `None` — an adapter
+    /// that does not track observations keeps the previous behavior.
+    fn observation_binding(&self) -> Option<ObservationBinding> {
+        None
+    }
+
+    /// Check, immediately before dispatch, that the action still belongs to
+    /// the current observation and desktop.
+    ///
+    /// The default proceeds: platforms without a native preflight keep their
+    /// existing behavior. A refusal is an actionable, structured refusal —
+    /// `NotDelivered`, no retry, and a recovery instruction.
+    async fn preflight(&self, _request: &PreflightRequest) -> PreflightVerdict {
+        PreflightVerdict::Proceed
+    }
+
+    /// Release any input the adapter still holds (buttons, keys) after an
+    /// interrupted or failed action.
+    async fn cleanup_input(&self) -> Result<()> {
+        Ok(())
+    }
+
+    /// Whether the adapter is ready to accept new input. False after a
+    /// pending, failed, or unknown cleanup; the session must not dispatch
+    /// until cleanup is explicitly resolved.
+    fn input_ready(&self) -> bool {
+        true
+    }
+
+    /// Held-input cleanup state, for checkpointing and recovery.
+    ///
+    /// Platforms that track held input override this; the default follows
+    /// the readiness flag so a checkpoint never claims input is clean while
+    /// the adapter says it cannot accept more.
+    fn cleanup_state(&self) -> CleanupState {
+        if self.input_ready() {
+            CleanupState::NotNeeded
+        } else {
+            CleanupState::Unknown
+        }
     }
 }
 

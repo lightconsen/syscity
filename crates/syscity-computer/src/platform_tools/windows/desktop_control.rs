@@ -1,5 +1,6 @@
-//! Windows desktop control tool using PowerShell + .NET SendKeys /
-//! UIAutomation.
+//! Windows desktop control tool: native SendInput for pointer and keyboard
+//! actions by default; legacy PowerShell + .NET SendKeys / `mouse_event` only
+//! behind the explicit rollback switch.
 
 use async_trait::async_trait;
 use serde_json::Value;
@@ -7,12 +8,43 @@ use tokio::process::Command;
 use tokio::time::{timeout, Duration};
 use tracing::info;
 
+#[cfg(any(target_os = "windows", test))]
+use crate::platform_windows::capture::VirtualDesktop;
+#[cfg(any(target_os = "windows", test))]
+use crate::platform_windows::input::InputBatch;
+#[cfg(any(target_os = "windows", test))]
+use crate::{
+    ActionEffect, ActionEvidence, ActionResult, DeliveryDisposition, MouseButton, Point,
+    PreflightRefusal, Rung,
+};
+
 use crate::platform_tools::{create_schema, Tool, ToolContext, ToolExecutionResult};
 
-/// Desktop control tool for Windows via PowerShell.
+/// A validated native input plan for one tool action.
 ///
-/// Uses .NET SendKeys for input and Get-Process / UIAutomation for window
-/// inspection and activation.
+/// Pure data: the tool turns the legacy JSON arguments into a native
+/// `InputBatch` before touching the desktop, so invalid coordinates, keys,
+/// empty text and unknown scroll directions are refused without sending any
+/// event.
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug)]
+struct NativeInputPlan {
+    action: &'static str,
+    semantic_action: &'static str,
+    rung: Rung,
+    batch: InputBatch,
+    point: Option<Point>,
+    success_message: String,
+    error_prefix: &'static str,
+    detail: Value,
+}
+
+/// Desktop control tool for Windows.
+///
+/// Pointer and keyboard actions (`click`, `double_click`, `move`, `scroll`,
+/// `drag`, `type`, `key`) go through the native `SendInput` runtime, with
+/// held-input cleanup and preflight. Window management still uses PowerShell
+/// list/activate/geometry/state calls until the window-management phase.
 #[derive(Debug)]
 pub struct DesktopControlTool;
 
@@ -119,6 +151,438 @@ try {{
         )
     }
 
+    #[cfg(any(target_os = "windows", test))]
+    fn integer_arg(args: &Value, name: &str, default: i64) -> std::result::Result<i64, String> {
+        match args.get(name) {
+            None | Some(Value::Null) => Ok(default),
+            Some(value) => value
+                .as_i64()
+                .ok_or_else(|| format!("argument '{name}' must be an integer")),
+        }
+    }
+
+    #[cfg(any(target_os = "windows", test))]
+    fn coordinate_arg(args: &Value, name: &str) -> std::result::Result<i32, String> {
+        let raw = Self::integer_arg(args, name, 0)?;
+        i32::try_from(raw).map_err(|_| {
+            format!("argument '{name}' value {raw} is outside the 32-bit coordinate range")
+        })
+    }
+
+    #[cfg(any(target_os = "windows", test))]
+    fn button_arg(args: &Value) -> std::result::Result<MouseButton, String> {
+        // Legacy numbering: 3 right, 2 middle, everything else left.
+        let raw = Self::integer_arg(args, "button", 1)?;
+        Ok(match raw {
+            3 => MouseButton::Right,
+            2 => MouseButton::Middle,
+            _ => MouseButton::Left,
+        })
+    }
+
+    #[cfg(any(target_os = "windows", test))]
+    fn button_name(button: MouseButton) -> &'static str {
+        match button {
+            MouseButton::Left => "left",
+            MouseButton::Middle => "middle",
+            MouseButton::Right => "right",
+        }
+    }
+
+    #[cfg(any(target_os = "windows", test))]
+    fn native_error_prefix(action: &str) -> &'static str {
+        match action {
+            "click" => "Click failed",
+            "double_click" => "Double-click failed",
+            "move" => "Move failed",
+            "scroll" => "Scroll failed",
+            "drag" => "Drag failed",
+            "type" => "Type failed",
+            "key" => "Key press failed",
+            _ => "Desktop input failed",
+        }
+    }
+
+    /// Translate the legacy desktop-control arguments into one native input
+    /// batch.
+    ///
+    /// The mapping is pure so the macOS/Linux test runs cover what used to be
+    /// PowerShell-only behavior: button numbering, signed/negative coordinates
+    /// on a multi-display desktop, wheel direction and amount, drag order,
+    /// literal Unicode text and key/hotkey expansion.
+    #[cfg(any(target_os = "windows", test))]
+    fn native_input_plan(
+        action: &str,
+        args: &Value,
+        desktop: &VirtualDesktop,
+    ) -> std::result::Result<NativeInputPlan, String> {
+        let invalid_batch = |error: crate::platform_windows::input::InputError| {
+            format!("invalid native input batch: {error}")
+        };
+        match action {
+            "click" | "double_click" => {
+                let x = Self::coordinate_arg(args, "x")?;
+                let y = Self::coordinate_arg(args, "y")?;
+                let button = Self::button_arg(args)?;
+                let count = if action == "double_click" { 2 } else { 1 };
+                let point = Point::new(x, y);
+                let batch = InputBatch::new()
+                    .click_at(desktop, point, button, count)
+                    .map_err(invalid_batch)?;
+                let (success_message, error_prefix, semantic) = if action == "double_click" {
+                    (
+                        format!("Double-clicked at {}, {}", x, y),
+                        "Double-click failed",
+                        "double_click",
+                    )
+                } else {
+                    (format!("Clicked at {}, {}", x, y), "Click failed", "click")
+                };
+                Ok(NativeInputPlan {
+                    action: if action == "double_click" {
+                        "double_click"
+                    } else {
+                        "click"
+                    },
+                    semantic_action: semantic,
+                    rung: Rung::Pixel,
+                    batch,
+                    point: Some(point),
+                    success_message,
+                    error_prefix,
+                    detail: serde_json::json!({
+                        "x": x,
+                        "y": y,
+                        "button": Self::button_name(button),
+                        "count": count,
+                    }),
+                })
+            }
+            "move" => {
+                let x = Self::coordinate_arg(args, "x")?;
+                let y = Self::coordinate_arg(args, "y")?;
+                let point = Point::new(x, y);
+                let batch = InputBatch::new()
+                    .move_pointer(desktop, point)
+                    .map_err(invalid_batch)?;
+                Ok(NativeInputPlan {
+                    action: "move",
+                    semantic_action: "pointer_move",
+                    rung: Rung::Pixel,
+                    batch,
+                    point: Some(point),
+                    success_message: format!("Moved the pointer to {}, {}", x, y),
+                    error_prefix: "Move failed",
+                    detail: serde_json::json!({ "x": x, "y": y }),
+                })
+            }
+            "scroll" => {
+                let x = Self::coordinate_arg(args, "x")?;
+                let y = Self::coordinate_arg(args, "y")?;
+                let direction = match args.get("direction") {
+                    None | Some(Value::Null) => "down",
+                    Some(value) => value
+                        .as_str()
+                        .ok_or_else(|| "argument 'direction' must be a string".to_string())?,
+                };
+                let (horizontal, positive) = match direction {
+                    "up" => (false, true),
+                    "down" => (false, false),
+                    "left" => (true, false),
+                    "right" => (true, true),
+                    other => {
+                        return Err(format!(
+                            "Unknown scroll direction '{other}'; expected up/down/left/right"
+                        ));
+                    }
+                };
+                let amount = match args.get("amount") {
+                    None | Some(Value::Null) => 3u64,
+                    Some(value) => value.as_u64().ok_or_else(|| {
+                        "argument 'amount' must be a non-negative integer".to_string()
+                    })?,
+                };
+                let amount_i64 = i64::try_from(amount)
+                    .map_err(|_| "argument 'amount' is too large".to_string())?;
+                let wheel = amount_i64
+                    .checked_mul(120)
+                    .and_then(|value| i32::try_from(value).ok())
+                    .ok_or_else(|| {
+                        format!("argument 'amount' {amount} is too large for a wheel delta")
+                    })?;
+                let delta = if positive { wheel } else { -wheel };
+                let point = Point::new(x, y);
+                let batch = InputBatch::new()
+                    .scroll_pointer(desktop, point, delta, horizontal)
+                    .map_err(invalid_batch)?;
+                Ok(NativeInputPlan {
+                    action: "scroll",
+                    semantic_action: "scroll",
+                    rung: Rung::Pixel,
+                    batch,
+                    point: Some(point),
+                    success_message: format!("Scrolled {} at {}, {}", direction, x, y),
+                    error_prefix: "Scroll failed",
+                    detail: serde_json::json!({
+                        "x": x,
+                        "y": y,
+                        "direction": direction,
+                        "amount": amount,
+                        "wheel_delta": delta,
+                        "horizontal": horizontal,
+                    }),
+                })
+            }
+            "drag" => {
+                let from_x = Self::coordinate_arg(args, "from_x")?;
+                let from_y = Self::coordinate_arg(args, "from_y")?;
+                let to_x = Self::coordinate_arg(args, "to_x")?;
+                let to_y = Self::coordinate_arg(args, "to_y")?;
+                let from = Point::new(from_x, from_y);
+                let to = Point::new(to_x, to_y);
+                let batch = InputBatch::new()
+                    .drag(desktop, from, to, MouseButton::Left)
+                    .map_err(invalid_batch)?;
+                Ok(NativeInputPlan {
+                    action: "drag",
+                    semantic_action: "drag",
+                    rung: Rung::Pixel,
+                    batch,
+                    point: Some(from),
+                    success_message: format!(
+                        "Dragged from ({}, {}) to ({}, {})",
+                        from_x, from_y, to_x, to_y
+                    ),
+                    error_prefix: "Drag failed",
+                    detail: serde_json::json!({
+                        "from": { "x": from_x, "y": from_y },
+                        "to": { "x": to_x, "y": to_y },
+                        "button": "left",
+                    }),
+                })
+            }
+            "type" => {
+                let text = match args.get("text") {
+                    None | Some(Value::Null) => "",
+                    Some(value) => value
+                        .as_str()
+                        .ok_or_else(|| "argument 'text' must be a string".to_string())?,
+                };
+                // Native text is literal Unicode code units: SendKeys syntax
+                // characters such as `+ ^ % ~ ( ) { }` are ordinary text here.
+                let batch = InputBatch::new().text(text).map_err(invalid_batch)?;
+                Ok(NativeInputPlan {
+                    action: "type",
+                    semantic_action: "type",
+                    rung: Rung::Keyboard,
+                    batch,
+                    point: None,
+                    success_message: format!("Typed: {}", text),
+                    error_prefix: "Type failed",
+                    detail: serde_json::json!({
+                        "characters": text.chars().count(),
+                        "utf16_units": text.encode_utf16().count(),
+                    }),
+                })
+            }
+            "key" => {
+                let keys: Vec<String> = match args.get("keys") {
+                    None | Some(Value::Null) => Vec::new(),
+                    Some(value) => value
+                        .as_array()
+                        .ok_or_else(|| "argument 'keys' must be an array of strings".to_string())?
+                        .iter()
+                        .map(|item| {
+                            item.as_str().map(String::from).ok_or_else(|| {
+                                "argument 'keys' must contain only strings".to_string()
+                            })
+                        })
+                        .collect::<std::result::Result<Vec<_>, _>>()?,
+                };
+                if keys.is_empty() {
+                    return Err("argument 'keys' must name at least one key".to_string());
+                }
+                let batch = if keys.len() == 1 {
+                    InputBatch::new().key(&keys[0])
+                } else {
+                    InputBatch::new().hotkey(&keys.join("+"))
+                }
+                .map_err(invalid_batch)?;
+                Ok(NativeInputPlan {
+                    action: "key",
+                    semantic_action: "key_press",
+                    rung: Rung::Keyboard,
+                    batch,
+                    point: None,
+                    success_message: format!("Pressed: {:?}", keys),
+                    error_prefix: "Key press failed",
+                    detail: serde_json::json!({ "keys": keys }),
+                })
+            }
+            other => Err(format!("action '{other}' is not a native input action")),
+        }
+    }
+
+    /// Map a native dispatch outcome onto the tool result shape, preserving
+    /// the legacy success strings and carrying structured evidence.
+    #[cfg(any(target_os = "windows", test))]
+    fn native_input_tool_result(
+        plan: &NativeInputPlan,
+        mut result: ActionResult,
+    ) -> ToolExecutionResult {
+        let evidence = result.evidence.clone();
+        if let Some(evidence) = evidence.clone() {
+            result = result.with_evidence(evidence);
+        }
+        let mut data = serde_json::Map::new();
+        data.insert("action".to_string(), serde_json::json!(plan.action));
+        data.insert("semantic_action".to_string(), serde_json::json!(plan.semantic_action));
+        data.insert("backend".to_string(), serde_json::json!("native"));
+        data.insert("backend_path".to_string(), serde_json::json!("native"));
+        data.insert("success".to_string(), serde_json::json!(result.success));
+        data.insert("rung".to_string(), serde_json::json!(plan.rung.rung_name()));
+        data.insert("request".to_string(), plan.detail.clone());
+        if let Some(Value::Object(fields)) = result.data.take() {
+            for (key, value) in fields {
+                data.entry(key).or_insert(value);
+            }
+        }
+        if let Some(evidence) = &evidence {
+            data.insert(
+                "evidence".to_string(),
+                serde_json::to_value(evidence).unwrap_or(Value::Null),
+            );
+        }
+        if result.success {
+            ToolExecutionResult::success(plan.success_message.clone())
+                .with_data(Value::Object(data))
+        } else {
+            let message = format!("{}: {}", plan.error_prefix, result.message);
+            data.insert("error".to_string(), serde_json::json!(message));
+            ToolExecutionResult::error(message).with_data(Value::Object(data))
+        }
+    }
+
+    /// Refuse a native input action at preflight without dispatching anything.
+    #[cfg(any(target_os = "windows", test))]
+    fn native_preflight_refusal_result(
+        plan: &NativeInputPlan,
+        refusal: &PreflightRefusal,
+    ) -> ToolExecutionResult {
+        let evidence = ActionEvidence::new(plan.rung, ActionEffect::Refused)
+            .with_delivery(DeliveryDisposition::NotDelivered)
+            .with_recovery(refusal.recovery.clone())
+            .with_preflight_refusal(refusal.clone());
+        let result = ActionResult::error(format!(
+            "refused: {}: {} — {}",
+            refusal.code.as_str(),
+            refusal.detail,
+            refusal.recovery
+        ))
+        .with_data(serde_json::json!({
+            "action": plan.semantic_action,
+            "refusal": {
+                "code": refusal.code.as_str(),
+                "detail": refusal.detail,
+                "recovery": refusal.recovery,
+            },
+        }))
+        .with_evidence(evidence);
+        Self::native_input_tool_result(plan, result)
+    }
+
+    /// Structured failure for arguments or a runtime that cannot produce a
+    /// native batch at all. No fallback to PowerShell: rollback is the
+    /// explicit `SYSCITY_WINDOWS_NATIVE_INPUT=0` switch only.
+    #[cfg(target_os = "windows")]
+    fn native_input_failure(
+        action: &str,
+        message: impl Into<String>,
+        request: Option<Value>,
+    ) -> ToolExecutionResult {
+        let message = message.into();
+        let mut data = serde_json::Map::new();
+        data.insert("action".to_string(), serde_json::json!(action));
+        data.insert("backend".to_string(), serde_json::json!("native"));
+        data.insert("backend_path".to_string(), serde_json::json!("native"));
+        data.insert("success".to_string(), serde_json::json!(false));
+        data.insert("error".to_string(), serde_json::json!(message));
+        if let Some(request) = request {
+            data.insert("request".to_string(), request);
+        }
+        ToolExecutionResult::error(message).with_data(Value::Object(data))
+    }
+
+    /// Route the physical input actions through the native runtime.
+    ///
+    /// Returns `None` only for window-management actions or when the operator
+    /// explicitly rolled back with `SYSCITY_WINDOWS_NATIVE_INPUT=0`; a runtime
+    /// that cannot initialize fails closed with a structured error.
+    #[cfg(target_os = "windows")]
+    fn try_native_input(action: &str, args: &Value) -> Option<ToolExecutionResult> {
+        if !matches!(action, "click" | "double_click" | "move" | "scroll" | "drag" | "type" | "key")
+        {
+            return None;
+        }
+        let switches = crate::platform_windows::env::WindowsNativeSwitches::from_env();
+        if !switches.native_input {
+            return None;
+        }
+        let runtime = match crate::platform_windows::runtime::shared_windows_runtime() {
+            Ok(runtime) => runtime,
+            Err(error) => {
+                tracing::warn!(
+                    "Native Windows input runtime unavailable ({error}); refusing instead of running legacy PowerShell"
+                );
+                return Some(Self::native_input_failure(
+                    action,
+                    format!(
+                        "{}: native Windows input unavailable: {error}",
+                        Self::native_error_prefix(action)
+                    ),
+                    None,
+                ));
+            }
+        };
+        let desktop = match runtime.current_desktop() {
+            Ok(desktop) => desktop,
+            Err(error) => {
+                return Some(Self::native_input_failure(
+                    action,
+                    format!(
+                        "{}: desktop geometry unavailable: {}",
+                        Self::native_error_prefix(action),
+                        error.detail()
+                    ),
+                    None,
+                ));
+            }
+        };
+        let plan = match Self::native_input_plan(action, args, &desktop) {
+            Ok(plan) => plan,
+            Err(error) => {
+                return Some(Self::native_input_failure(
+                    action,
+                    format!("{}: {error}", Self::native_error_prefix(action)),
+                    None,
+                ));
+            }
+        };
+        let mut request = crate::PreflightRequest::new(plan.semantic_action);
+        request.target_point = plan.point;
+        if let crate::PreflightVerdict::Refuse(refusal) = runtime.preflight(&request) {
+            return Some(Self::native_preflight_refusal_result(&plan, &refusal));
+        }
+        match runtime.dispatch_input(plan.rung, plan.semantic_action, &plan.batch) {
+            Ok(result) => Some(Self::native_input_tool_result(&plan, result)),
+            Err(error) => Some(Self::native_input_failure(
+                plan.action,
+                format!("{}: {error}", plan.error_prefix),
+                Some(plan.detail.clone()),
+            )),
+        }
+    }
+
     async fn run_ps(script: &str) -> crate::Result<(bool, String, String)> {
         let output = timeout(
             Duration::from_secs(15),
@@ -152,10 +616,12 @@ impl Tool for DesktopControlTool {
     }
 
     fn description(&self) -> &str {
-        "Control the Windows desktop using PowerShell. Supports click, type, key presses, window \
-         inspection, and window activation. Input goes to the live session: it moves the real \
-         pointer and types into whatever holds focus, so on a desktop someone is using, say what \
-         you intend and ask before acting."
+        "Control the Windows desktop. Pointer and keyboard actions use native SendInput with \
+         preflight and held-input cleanup by default; `SYSCITY_WINDOWS_NATIVE_INPUT=0` selects \
+         the legacy PowerShell + .NET SendKeys/mouse_event path. Window inspection, activation \
+         and geometry/state actions still use PowerShell in this phase. Input goes to the live \
+         session: it moves the real pointer and types into whatever holds focus, so on a desktop \
+         someone is using, say what you intend and ask before acting."
     }
 
     fn capabilities(&self) -> crate::platform_tools::ToolCapabilities {
@@ -246,6 +712,11 @@ impl Tool for DesktopControlTool {
             .and_then(|v| v.as_str())
             .unwrap_or("inspect");
         info!("Windows desktop control action: {}", action);
+
+        #[cfg(target_os = "windows")]
+        if let Some(result) = Self::try_native_input(action, &args) {
+            return Ok(result);
+        }
 
         match action {
             "inspect" => {
@@ -925,5 +1396,402 @@ mod tests {
         let parsed = parse_list_windows("1|||Title|||2|||10,20,800|||0|||1|||0\n");
         assert_eq!(parsed.len(), 1, "{parsed:?}");
         assert_eq!(parsed[0].bounds, None, "three numbers is not a rectangle");
+    }
+
+    #[cfg(any(target_os = "windows", test))]
+    fn native_test_desktop() -> VirtualDesktop {
+        use crate::display::{DisplayGeometry, DisplayInfo};
+        VirtualDesktop::from_geometry(DisplayGeometry::new(vec![
+            DisplayInfo::new(-1920, 0, 1920, 1080).named("left"),
+            DisplayInfo::new(0, 0, 2560, 1440).primary().named("main"),
+        ]))
+        .expect("virtual desktop")
+    }
+
+    #[cfg(any(target_os = "windows", test))]
+    fn records_for(plan: &NativeInputPlan) -> Vec<crate::platform_windows::input::SendRecord> {
+        plan.batch
+            .scheduled_records()
+            .into_iter()
+            .map(|scheduled| scheduled.record)
+            .collect()
+    }
+
+    #[test]
+    fn native_error_prefixes_match_legacy_messages() {
+        for (action, prefix) in [
+            ("click", "Click failed"),
+            ("double_click", "Double-click failed"),
+            ("move", "Move failed"),
+            ("scroll", "Scroll failed"),
+            ("drag", "Drag failed"),
+            ("type", "Type failed"),
+            ("key", "Key press failed"),
+        ] {
+            assert_eq!(DesktopControlTool::native_error_prefix(action), prefix);
+        }
+    }
+
+    /// Legacy button numbers map to the right SendInput buttons, and the
+    /// batch moves then clicks the requested point.
+    #[test]
+    fn native_click_maps_button_numbers_and_multi_display_coordinates() {
+        use crate::platform_windows::input::SendRecord;
+        let desktop = native_test_desktop();
+
+        let left = DesktopControlTool::native_input_plan(
+            "click",
+            &serde_json::json!({ "x": -100, "y": 40 }),
+            &desktop,
+        )
+        .expect("left click");
+        assert_eq!(left.semantic_action, "click");
+        assert_eq!(left.rung, Rung::Pixel);
+        assert_eq!(left.point, Some(Point::new(-100, 40)));
+        let records = records_for(&left);
+        assert!(matches!(records[0], SendRecord::MouseMoveAbsolute { .. }));
+        assert_eq!(
+            records[1],
+            SendRecord::MouseButton {
+                button: MouseButton::Left,
+                down: true,
+            }
+        );
+        assert_eq!(
+            records[2],
+            SendRecord::MouseButton {
+                button: MouseButton::Left,
+                down: false,
+            }
+        );
+
+        let right = DesktopControlTool::native_input_plan(
+            "click",
+            &serde_json::json!({ "x": 1, "y": 2, "button": 3 }),
+            &desktop,
+        )
+        .expect("right click");
+        assert!(records_for(&right).contains(&SendRecord::MouseButton {
+            button: MouseButton::Right,
+            down: true,
+        }));
+        let middle = DesktopControlTool::native_input_plan(
+            "click",
+            &serde_json::json!({ "x": 1, "y": 2, "button": 2 }),
+            &desktop,
+        )
+        .expect("middle click");
+        assert!(records_for(&middle).contains(&SendRecord::MouseButton {
+            button: MouseButton::Middle,
+            down: true,
+        }));
+    }
+
+    #[test]
+    fn native_double_click_sends_two_button_pairs() {
+        use crate::platform_windows::input::SendRecord;
+        let desktop = native_test_desktop();
+        let plan = DesktopControlTool::native_input_plan(
+            "double_click",
+            &serde_json::json!({ "x": 10, "y": 20 }),
+            &desktop,
+        )
+        .expect("double click");
+        assert_eq!(plan.semantic_action, "double_click");
+        let downs = records_for(&plan)
+            .into_iter()
+            .filter(|record| {
+                matches!(
+                    record,
+                    SendRecord::MouseButton {
+                        button: MouseButton::Left,
+                        down: true,
+                    }
+                )
+            })
+            .count();
+        assert_eq!(downs, 2);
+        assert!(plan.batch.validate_button_pairing().is_ok());
+    }
+
+    #[test]
+    fn native_scroll_maps_directions_and_wheel_detents() {
+        use crate::platform_windows::input::SendRecord;
+        let desktop = native_test_desktop();
+        for (direction, expected_delta, expected_horizontal) in [
+            ("up", 360, false),
+            ("down", -360, false),
+            ("right", 360, true),
+            ("left", -360, true),
+        ] {
+            let plan = DesktopControlTool::native_input_plan(
+                "scroll",
+                &serde_json::json!({ "x": 200, "y": 300, "direction": direction }),
+                &desktop,
+            )
+            .expect("scroll");
+            assert!(
+                records_for(&plan).contains(&SendRecord::MouseWheel {
+                    delta: expected_delta,
+                    horizontal: expected_horizontal,
+                }),
+                "direction {direction} produced {:?}",
+                records_for(&plan)
+            );
+        }
+        let plan = DesktopControlTool::native_input_plan(
+            "scroll",
+            &serde_json::json!({ "direction": "up", "amount": 2 }),
+            &desktop,
+        )
+        .expect("scroll amount");
+        assert!(
+            records_for(&plan).contains(&SendRecord::MouseWheel { delta: 240, horizontal: false })
+        );
+    }
+
+    #[test]
+    fn native_scroll_rejects_unknown_direction() {
+        let desktop = native_test_desktop();
+        let error = DesktopControlTool::native_input_plan(
+            "scroll",
+            &serde_json::json!({ "direction": "sideways" }),
+            &desktop,
+        )
+        .expect_err("unknown direction");
+        assert!(error.contains("Unknown scroll direction 'sideways'"), "{error}");
+    }
+
+    #[test]
+    fn native_drag_downs_moves_then_releases_left_button() {
+        use crate::platform_windows::input::SendRecord;
+        let desktop = native_test_desktop();
+        let plan = DesktopControlTool::native_input_plan(
+            "drag",
+            &serde_json::json!({ "from_x": 5, "from_y": 6, "to_x": 50, "to_y": 60 }),
+            &desktop,
+        )
+        .expect("drag");
+        let records = records_for(&plan);
+        assert_eq!(records.len(), 4, "{records:?}");
+        assert!(matches!(records[0], SendRecord::MouseMoveAbsolute { .. }));
+        assert_eq!(
+            records[1],
+            SendRecord::MouseButton {
+                button: MouseButton::Left,
+                down: true,
+            }
+        );
+        assert!(matches!(records[2], SendRecord::MouseMoveAbsolute { .. }));
+        assert_eq!(
+            records[3],
+            SendRecord::MouseButton {
+                button: MouseButton::Left,
+                down: false,
+            }
+        );
+        assert!(plan.batch.validate_button_pairing().is_ok());
+    }
+
+    #[test]
+    fn native_type_is_literal_utf16_text_not_sendkeys_syntax() {
+        use crate::platform_windows::input::SendRecord;
+        let desktop = native_test_desktop();
+        let text = "a+^%(){}~ \u{1F600}";
+        let plan = DesktopControlTool::native_input_plan(
+            "type",
+            &serde_json::json!({ "text": text }),
+            &desktop,
+        )
+        .expect("type");
+        assert_eq!(plan.rung, Rung::Keyboard);
+        let records = records_for(&plan);
+        // Every UTF-16 code unit becomes one unicode down/up pair; the emoji
+        // is a surrogate pair (2 units) and the SendKeys metacharacters are
+        // ordinary text.
+        let units: Vec<u16> = records
+            .iter()
+            .filter_map(|record| match record {
+                SendRecord::Key {
+                    unicode: true,
+                    key_up: false,
+                    scan,
+                    ..
+                } => Some(*scan),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(units, text.encode_utf16().collect::<Vec<_>>());
+        assert_eq!(records.len(), text.encode_utf16().count() * 2);
+        assert_eq!(plan.success_message, format!("Typed: {text}"));
+    }
+
+    #[test]
+    fn native_type_rejects_empty_text() {
+        let desktop = native_test_desktop();
+        let error = DesktopControlTool::native_input_plan(
+            "type",
+            &serde_json::json!({ "text": "" }),
+            &desktop,
+        )
+        .expect_err("empty text");
+        assert!(error.contains("text input is empty"), "{error}");
+    }
+
+    #[test]
+    fn native_key_single_and_hotkey_expand_in_order() {
+        use crate::platform_windows::input::SendRecord;
+        let desktop = native_test_desktop();
+        let enter = DesktopControlTool::native_input_plan(
+            "key",
+            &serde_json::json!({ "keys": ["enter"] }),
+            &desktop,
+        )
+        .expect("single key");
+        assert_eq!(enter.rung, Rung::Keyboard);
+        assert_eq!(enter.semantic_action, "key_press");
+        assert_eq!(
+            records_for(&enter),
+            vec![
+                SendRecord::Key {
+                    vk: 0x0D,
+                    scan: 0,
+                    extended: false,
+                    key_up: false,
+                    unicode: false,
+                },
+                SendRecord::Key {
+                    vk: 0x0D,
+                    scan: 0,
+                    extended: false,
+                    key_up: true,
+                    unicode: false,
+                },
+            ]
+        );
+
+        let hotkey = DesktopControlTool::native_input_plan(
+            "key",
+            &serde_json::json!({ "keys": ["ctrl", "shift", "s"] }),
+            &desktop,
+        )
+        .expect("hotkey");
+        let vks: Vec<u16> = records_for(&hotkey)
+            .iter()
+            .filter_map(|record| match record {
+                SendRecord::Key { vk, .. } => Some(*vk),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(vks, vec![0x11, 0x10, b'S' as u16, b'S' as u16, 0x10, 0x11]);
+    }
+
+    #[test]
+    fn native_key_rejects_empty_and_unknown_keys() {
+        let desktop = native_test_desktop();
+        let empty = DesktopControlTool::native_input_plan(
+            "key",
+            &serde_json::json!({ "keys": [] }),
+            &desktop,
+        )
+        .expect_err("empty keys");
+        assert!(empty.contains("at least one key"), "{empty}");
+        let unknown = DesktopControlTool::native_input_plan(
+            "key",
+            &serde_json::json!({ "keys": ["not-a-key"] }),
+            &desktop,
+        )
+        .expect_err("unknown key");
+        assert!(unknown.contains("unknown key name"), "{unknown}");
+    }
+
+    #[test]
+    fn native_pointer_actions_reject_points_outside_the_desktop() {
+        let desktop = native_test_desktop();
+        for (action, args) in [
+            ("click", serde_json::json!({ "x": 99999, "y": 10 })),
+            ("move", serde_json::json!({ "x": -99999, "y": 10 })),
+            ("scroll", serde_json::json!({ "x": 0, "y": 99999, "direction": "down" })),
+            (
+                "drag",
+                serde_json::json!({ "from_x": 0, "from_y": 0, "to_x": 0, "to_y": -99999 }),
+            ),
+        ] {
+            let error = DesktopControlTool::native_input_plan(action, &args, &desktop)
+                .expect_err("outside desktop must refuse");
+            assert!(error.contains("outside the virtual desktop"), "{action}: {error}");
+        }
+    }
+
+    #[test]
+    fn native_coordinates_reject_values_beyond_i32() {
+        let desktop = native_test_desktop();
+        let error = DesktopControlTool::native_input_plan(
+            "click",
+            &serde_json::json!({ "x": 3_000_000_000i64, "y": 0 }),
+            &desktop,
+        )
+        .expect_err("out of i32 range");
+        assert!(error.contains("outside the 32-bit coordinate range"), "{error}");
+    }
+
+    #[test]
+    fn native_success_result_keeps_legacy_message_and_carries_evidence() {
+        let desktop = native_test_desktop();
+        let plan = DesktopControlTool::native_input_plan(
+            "move",
+            &serde_json::json!({ "x": 10, "y": 20 }),
+            &desktop,
+        )
+        .expect("move");
+        let evidence = ActionEvidence::new(Rung::Pixel, ActionEffect::Unverifiable)
+            .with_delivery(DeliveryDisposition::DeliveredUnverified)
+            .with_native_backend("sendinput")
+            .with_dispatched(true);
+        let result =
+            ActionResult::success("native input complete (3/3 accepted, cleanup not_needed)")
+                .with_data(serde_json::json!({
+                    "native_backend": "sendinput",
+                    "disposition": "complete",
+                    "accepted": { "requested": 3, "accepted": 3 },
+                }))
+                .with_evidence(evidence.clone());
+        let tool_result = DesktopControlTool::native_input_tool_result(&plan, result);
+        assert!(tool_result.success);
+        assert_eq!(tool_result.output, "Moved the pointer to 10, 20");
+        let data = tool_result.data.expect("data");
+        assert_eq!(data["action"], "move");
+        assert_eq!(data["semantic_action"], "pointer_move");
+        assert_eq!(data["backend_path"], "native");
+        assert_eq!(data["rung"], "pixel");
+        assert_eq!(data["native_backend"], "sendinput");
+        assert_eq!(data["accepted"]["accepted"], 3);
+        assert_eq!(data["delivered"], "delivered_unverified");
+        assert_eq!(data["evidence"]["effect"], "unverifiable");
+    }
+
+    #[test]
+    fn native_refusal_result_prefixes_legacy_error_and_attaches_evidence() {
+        let desktop = native_test_desktop();
+        let plan = DesktopControlTool::native_input_plan(
+            "click",
+            &serde_json::json!({ "x": 10, "y": 20 }),
+            &desktop,
+        )
+        .expect("click");
+        let refusal = PreflightRefusal::new(
+            crate::PreflightRefusalCode::SecureDesktop,
+            "the secure desktop is active",
+        );
+        let result = DesktopControlTool::native_preflight_refusal_result(&plan, &refusal);
+        assert!(!result.success);
+        let error = result.error.expect("error");
+        assert!(error.starts_with("Click failed: refused:"), "{error}");
+        assert!(error.contains("secure_desktop"), "{error}");
+        let data = result.data.expect("data");
+        assert_eq!(data["refusal"]["code"], "secure_desktop");
+        assert_eq!(data["effect"], "refused");
+        assert_eq!(data["delivered"], "not_delivered");
+        assert_eq!(data["dispatched"], false);
     }
 }

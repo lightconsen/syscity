@@ -331,6 +331,9 @@ async fn run_loop(
         .with_read_back(plan.read_back.clone())
         .with_approval_provenance(plan.approved_by.clone(), plan.conversation_id.clone())
         .with_execution_controller(controller.clone());
+    if let Some(checkpointer) = checkpointer.as_ref() {
+        computer_loop = computer_loop.with_checkpointer(checkpointer.clone());
+    }
     if !plan.snapshot_paths.is_empty() {
         match crate::computer::RollbackManager::new() {
             Ok(manager) => {

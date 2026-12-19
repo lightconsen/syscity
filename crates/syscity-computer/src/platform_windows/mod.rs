@@ -1,30 +1,204 @@
-//! Windows Computer adapter — wraps Windows CapabilitySet tools.
+//! Windows Computer adapter and native runtime pieces.
+//!
+//! The module is compiled on every host: capture policy, geometry, input
+//! batches, the held-input ledger, UIA look state and preflight evaluation
+//! are pure Rust and unit-tested everywhere. Only the syscall/COM layers
+//! (`win32`, the COM UIA adapter and the SendInput backend) are gated on
+//! `target_os = "windows"`. Legacy PowerShell-tool behavior remains available
+//! behind the explicit env switches in [`env`].
+
+pub mod capture;
+pub mod env;
+pub mod input;
+pub mod preflight;
+pub mod root;
+pub mod runtime;
+pub mod uia;
+pub mod uia_worker;
+#[cfg(target_os = "windows")]
+pub mod win32;
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use crate::backend::{PlatformBackend, PlatformTool};
 use crate::element_index::{ActionTarget, SnapshotCache};
+use crate::platform_windows::capture::{CaptureError, CaptureResult};
+use crate::platform_windows::env::WindowsNativeSwitches;
+use crate::platform_windows::input::InputBatch;
+use crate::platform_windows::runtime::NativeRuntime;
 use crate::{
-    ActionEffect, ActionEvidence, ActionResult, AxAction, ClickTarget, ComputerAdapter,
-    ComputerError, DesktopAction, MouseButton, Rect, Result, Rung, Screenshot, UiElement,
-    WaitCondition,
+    ActionEffect, ActionEvidence, ActionResult, AxAction, CleanupState, ClickTarget,
+    ComputerAdapter, ComputerError, DesktopAction, HitTestResult, MouseButton, ObservationBinding,
+    Point, PreflightRequest, PreflightVerdict, Rect, Result, Rung, Screenshot, ScrollDirection,
+    UiElement, WaitCondition,
 };
 
-/// Windows adapter backed by `windows_screenshot`, `windows_desktop_control`,
-/// `windows_clipboard`, and `windows_powershell` tools.
+/// Windows adapter backed by the native runtime by default and the legacy
+/// PowerShell tools behind explicit `SYSCITY_WINDOWS_NATIVE_*=0` switches.
 pub struct WindowsComputerAdapter {
     backend: Arc<dyn PlatformBackend>,
     /// Trees handed to callers, so an element id can be resolved back to the
     /// element it named. See [`crate::element_index`].
     snapshots: SnapshotCache,
+    switches: WindowsNativeSwitches,
+    runtime: Option<Arc<NativeRuntime>>,
 }
 
 impl WindowsComputerAdapter {
     pub fn new(backend: Arc<dyn PlatformBackend>) -> Self {
+        #[cfg(target_os = "windows")]
+        {
+            let switches = WindowsNativeSwitches::from_env();
+            let runtime = match crate::platform_windows::runtime::shared_windows_runtime() {
+                Ok(runtime) => Some(runtime),
+                Err(error) => {
+                    tracing::warn!(
+                        "Native Windows runtime unavailable: {error}; legacy or fail-closed paths \
+                         apply per switch"
+                    );
+                    None
+                }
+            };
+            Self::with_switches(backend, switches, runtime)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            // Other hosts keep the pre-plan legacy behavior; the native
+            // runtime pieces remain pure and unit-testable through
+            // `with_runtime`.
+            Self::with_switches(backend, WindowsNativeSwitches::legacy_only(), None)
+        }
+    }
+
+    /// Build an adapter around an injected runtime (tests or an explicit
+    /// caller-provided native stack). Its switches govern native routing.
+    pub fn with_runtime(backend: Arc<dyn PlatformBackend>, runtime: Arc<NativeRuntime>) -> Self {
+        let switches = runtime.switches().clone();
+        Self::with_switches(backend, switches, Some(runtime))
+    }
+
+    fn with_switches(
+        backend: Arc<dyn PlatformBackend>,
+        switches: WindowsNativeSwitches,
+        runtime: Option<Arc<NativeRuntime>>,
+    ) -> Self {
         Self {
             backend,
             snapshots: SnapshotCache::new(8),
+            switches,
+            runtime,
+        }
+    }
+
+    fn native_runtime(&self) -> Result<&Arc<NativeRuntime>> {
+        self.runtime.as_ref().ok_or_else(|| {
+            ComputerError::ToolFailed(
+                "native Windows runtime is unavailable; refusing to fall back while a native switch is enabled"
+                    .to_string(),
+            )
+        })
+    }
+
+    /// Capture errors that mean the desktop environment cannot run native
+    /// capture at all. A forced backend disables fallback so the operator sees
+    /// that backend's failure instead of a silent switch.
+    fn capture_fallback_eligible(&self, error: &CaptureError) -> bool {
+        self.switches.capture_backend.is_none()
+            && matches!(error, CaptureError::GeometryUnknown | CaptureError::BackendUnavailable(_))
+    }
+
+    fn capture_error(error: CaptureError) -> ComputerError {
+        ComputerError::ScreenshotFailed(error.detail())
+    }
+
+    fn native_capture(
+        &self,
+        region: Option<Rect>,
+        include_cursor: bool,
+        fresh: bool,
+    ) -> Result<CaptureResult> {
+        self.native_runtime()?
+            .capture(region, include_cursor, fresh)
+            .map_err(Self::capture_error)
+    }
+
+    /// Dispatch one input action through the native SendInput batch builder.
+    /// The session (or tool) preflights first; this layer refuses if cleanup
+    /// blocks input and never replays an uncertain or partial outcome.
+    async fn native_input_action(&self, action: DesktopAction, rung: Rung) -> Result<ActionResult> {
+        let runtime = self.native_runtime()?;
+        let desktop = runtime.current_desktop().map_err(Self::capture_error)?;
+        let (batch, name): (std::result::Result<InputBatch, _>, &str) = match action {
+            DesktopAction::Click { target, button } => {
+                let resolved = self.resolve_target(&target).await?;
+                let point = resolved.coordinates()?;
+                (InputBatch::new().click_at(&desktop, point, button, 1), "click")
+            }
+            DesktopAction::DoubleClick { target, button } => {
+                let resolved = self.resolve_target(&target).await?;
+                let point = resolved.coordinates()?;
+                (InputBatch::new().click_at(&desktop, point, button, 2), "double_click")
+            }
+            DesktopAction::Hover { target } => {
+                let resolved = self.resolve_target(&target).await?;
+                let point = resolved.coordinates()?;
+                (InputBatch::new().move_pointer(&desktop, point), "hover")
+            }
+            DesktopAction::PointerMove { to } => {
+                (InputBatch::new().move_pointer(&desktop, to), "pointer_move")
+            }
+            DesktopAction::Scroll { target, direction, amount } => {
+                let resolved = self.resolve_target(&target).await?;
+                let point = resolved.coordinates()?;
+                let magnitude = amount.max(1).saturating_mul(120);
+                let (delta, horizontal) = match direction {
+                    ScrollDirection::Up => (magnitude, false),
+                    ScrollDirection::Down => (-magnitude, false),
+                    ScrollDirection::Right => (magnitude, true),
+                    ScrollDirection::Left => (-magnitude, true),
+                };
+                (InputBatch::new().scroll_pointer(&desktop, point, delta, horizontal), "scroll")
+            }
+            DesktopAction::Drag { from, to } => {
+                let from_target = self.resolve_target(&from).await?;
+                let to_target = self.resolve_target(&to).await?;
+                let from_point = from_target.coordinates()?;
+                let to_point = to_target.coordinates()?;
+                (
+                    InputBatch::new().drag(&desktop, from_point, to_point, MouseButton::Left),
+                    "drag",
+                )
+            }
+            DesktopAction::Type { text, .. } => (InputBatch::new().text(&text), "type"),
+            DesktopAction::KeyPress { keys } => {
+                let batch = if keys.len() == 1 {
+                    InputBatch::new().key(&keys[0])
+                } else if keys.is_empty() {
+                    Err(crate::platform_windows::input::InputError::UnknownKey(String::new()))
+                } else {
+                    InputBatch::new().hotkey(&keys.join("+"))
+                };
+                (batch, "key_press")
+            }
+            _ => {
+                return Err(ComputerError::UnsupportedPlatform(
+                    "not a native input action".to_string(),
+                ))
+            }
+        };
+        match batch {
+            Ok(batch) => runtime.dispatch_input(rung, name, &batch),
+            Err(error) => {
+                let detail = format!("invalid native input batch: {error}");
+                let evidence = ActionEvidence::new(rung, ActionEffect::Refused)
+                    .with_delivery(crate::DeliveryDisposition::NotDelivered)
+                    .with_recovery("check the coordinates, key name and text, then retry")
+                    .with_native_backend("sendinput");
+                let mut result = ActionResult::error(format!("refused: {detail}"));
+                result.evidence = Some(evidence);
+                Ok(result)
+            }
         }
     }
 
@@ -66,20 +240,100 @@ impl WindowsComputerAdapter {
         let point = resolved.coordinates()?;
         Ok((point.x, point.y))
     }
+
+    /// Native capture with the documented legacy fallback for an unsupported
+    /// environment. Returns `Ok(None)` only when the caller should run the
+    /// legacy PowerShell capture; a disabled native switch, a forced backend
+    /// failure or any other capture error is returned without fallback.
+    fn try_screenshot(&self, region: Option<Rect>, fresh: bool) -> Result<Option<Screenshot>> {
+        if !self.switches.native_capture {
+            return Ok(None);
+        }
+        let Some(runtime) = self.runtime.as_ref() else {
+            if self.switches.capture_backend.is_some() {
+                return Err(ComputerError::ScreenshotFailed(
+                    "native Windows runtime is unavailable while SYSCITY_WINDOWS_CAPTURE is forced"
+                        .to_string(),
+                ));
+            }
+            tracing::warn!(
+                "Native Windows capture runtime unavailable; falling back to legacy PowerShell capture"
+            );
+            return Ok(None);
+        };
+        match runtime.capture(region, false, fresh) {
+            Ok(captured) => Ok(Some(captured.screenshot())),
+            Err(error) if self.capture_fallback_eligible(&error) => {
+                tracing::warn!(
+                    "Native Windows capture unavailable ({}); falling back to legacy PowerShell capture",
+                    error.detail()
+                );
+                Ok(None)
+            }
+            Err(error) => Err(Self::capture_error(error)),
+        }
+    }
+
+    fn native_tree_fallback_eligible(error: &ComputerError) -> bool {
+        match error {
+            ComputerError::NoDisplay | ComputerError::UnsupportedPlatform(_) => true,
+            ComputerError::ToolFailed(message) => {
+                message.contains("physical display geometry is unavailable")
+            }
+            _ => false,
+        }
+    }
 }
 
 #[async_trait::async_trait]
 impl ComputerAdapter for WindowsComputerAdapter {
     async fn screenshot(&self, region: Option<Rect>) -> Result<Screenshot> {
-        crate::platform_common::screenshot_via_tool(
-            self.backend.as_ref(),
-            PlatformTool::WindowsScreenshot,
-            region,
-        )
-        .await
+        match self.try_screenshot(region, false)? {
+            Some(screenshot) => Ok(screenshot),
+            None => {
+                crate::platform_common::screenshot_via_tool(
+                    self.backend.as_ref(),
+                    PlatformTool::WindowsScreenshot,
+                    region,
+                )
+                .await
+            }
+        }
+    }
+
+    async fn screenshot_fresh(&self, region: Option<Rect>) -> Result<Screenshot> {
+        match self.try_screenshot(region, true)? {
+            Some(screenshot) => Ok(screenshot),
+            None => {
+                crate::platform_common::screenshot_via_tool(
+                    self.backend.as_ref(),
+                    PlatformTool::WindowsScreenshot,
+                    region,
+                )
+                .await
+            }
+        }
     }
 
     async fn read_ui_tree(&self, app: Option<&str>) -> Result<Vec<UiElement>> {
+        if self.switches.native_uia {
+            match self.runtime.as_ref() {
+                Some(runtime) => match runtime.read_tree(app, &self.snapshots).await {
+                    Ok(elements) => return Ok(elements),
+                    Err(error) if Self::native_tree_fallback_eligible(&error) => {
+                        tracing::warn!(
+                            "Native Windows UIA unavailable ({error}); falling back to legacy PowerShell accessibility"
+                        );
+                    }
+                    Err(error) => return Err(error),
+                },
+                None => {
+                    tracing::warn!(
+                        "Native Windows UIA runtime unavailable; falling back to legacy PowerShell accessibility"
+                    );
+                }
+            }
+        }
         let args = if let Some(a) = app {
             serde_json::json!({ "app": a })
         } else {
@@ -100,11 +354,71 @@ impl ComputerAdapter for WindowsComputerAdapter {
     async fn execute(&self, action: DesktopAction) -> Result<ActionResult> {
         match action {
             DesktopAction::Screenshot { region } => {
+                if self.switches.native_capture {
+                    let captured = self.native_capture(region, false, false)?;
+                    let screenshot = captured.screenshot();
+                    let metadata = &captured.metadata;
+                    let mut data = serde_json::to_value(&screenshot).unwrap_or_default();
+                    if let Some(object) = data.as_object_mut() {
+                        object.insert(
+                            "capture_backend".to_string(),
+                            serde_json::json!(metadata.backend.as_str()),
+                        );
+                        object
+                            .insert("capture_width".to_string(), serde_json::json!(metadata.width));
+                        object.insert(
+                            "capture_height".to_string(),
+                            serde_json::json!(metadata.height),
+                        );
+                        object.insert(
+                            "region".to_string(),
+                            serde_json::to_value(metadata.region).unwrap_or_default(),
+                        );
+                        object.insert(
+                            "display_id".to_string(),
+                            serde_json::json!(metadata.display_id),
+                        );
+                        object.insert(
+                            "display_scale".to_string(),
+                            serde_json::json!(metadata.display_scale),
+                        );
+                        object
+                            .insert("scale".to_string(), serde_json::json!(metadata.display_scale));
+                        object.insert(
+                            "cursor".to_string(),
+                            serde_json::json!({
+                                "included": metadata.cursor.included,
+                                "position_known": metadata.cursor.position_known,
+                                "x": metadata.cursor.x,
+                                "y": metadata.cursor.y,
+                                "visible": metadata.cursor.visible,
+                            }),
+                        );
+                        object.insert(
+                            "include_cursor".to_string(),
+                            serde_json::json!(metadata.cursor.included),
+                        );
+                        object.insert(
+                            "capture_seq".to_string(),
+                            serde_json::json!(metadata.capture_seq),
+                        );
+                        object.insert(
+                            "coordinate_space_known".to_string(),
+                            serde_json::json!(metadata.coordinate_space_known),
+                        );
+                    }
+                    return Ok(ActionResult::success("screenshot captured").with_data(data));
+                }
                 let ss = self.screenshot(region).await?;
                 Ok(ActionResult::success("screenshot captured")
                     .with_data(serde_json::to_value(&ss).unwrap_or_default()))
             }
             DesktopAction::Click { target, button } => {
+                if self.switches.native_input {
+                    return self
+                        .native_input_action(DesktopAction::Click { target, button }, Rung::Pixel)
+                        .await;
+                }
                 let (x, y) = self.resolve_click_point(target).await?;
                 let btn_num = match button {
                     MouseButton::Left => 1,
@@ -123,6 +437,14 @@ impl ComputerAdapter for WindowsComputerAdapter {
                 .await
             }
             DesktopAction::DoubleClick { target, button } => {
+                if self.switches.native_input {
+                    return self
+                        .native_input_action(
+                            DesktopAction::DoubleClick { target, button },
+                            Rung::Pixel,
+                        )
+                        .await;
+                }
                 let (x, y) = self.resolve_click_point(target).await?;
                 let btn_num = match button {
                     MouseButton::Left => 1,
@@ -141,6 +463,14 @@ impl ComputerAdapter for WindowsComputerAdapter {
                 .await
             }
             DesktopAction::Scroll { target, direction, amount } => {
+                if self.switches.native_input {
+                    return self
+                        .native_input_action(
+                            DesktopAction::Scroll { target, direction, amount },
+                            Rung::Pixel,
+                        )
+                        .await;
+                }
                 let (x, y) = self.resolve_click_point(target).await?;
                 let dir_str = match direction {
                     crate::ScrollDirection::Up => "up",
@@ -160,6 +490,11 @@ impl ComputerAdapter for WindowsComputerAdapter {
                 .await
             }
             DesktopAction::Drag { from, to } => {
+                if self.switches.native_input {
+                    return self
+                        .native_input_action(DesktopAction::Drag { from, to }, Rung::Pixel)
+                        .await;
+                }
                 let (from_x, from_y) = self.resolve_click_point(from).await?;
                 let (to_x, to_y) = self.resolve_click_point(to).await?;
                 let args = serde_json::json!({
@@ -205,10 +540,22 @@ impl ComputerAdapter for WindowsComputerAdapter {
                 Ok(ActionResult::success(result.output))
             }
             DesktopAction::Hover { target } => {
+                if self.switches.native_input {
+                    return self
+                        .native_input_action(DesktopAction::Hover { target }, Rung::Pixel)
+                        .await;
+                }
                 let (x, y) = self.resolve_click_point(target).await?;
                 self.move_pointer(x, y, true).await
             }
-            DesktopAction::PointerMove { to } => self.move_pointer(to.x, to.y, false).await,
+            DesktopAction::PointerMove { to } => {
+                if self.switches.native_input {
+                    return self
+                        .native_input_action(DesktopAction::PointerMove { to }, Rung::Pixel)
+                        .await;
+                }
+                self.move_pointer(to.x, to.y, false).await
+            }
             DesktopAction::CloseWindow { title_pattern } => {
                 let args = serde_json::json!({
                     "action": "close_window", "name": title_pattern,
@@ -222,6 +569,14 @@ impl ComputerAdapter for WindowsComputerAdapter {
                 .await
             }
             DesktopAction::Type { text, .. } => {
+                if self.switches.native_input {
+                    return self
+                        .native_input_action(
+                            DesktopAction::Type { text, target: None },
+                            Rung::Keyboard,
+                        )
+                        .await;
+                }
                 let args = serde_json::json!({ "action": "type", "text": text });
                 crate::platform_common::run_action_tool(
                     self.backend.as_ref(),
@@ -232,6 +587,11 @@ impl ComputerAdapter for WindowsComputerAdapter {
                 .await
             }
             DesktopAction::KeyPress { keys } => {
+                if self.switches.native_input {
+                    return self
+                        .native_input_action(DesktopAction::KeyPress { keys }, Rung::Keyboard)
+                        .await;
+                }
                 let args = serde_json::json!({ "action": "key", "keys": keys });
                 crate::platform_common::run_action_tool(
                     self.backend.as_ref(),
@@ -458,17 +818,163 @@ impl ComputerAdapter for WindowsComputerAdapter {
         }
     }
 
+    fn target_os(&self) -> Option<&'static str> {
+        Some("windows")
+    }
+
+    fn observation_binding(&self) -> Option<ObservationBinding> {
+        self.runtime
+            .as_ref()
+            .and_then(|runtime| runtime.observation_binding())
+    }
+
+    async fn hit_test(&self, point: Point, target: Option<&ActionTarget>) -> HitTestResult {
+        match (self.switches.native_input || self.switches.native_preflight, &self.runtime) {
+            (true, Some(runtime)) => runtime.hit_test_result(point, target),
+            _ => HitTestResult::Unknown,
+        }
+    }
+
+    async fn active_app(&self) -> Option<String> {
+        match (self.switches.native_input || self.switches.native_preflight, &self.runtime) {
+            (true, Some(runtime)) => runtime.foreground_app(),
+            _ => None,
+        }
+    }
+
+    async fn application_at(&self, point: Point) -> Option<String> {
+        match (self.switches.native_input || self.switches.native_preflight, &self.runtime) {
+            (true, Some(runtime)) => runtime.application_at(point),
+            _ => None,
+        }
+    }
+
+    fn supports_app_identity(&self) -> bool {
+        self.switches.native_input || self.switches.native_preflight || self.switches.native_uia
+    }
+
+    fn active_app_identity(&self) -> Option<crate::app_scope::AppTargetIdentity> {
+        match (
+            self.switches.native_input
+                || self.switches.native_preflight
+                || self.switches.native_uia,
+            &self.runtime,
+        ) {
+            (true, Some(runtime)) => runtime.foreground_identity(),
+            _ => None,
+        }
+    }
+
+    fn application_identity_at(&self, point: Point) -> Option<crate::app_scope::AppTargetIdentity> {
+        match (
+            self.switches.native_input
+                || self.switches.native_preflight
+                || self.switches.native_uia,
+            &self.runtime,
+        ) {
+            (true, Some(runtime)) => runtime.application_identity_at(point),
+            _ => None,
+        }
+    }
+
+    fn target_identity(
+        &self,
+        target: Option<&ActionTarget>,
+    ) -> Option<crate::app_scope::AppTargetIdentity> {
+        match (self.switches.native_input || self.switches.native_preflight, &self.runtime) {
+            (true, Some(runtime)) => runtime.target_identity(target),
+            _ => None,
+        }
+    }
+
+    fn target_protected(&self, target: Option<&ActionTarget>) -> bool {
+        match (self.switches.native_uia || self.switches.native_preflight, &self.runtime) {
+            (true, Some(runtime)) => runtime.target_is_protected(target),
+            _ => false,
+        }
+    }
+
+    async fn display_geometry(&self) -> Result<crate::display::DisplayGeometry> {
+        if self.switches.native_input || self.switches.native_capture {
+            if let Some(runtime) = &self.runtime {
+                return runtime.display_geometry().map_err(Self::capture_error);
+            }
+        }
+        Ok(crate::display::detect().await)
+    }
+
+    async fn preflight(&self, request: &PreflightRequest) -> PreflightVerdict {
+        if !self.switches.native_preflight {
+            return PreflightVerdict::Proceed;
+        }
+        match &self.runtime {
+            Some(runtime) => runtime.preflight(request),
+            None => PreflightVerdict::Refuse(crate::PreflightRefusal::new(
+                crate::PreflightRefusalCode::BackendUnavailable,
+                "native Windows runtime is unavailable; refusing to fall back while preflight \
+                 is enabled",
+            )),
+        }
+    }
+
+    async fn cleanup_input(&self) -> Result<()> {
+        if !self.switches.native_input {
+            return Ok(());
+        }
+        self.native_runtime()?.cleanup()
+    }
+
+    fn cleanup_state(&self) -> CleanupState {
+        if !self.switches.native_input {
+            return CleanupState::NotNeeded;
+        }
+        match &self.runtime {
+            Some(runtime) => runtime.cleanup_state(),
+            None => CleanupState::Unknown,
+        }
+    }
+
+    fn input_ready(&self) -> bool {
+        if !self.switches.native_input {
+            return true;
+        }
+        match &self.runtime {
+            Some(runtime) => runtime.input_ready(),
+            None => false,
+        }
+    }
+
+    async fn resolve_target(&self, target: &ClickTarget) -> Result<ActionTarget> {
+        self.resolve_snapshot_target(target).await
+    }
+
+    async fn perform_ax_action(
+        &self,
+        target: &ActionTarget,
+        action: AxAction,
+    ) -> Result<ActionResult> {
+        if self.switches.native_uia {
+            let runtime = self.native_runtime()?;
+            return runtime.perform_ax_action(target, action);
+        }
+        self.perform_ax_action_legacy(target, action).await
+    }
+
     async fn wait_for(&self, condition: WaitCondition, timeout: Duration) -> Result<bool> {
         crate::platform_common::wait_for_condition(self, &condition, timeout).await
     }
 }
 
 impl WindowsComputerAdapter {
+    async fn resolve_snapshot_target(&self, target: &ClickTarget) -> Result<ActionTarget> {
+        crate::platform_common::resolve_snapshot_target(self, &self.snapshots, target).await
+    }
+
     async fn resolve_target(&self, target: &ClickTarget) -> Result<ActionTarget> {
         crate::platform_common::resolve_snapshot_target(self, &self.snapshots, target).await
     }
 
-    async fn perform_ax_action(
+    async fn perform_ax_action_legacy(
         &self,
         target: &ActionTarget,
         action: AxAction,

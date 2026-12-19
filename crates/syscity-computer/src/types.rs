@@ -292,7 +292,7 @@ impl Rect {
 /// `Absent` is an answer, not a gap: the element does not publish this
 /// property (a static label has no `enabled`), so a gate that asks "is it
 /// disabled?" is satisfied — nothing says it is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum Tri {
     /// The property was read, and has this value.
@@ -300,6 +300,7 @@ pub enum Tri {
     /// The element does not publish this property.
     Absent,
     /// The read failed, or the platform does not expose the property at all.
+    #[default]
     Unknown,
 }
 
@@ -1253,6 +1254,324 @@ impl ActionEffect {
     }
 }
 
+/// How held input was released after an action or an interruption.
+///
+/// A tool that times out after pressing the mouse button leaves the desktop
+/// with a held button until something releases it. This records whether
+/// cleanup was needed and, when it was, whether it completed. A `Pending`,
+/// `Failed` or `Unknown` cleanup blocks new input until it is reconciled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CleanupState {
+    /// No input was held, so there was nothing to release.
+    #[default]
+    NotNeeded,
+    /// Every held button/key was released and verified.
+    Completed,
+    /// A release was attempted and is not confirmed yet.
+    Pending,
+    /// A release was attempted and reported failure.
+    Failed,
+    /// Whether input is still held cannot be established.
+    Unknown,
+}
+
+impl CleanupState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NotNeeded => "not_needed",
+            Self::Completed => "completed",
+            Self::Pending => "pending",
+            Self::Failed => "failed",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    /// Whether this cleanup result blocks a new input dispatch.
+    pub fn blocks_new_input(self) -> bool {
+        !matches!(self, Self::NotNeeded | Self::Completed)
+    }
+}
+
+/// A prefix of a batch that the input backend reported accepting before it
+/// stopped. Indices are zero-based; `accepted` is the leading event count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcceptedInputPrefix {
+    pub requested: usize,
+    pub accepted: usize,
+}
+
+impl AcceptedInputPrefix {
+    pub fn new(requested: usize, accepted: usize) -> Self {
+        Self {
+            requested,
+            accepted: accepted.min(requested),
+        }
+    }
+
+    pub fn is_partial(self) -> bool {
+        self.accepted < self.requested
+    }
+}
+
+/// What the adapter observed when it captured the screen or read the tree an
+/// action is planned against.
+///
+/// A coordinate or element id is only meaningful relative to the observation
+/// that produced it. Carrying the identity of the window, process generation,
+/// display geometry and exact capture time makes a stale plan explicit.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct ObservationBinding {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_id: Option<u64>,
+    #[serde(default)]
+    pub observation_seq: u64,
+    #[serde(default)]
+    pub backend: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_generation: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_generation: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_bounds: Option<Rect>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_bounds: Option<Rect>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_scale: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub captured_at_ms: Option<u64>,
+    #[serde(default)]
+    pub coordinate_space_known: bool,
+}
+
+impl ObservationBinding {
+    pub fn new(backend: impl Into<String>, observation_seq: u64) -> Self {
+        Self {
+            backend: backend.into(),
+            observation_seq,
+            ..Self::default()
+        }
+    }
+
+    pub fn with_snapshot(mut self, snapshot_id: u64) -> Self {
+        self.snapshot_id = Some(snapshot_id);
+        self
+    }
+
+    pub fn with_app(
+        mut self,
+        pid: u32,
+        name: impl Into<String>,
+        process_generation: Option<u64>,
+    ) -> Self {
+        self.app_pid = Some(pid);
+        self.app_name = Some(name.into());
+        self.process_generation = process_generation;
+        self
+    }
+
+    pub fn with_window(
+        mut self,
+        token: impl Into<String>,
+        generation: Option<u64>,
+        bounds: Option<Rect>,
+    ) -> Self {
+        self.window_token = Some(token.into());
+        self.window_generation = generation;
+        self.window_bounds = bounds;
+        self
+    }
+
+    pub fn with_display(
+        mut self,
+        id: impl Into<String>,
+        bounds: Option<Rect>,
+        scale: Option<f32>,
+    ) -> Self {
+        self.display_id = Some(id.into());
+        self.display_bounds = bounds;
+        self.display_scale = scale;
+        self
+    }
+
+    pub fn with_captured_at_ms(mut self, ms: u64) -> Self {
+        self.captured_at_ms = Some(ms);
+        self
+    }
+
+    pub fn with_coordinate_space_known(mut self, known: bool) -> Self {
+        self.coordinate_space_known = known;
+        self
+    }
+}
+
+/// Why a pre-dispatch preflight refused an action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PreflightRefusalCode {
+    StaleObservation,
+    FocusChanged,
+    GeometryChanged,
+    Minimized,
+    Occluded,
+    TargetMissing,
+    WrongSession,
+    SecureDesktop,
+    UipiDenied,
+    PermissionUnavailable,
+    BackendUnavailable,
+    TargetSensitive,
+    InputNotReady,
+}
+
+impl PreflightRefusalCode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::StaleObservation => "stale_observation",
+            Self::FocusChanged => "focus_changed",
+            Self::GeometryChanged => "geometry_changed",
+            Self::Minimized => "minimized",
+            Self::Occluded => "occluded",
+            Self::TargetMissing => "target_missing",
+            Self::WrongSession => "wrong_session",
+            Self::SecureDesktop => "secure_desktop",
+            Self::UipiDenied => "uipi_denied",
+            Self::PermissionUnavailable => "permission_unavailable",
+            Self::BackendUnavailable => "backend_unavailable",
+            Self::TargetSensitive => "target_sensitive",
+            Self::InputNotReady => "input_not_ready",
+        }
+    }
+
+    /// Recovery instruction shown alongside a refusal. Every recovery asks
+    /// the caller to re-observe rather than retry a stale plan.
+    pub fn recovery(self) -> &'static str {
+        match self {
+            Self::StaleObservation => {
+                "re-observe the screen and UI tree, then plan the action again"
+            }
+            Self::FocusChanged => {
+                "re-observe the foreground window and target it from that fresh view"
+            }
+            Self::GeometryChanged => {
+                "re-observe the window and display geometry before aiming again"
+            }
+            Self::Minimized => "restore the window explicitly, then re-observe before acting",
+            Self::Occluded => {
+                "dismiss or move the occluding window, then re-observe and target again"
+            }
+            Self::TargetMissing => "re-read the UI tree; the element is no longer present",
+            Self::WrongSession => {
+                "re-open a session for the current desktop; this session owns another one"
+            }
+            Self::SecureDesktop => {
+                "the secure desktop cannot be driven; wait for the user to dismiss it"
+            }
+            Self::UipiDenied => "Windows blocked input to an elevated window; do not retry blindly",
+            Self::PermissionUnavailable => {
+                "grant screen input/accessibility permission, then re-observe"
+            }
+            Self::BackendUnavailable => "the native backend is unavailable; choose a supported one",
+            Self::TargetSensitive => {
+                "ask the user to confirm this sensitive action explicitly before retrying"
+            }
+            Self::InputNotReady => {
+                "input cleanup is unresolved; retry cleanup or restart before acting"
+            }
+        }
+    }
+}
+
+/// A structured preflight refusal: stable code, detail, and recovery.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreflightRefusal {
+    pub code: PreflightRefusalCode,
+    pub detail: String,
+    pub recovery: String,
+}
+
+impl PreflightRefusal {
+    pub fn new(code: PreflightRefusalCode, detail: impl Into<String>) -> Self {
+        Self {
+            code,
+            detail: detail.into(),
+            recovery: code.recovery().to_string(),
+        }
+    }
+
+    pub fn with_recovery(mut self, recovery: impl Into<String>) -> Self {
+        self.recovery = recovery.into();
+        self
+    }
+}
+
+/// Input to a native preflight check. The platform adapter supplements this
+/// with live OS state; the request carries what the session planned.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct PreflightRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub action: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observation: Option<ObservationBinding>,
+    #[serde(default)]
+    pub target_point: Option<Point>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_bounds: Option<Rect>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_label: Option<String>,
+    /// Opaque native element token the action resolved to, when semantic.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_token: Option<String>,
+    #[serde(default)]
+    pub requires_pointer_hit: bool,
+    #[serde(default)]
+    pub requires_visibility: bool,
+    #[serde(default)]
+    pub sensitive: bool,
+}
+
+impl PreflightRequest {
+    pub fn new(action: impl Into<String>) -> Self {
+        Self {
+            action: action.into(),
+            ..Self::default()
+        }
+    }
+}
+
+/// Outcome of a pre-dispatch preflight.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PreflightVerdict {
+    Proceed,
+    Refuse(PreflightRefusal),
+}
+
+impl PreflightVerdict {
+    pub fn is_proceed(&self) -> bool {
+        matches!(self, Self::Proceed)
+    }
+
+    pub fn refusal(&self) -> Option<&PreflightRefusal> {
+        match self {
+            Self::Refuse(refusal) => Some(refusal),
+            Self::Proceed => None,
+        }
+    }
+}
+
 /// The next rung to try when an action did not take.
 ///
 /// Mirrors the escalation hints Cua emits: a pixel rung is offered when an
@@ -1323,6 +1642,25 @@ pub struct ActionEvidence {
     /// click did nothing" and "the click went to the dialog on top".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub occluder: Option<Occluder>,
+    /// Whether any input event was actually sent to the OS.
+    #[serde(default)]
+    pub dispatched: bool,
+    /// How held input was released after the action.
+    #[serde(default)]
+    pub cleanup: CleanupState,
+    /// Whether the action may have reached the target in a way retrying
+    /// cannot undo (a partial or uncertain native dispatch).
+    #[serde(default)]
+    pub mutation_may_have_occurred: bool,
+    /// Leading prefix of a native batch the backend accepted, when partial.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted_prefix: Option<AcceptedInputPrefix>,
+    /// Which native backend served the action, for diagnostics.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_backend: Option<String>,
+    /// Structured preflight refusal, when this effect came from one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preflight_refusal: Option<PreflightRefusal>,
 }
 
 /// Something other than the target that receives events at the action point.
@@ -1407,6 +1745,12 @@ impl ActionEvidence {
             tried: Vec::new(),
             recovery: None,
             occluder: None,
+            dispatched: false,
+            cleanup: CleanupState::NotNeeded,
+            mutation_may_have_occurred: false,
+            accepted_prefix: None,
+            native_backend: None,
+            preflight_refusal: None,
         }
     }
 
@@ -1443,6 +1787,49 @@ impl ActionEvidence {
         self
     }
 
+    pub fn with_dispatched(mut self, dispatched: bool) -> Self {
+        self.dispatched = dispatched;
+        self
+    }
+
+    pub fn with_cleanup(mut self, cleanup: CleanupState) -> Self {
+        self.cleanup = cleanup;
+        self
+    }
+
+    pub fn with_mutation_may_have_occurred(mut self, may_have: bool) -> Self {
+        self.mutation_may_have_occurred = may_have;
+        self
+    }
+
+    pub fn with_accepted_prefix(mut self, prefix: AcceptedInputPrefix) -> Self {
+        self.accepted_prefix = Some(prefix);
+        self
+    }
+
+    pub fn with_native_backend(mut self, backend: impl Into<String>) -> Self {
+        self.native_backend = Some(backend.into());
+        self
+    }
+
+    pub fn with_preflight_refusal(mut self, refusal: PreflightRefusal) -> Self {
+        self.preflight_refusal = Some(refusal);
+        self
+    }
+
+    /// Whether this evidence says the action was dispatched or may have
+    /// mutated the target.
+    pub fn may_have_dispatched(&self) -> bool {
+        self.dispatched
+            || self.mutation_may_have_occurred
+            || matches!(
+                self.delivery,
+                DeliveryDisposition::DeliveryUncertain
+                    | DeliveryDisposition::DeliveredUnverified
+                    | DeliveryDisposition::DeliveredVerified
+            )
+    }
+
     /// One-line rendering for the tool output the model reads.
     pub fn summary(&self) -> String {
         let mut line = format!("rung={} effect={}", rung_name(self.rung), self.effect.as_str());
@@ -1467,6 +1854,18 @@ impl ActionEvidence {
         }
         if let Some(recovery) = &self.recovery {
             line.push_str(&format!(" recovery={recovery}"));
+        }
+        if self.dispatched {
+            line.push_str(" dispatched=true");
+        }
+        if self.cleanup != CleanupState::NotNeeded {
+            line.push_str(&format!(" cleanup={}", self.cleanup.as_str()));
+        }
+        if let Some(prefix) = self.accepted_prefix {
+            line.push_str(&format!(" accepted_prefix={}/{}", prefix.accepted, prefix.requested));
+        }
+        if let Some(refusal) = &self.preflight_refusal {
+            line.push_str(&format!(" preflight_refused={}", refusal.code.as_str()));
         }
         line
     }
@@ -1567,6 +1966,30 @@ impl ActionResult {
                 obj.insert(
                     "occluder".to_string(),
                     serde_json::to_value(occluder).unwrap_or_default(),
+                );
+            }
+            obj.insert("dispatched".to_string(), serde_json::json!(evidence.dispatched));
+            obj.insert("cleanup".to_string(), serde_json::json!(evidence.cleanup.as_str()));
+            obj.insert(
+                "mutation_may_have_occurred".to_string(),
+                serde_json::json!(evidence.mutation_may_have_occurred),
+            );
+            if let Some(prefix) = evidence.accepted_prefix {
+                obj.insert(
+                    "accepted_prefix".to_string(),
+                    serde_json::json!({
+                        "requested": prefix.requested,
+                        "accepted": prefix.accepted,
+                    }),
+                );
+            }
+            if let Some(backend) = &evidence.native_backend {
+                obj.insert("native_backend".to_string(), serde_json::json!(backend));
+            }
+            if let Some(refusal) = &evidence.preflight_refusal {
+                obj.insert(
+                    "preflight_refusal".to_string(),
+                    serde_json::to_value(refusal).unwrap_or_default(),
                 );
             }
         }

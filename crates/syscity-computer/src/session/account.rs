@@ -99,6 +99,18 @@ impl ComputerSession {
             (state.consecutive_failures, state.consecutive_failures as u32)
         };
 
+        // Share the action evidence with the rollback manager without tying
+        // it to snapshots: file rollback stays independent, but the manager
+        // keeps what each accounted action established.
+        let observed_evidence = result
+            .evidence
+            .clone()
+            .unwrap_or_else(|| score_evidence(verification, None));
+        if let Some(ref mgr) = self.rollback_manager {
+            let mut manager = mgr.lock().await;
+            manager.record_action_evidence(observed_evidence);
+        }
+
         if verification == StepVerification::Failed {
             let analysis = self.reflection.analyze_failure(
                 &VerificationCriteria::Success,
@@ -130,6 +142,18 @@ impl ComputerSession {
                     }
                 }
             }
+        }
+
+        // Refusals also feed reflection: the next decision should see why the
+        // boundary said no and what recovery it asked for, without counting
+        // the refusal as a failed action or triggering auto-rollback.
+        if effect == ActionEffect::Refused && reflection.is_none() {
+            reflection = Some(self.reflection.analyze_failure(
+                &VerificationCriteria::Success,
+                action,
+                result,
+                attempt,
+            ));
         }
 
         (rolled_back, reflection)
@@ -228,5 +252,13 @@ pub fn score_evidence(
         tried,
         recovery: driver.and_then(|d| d.recovery.clone()),
         occluder: driver.and_then(|d| d.occluder.clone()),
+        dispatched: driver.is_some_and(|d| d.dispatched),
+        cleanup: driver
+            .map(|d| d.cleanup)
+            .unwrap_or(crate::CleanupState::NotNeeded),
+        mutation_may_have_occurred: driver.is_some_and(|d| d.mutation_may_have_occurred),
+        accepted_prefix: driver.and_then(|d| d.accepted_prefix),
+        native_backend: driver.and_then(|d| d.native_backend.clone()),
+        preflight_refusal: driver.and_then(|d| d.preflight_refusal.clone()),
     }
 }

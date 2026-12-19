@@ -48,6 +48,7 @@ mod account;
 mod core;
 mod helpers;
 mod ladder;
+mod preflight;
 mod read_back;
 mod scope;
 mod step;
@@ -58,6 +59,7 @@ mod verify;
 mod tests;
 
 pub use account::score_evidence;
+pub use preflight::{batch_lane, BatchAdmission};
 // `judge_read_back`, `READ_BACK_TIMEOUT` and the OCR read-back itself only
 // exist with the `vision` feature; a bare re-export of a gated item is an
 // unresolved import in a `--no-default-features` build (the Windows cross
@@ -99,6 +101,15 @@ struct SessionState {
     coordinate_space: Option<CoordinateSpace>,
     /// Where a `hover` probe left the pointer, when it is still there.
     pointer_on_probe: Option<ProbeRest>,
+    /// The latest observation binding the adapter reported, and its epoch.
+    observation: Option<crate::ObservationBinding>,
+    observation_epoch: u64,
+    /// The most recent structured preflight refusal, for diagnostics.
+    last_preflight_refusal: Option<crate::PreflightRefusal>,
+    /// The admitted batch plan currently driving the loop's actions.
+    batch_plan: Option<preflight::BatchPlan>,
+    /// The most recent batch admission result, for diagnostics.
+    batch_admission: Option<preflight::BatchAdmission>,
 }
 
 /// The control a `hover` probe left the pointer resting on.

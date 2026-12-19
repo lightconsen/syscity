@@ -395,6 +395,7 @@ fn set_executable(path: &Path) -> crate::Result<()> {
 }
 
 #[cfg(all(not(unix), desktop_os))] // Windows only; mobile has no caller
+#[allow(dead_code)]
 fn set_executable(_path: &Path) -> crate::Result<()> {
     Ok(())
 }

@@ -67,6 +67,8 @@ pub struct StepTiming {
     /// Time spent in the pre-dispatch safety checks (sensitive-UI scan, target
     /// probe, and any re-read of a stale tree).
     pub safety_ms: Option<u64>,
+    /// Time spent in native preflight validation.
+    pub preflight_ms: Option<u64>,
     /// Time spent dispatching the action itself.
     pub dispatch_ms: Option<u64>,
     /// Whether the post-action settle wait was driven by the perception hub

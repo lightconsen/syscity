@@ -113,7 +113,7 @@ the runtime caveat about execution providers.
 | Platform | Module | Backend |
 |----------|--------|---------|
 | macOS | `platform_macos.rs` | AXUIElement, AppleScript |
-| Windows | `platform_windows.rs` | UIAutomation, SendKeys |
+| Windows | `platform_windows/` | Native Win32 capture (GDI), `SendInput`, COM UIA; legacy PowerShell behind env switches ([details](../windows-computer.md)) |
 | Linux | `platform_linux.rs` | xdotool, AT-SPI |
 
 ### Checkpoints and resume
@@ -529,7 +529,7 @@ ComputerUseLoop::run()
     ├──▶ execute(action) ──▶ Platform adapter
     │       │
     │       ├──▶ macOS → AXUIElement
-    │       ├──▶ Windows → UIAutomation
+    │       ├──▶ Windows → Win32 capture / SendInput / COM UIA (legacy behind switches)
     │       └──▶ Linux → xdotool
     │
     └──▶ verification engine ──▶ success check
