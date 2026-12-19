@@ -49,7 +49,9 @@ if no section matches, the release falls back to auto-generated notes.
   device-bridge core, ask-to-human queue, mobile-control config, memory
   effectiveness, browser navigation guard, and the platform tool-set
   manifests (constraints, scopes, tool lists, groups, `all_known_toolsets`
-  and host environment summary) now live in an independent crate;
+  and host environment summary) now live in an independent crate; root
+  `src/computer/platform` is reduced to the agent-exposure policy and
+  `PlatformCapabilityRegistry` facade;
   `syscity::computer::*`, `computer::platform::*` and `tools::target_lock`/
   `file_lock` re-export them unchanged. Vision model settings accept the
   `VisionConfigLike` trait (`model_dir`/`mode`/`ocr`), and the

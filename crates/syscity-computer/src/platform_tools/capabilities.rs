@@ -87,3 +87,53 @@ pub fn notice(categories: &[&str]) -> ToolCapabilities {
         ..Default::default()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn observe_is_read_only_and_never_asks() {
+        let caps = observe(&["accessibility"]);
+        assert!(caps.read_only);
+        assert!(!caps.requires_approval);
+        assert_eq!(caps.risk_level, RiskLevel::Low);
+    }
+    #[test]
+    fn every_writing_constructor_requires_approval() {
+        // The hole this module closes: a tool that acts on the world must not
+        // inherit `requires_approval: false`.
+        for caps in [
+            desktop_input(&["computer"]),
+            arbitrary_code(&["shell"]),
+            clipboard_write(&["clipboard"]),
+            system_change(&["system"]),
+        ] {
+            assert!(caps.requires_approval, "{caps:?} must require approval");
+            assert!(!caps.read_only);
+            assert!(!caps.idempotent);
+        }
+    }
+    #[test]
+    fn desktop_input_does_not_deduplicate() {
+        // Clicking the same coordinates twice advances a carousel twice. The
+        // dedup guard would swallow the second click and report the task done.
+        let caps = desktop_input(&["computer", "desktop"]);
+        assert!(!caps.deduplicate_identical_calls);
+        assert_eq!(caps.risk_level, RiskLevel::Medium);
+    }
+    #[test]
+    fn arbitrary_code_outranks_plain_input() {
+        assert_eq!(arbitrary_code(&["shell"]).risk_level, RiskLevel::High);
+        assert_eq!(desktop_input(&["computer"]).risk_level, RiskLevel::Medium);
+    }
+    #[test]
+    fn a_notice_is_mild_but_not_read_only() {
+        // It changes what the person sees, so `read_only` would be a lie — and
+        // an approval prompt for a toast would train people to click through.
+        let caps = notice(&["notification"]);
+        assert!(!caps.read_only);
+        assert!(!caps.requires_approval);
+        assert_eq!(caps.risk_level, RiskLevel::Low);
+    }
+}

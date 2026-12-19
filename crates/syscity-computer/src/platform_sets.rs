@@ -143,6 +143,7 @@ pub trait PlatformToolSet: Send + Sync {
 #[cfg(target_os = "macos")]
 mod macos_set {
     use super::*;
+    #[allow(unused_imports)]
     use crate::platform_macos::permissions;
     use crate::platform_tools::macos::{
         accessibility::AccessibilityTool, applescript::AppleScriptTool,
@@ -924,8 +925,6 @@ fn capability_row(id: &str, name: &str, groups: &[ToolGroupSpec]) -> String {
 mod tests {
     use super::*;
 
-    use super::*;
-
     #[test]
     fn a_set_row_names_the_groups_it_holds_back() {
         // A tool nobody advertises is only usable if something says it exists.
@@ -984,10 +983,6 @@ mod tests {
             assert!(!summary.contains("remote"), "{summary}");
         }
     }
-
-    use crate::platform_tools::Tool as _;
-
-    use super::*;
 
     #[test]
     fn test_android_toolset_id() {

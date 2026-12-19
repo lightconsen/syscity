@@ -503,3 +503,231 @@ pub async fn run_cmd_timeout(cmd: &str, args: &[&str], timeout: std::time::Durat
         Err(e) => RunOutcome::Failed(e.to_string()),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_adapters_object_becomes_the_cli_text_form() {
+        let args = serde_json::json!({
+            "region": { "x": 100, "y": 50, "width": 300, "height": 200 }
+        });
+        assert_eq!(screenshot_region(&args), Some((100, 50, 300, 200)));
+        assert_eq!(screenshot_region_commas(&args).as_deref(), Some("100,50,300,200"));
+    }
+
+    #[test]
+    fn a_region_string_is_understood_in_every_cli_grammar() {
+        // `maim -g` / `import -crop` / `screencapture -R`
+        let commas = serde_json::json!({ "region": " 10, 20 , 30,40 " });
+        assert_eq!(screenshot_region(&commas), Some((10, 20, 30, 40)));
+        // `grim -g` writes the origin and the size with different separators.
+        let grim = serde_json::json!({ "region": "10,20 30x40" });
+        assert_eq!(screenshot_region(&grim), Some((10, 20, 30, 40)));
+        assert_eq!(
+            screenshot_region_grim(&grim).as_deref(),
+            Some("10,20 30x40"),
+            "grim's own grammar, not a comma-joined one"
+        );
+    }
+
+    #[test]
+    fn no_region_is_not_a_refusal() {
+        assert_eq!(screenshot_region(&serde_json::json!({})), None);
+        assert_eq!(screenshot_region_commas(&serde_json::json!({})), None);
+    }
+
+    #[test]
+    fn a_rectangle_with_no_area_is_refused() {
+        for bad in [
+            serde_json::json!({ "region": { "x": 0, "y": 0, "width": 0, "height": 10 } }),
+            serde_json::json!({ "region": { "x": 0, "y": 0, "width": -5, "height": 10 } }),
+            serde_json::json!({ "region": { "x": 0, "y": 0, "width": 10 } }),
+            serde_json::json!({ "region": "0,0,ten,10" }),
+            serde_json::json!({ "region": "0,0,0,10" }),
+            serde_json::json!({ "region": "0,0,10" }),
+        ] {
+            assert_eq!(screenshot_region(&bad), None, "must refuse: {bad}");
+        }
+    }
+
+    /// A minimal PNG header with the given size.
+    fn png(width: u32, height: u32) -> Vec<u8> {
+        let mut bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        bytes.extend_from_slice(&13u32.to_be_bytes());
+        bytes.extend_from_slice(b"IHDR");
+        bytes.extend_from_slice(&width.to_be_bytes());
+        bytes.extend_from_slice(&height.to_be_bytes());
+        bytes
+    }
+
+    /// A minimal JPEG carrying a SOF0 with the given size.
+    fn jpeg(width: u16, height: u16) -> Vec<u8> {
+        let mut bytes = vec![0xFF, 0xD8];
+        // An APP0-ish segment to be skipped over: length 4, two payload bytes.
+        bytes.extend_from_slice(&[0xFF, 0xE0, 0x00, 0x04, 0x00, 0x00]);
+        // SOF0: length 11, precision 8, height, width, 1 component.
+        bytes.extend_from_slice(&[0xFF, 0xC0, 0x00, 0x0B, 0x08]);
+        bytes.extend_from_slice(&height.to_be_bytes());
+        bytes.extend_from_slice(&width.to_be_bytes());
+        bytes.extend_from_slice(&[0x01, 0x01, 0x11, 0x00]);
+        bytes
+    }
+
+    /// The tool's `image_base64` becomes a picture the adapter can use.
+    ///
+    /// This is the defect this function exists to end: the x11 and Windows
+    /// tools have always sent `image_base64`, their adapters read `base64`,
+    /// and the result was an empty frame reported as a successful capture. The
+    /// old code could not be tested from a machine that is neither platform;
+    /// the join can.
+    #[test]
+    fn the_tools_payload_key_becomes_the_capture_payload() {
+        use base64::Engine as _;
+        let payload = base64::engine::general_purpose::STANDARD.encode(png(800, 600));
+        let data = serde_json::json!({
+            "image_base64": payload,
+            "data_url": format!("data:image/png;base64,{payload}"),
+            "format": "png",
+            "size": 24,
+        });
+
+        let shot = screenshot_from_tool_data(Some(&data));
+        assert_eq!(shot.base64, payload, "the payload must survive the join");
+        assert_eq!((shot.width, shot.height), (800, 600), "and its size measured");
+        assert!(
+            shot.digest.is_some(),
+            "a capture with bytes must carry the digest the store files it under"
+        );
+    }
+
+    /// The size comes off the bytes, not out of an absent field.
+    ///
+    /// A tool that reports no `width` used to yield 0×0 even with a real
+    /// picture inside — and every scale computation downstream divides by it.
+    #[test]
+    fn a_size_no_one_reported_is_read_off_the_picture() {
+        use base64::Engine as _;
+        let std_ = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+
+        let png_shot = screenshot_from_tool_data(Some(&serde_json::json!({
+            "image_base64": std_(&png(1280, 720)),
+        })));
+        assert_eq!((png_shot.width, png_shot.height), (1280, 720));
+
+        let jpeg_shot = screenshot_from_tool_data(Some(&serde_json::json!({
+            "image_base64": std_(&jpeg(1024, 768)),
+        })));
+        assert_eq!(
+            (jpeg_shot.width, jpeg_shot.height),
+            (1024, 768),
+            "a JPEG payload must be measured too, not left 0×0"
+        );
+    }
+
+    /// The other spelling still works, and a reported size is the fallback.
+    #[test]
+    fn both_spellings_are_understood() {
+        let data = serde_json::json!({
+            "base64": "AAAA",
+            "width": 40,
+            "height": 30,
+        });
+        let shot = screenshot_from_tool_data(Some(&data));
+        assert_eq!(shot.base64, "AAAA");
+        // Undecodable bytes cannot be measured, so the reported size is used.
+        assert_eq!((shot.width, shot.height), (40, 30));
+    }
+
+    /// No payload is an empty capture, not a panic.
+    #[test]
+    fn a_tool_that_returned_no_data_is_an_empty_capture() {
+        let shot = screenshot_from_tool_data(None);
+        assert!(shot.base64.is_empty());
+        assert_eq!((shot.width, shot.height), (0, 0));
+        assert!(shot.digest.is_none(), "no bytes, nothing to name");
+    }
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+    use crate::types::{ui_tree_contains, Rect, Tri, UiElement};
+    use crate::wait::wait_for_condition;
+
+    #[test]
+    fn apple_script_escape_handles_quotes_and_backslashes() {
+        assert_eq!(apple_script_escape(r#"a"b\c"#), r#"a\"b\\c"#);
+        assert_eq!(apple_script_escape("plain"), "plain");
+    }
+
+    #[test]
+    fn powershell_literal_does_not_interpolate() {
+        assert_eq!(powershell_literal("Bob's $(calc)"), "'Bob''s $(calc)'");
+    }
+
+    #[test]
+    fn preview_chars_is_utf8_safe() {
+        let text = "中文😀测试截断";
+        let preview = preview_chars(text, 4);
+        assert_eq!(preview, "中文😀测...");
+        assert!(!preview_chars("短", 10).contains("..."));
+    }
+
+    #[tokio::test]
+    async fn shared_wait_loop_handles_file_exists_and_process_exit() {
+        use crate::types::WaitCondition;
+        let host = crate::headless::HeadlessComputerAdapter::new();
+        let file = tempfile::NamedTempFile::new().expect("temp file");
+        let path = file.path().to_string_lossy().to_string();
+        assert!(wait_for_condition(
+            &host,
+            &WaitCondition::FileExists { path },
+            std::time::Duration::from_millis(200),
+        )
+        .await
+        .expect("wait"));
+        assert!(wait_for_condition(
+            &host,
+            &WaitCondition::ProcessExited {
+                name: "syscity-no-such-process-xyz".to_string(),
+            },
+            std::time::Duration::from_secs(1),
+        )
+        .await
+        .expect("wait"));
+    }
+
+    #[test]
+    fn ui_tree_contains_walks_descendants() {
+        let leaf = UiElement {
+            id: "leaf".to_string(),
+            role: "button".to_string(),
+            label: Some("Save changes".to_string()),
+            value: None,
+            bounds: Some(Rect::new(0, 0, 10, 10)),
+            enabled: Tri::Known(true),
+            focused: Tri::Known(false),
+            actions: None,
+            children: vec![],
+            children_count: Some(0),
+            truncated: false,
+        };
+        let root = UiElement {
+            id: "root".to_string(),
+            role: "window".to_string(),
+            label: None,
+            value: None,
+            bounds: None,
+            enabled: Tri::Known(true),
+            focused: Tri::Known(false),
+            actions: None,
+            children: vec![leaf],
+            children_count: Some(1),
+            truncated: false,
+        };
+        assert!(ui_tree_contains(&[root.clone()], "button", Some("Save")));
+        assert!(!ui_tree_contains(&[root], "button", Some("Discard")));
+    }
+}

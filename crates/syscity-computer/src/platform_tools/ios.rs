@@ -313,3 +313,5 @@ mod tests {
         assert!(schema.get("properties").is_some());
     }
 }
+
+pub use crate::platform_sets::IosToolset;

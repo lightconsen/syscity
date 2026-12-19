@@ -9,3 +9,5 @@ pub mod package_manager;
 pub mod service_manager;
 pub mod system_inspect;
 pub mod user_manager;
+
+pub use crate::platform_sets::LinuxToolset;
