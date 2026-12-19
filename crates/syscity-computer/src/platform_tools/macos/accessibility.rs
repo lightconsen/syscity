@@ -655,6 +655,8 @@ impl Tool for AccessibilityTool {
                 "success": false,
                 "error": err_msg,
                 "needs_permission": true,
+                "permission_kind": "accessibility",
+                "macos_permissions": super::permissions::permission_status().to_json(),
             })));
         }
 

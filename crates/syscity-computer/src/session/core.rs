@@ -119,6 +119,17 @@ impl ComputerSession {
         *state = SessionState::default();
     }
 
+    /// The session's current screen-mutation generation.
+    pub async fn mutation_epoch(&self) -> u64 {
+        self.state.lock().await.mutation_epoch
+    }
+
+    /// Bump the mutation generation after a potentially mutating dispatch.
+    pub(super) async fn bump_mutation_epoch(&self) {
+        let mut state = self.state.lock().await;
+        state.mutation_epoch = state.mutation_epoch.saturating_add(1);
+    }
+
     // ── Pinned notes ──────────────────────────────────────────────────────
 
     /// Remember a value under `key`, replacing any earlier value.

@@ -43,3 +43,8 @@ tempfile = "3.10"
 
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
 zip = "9"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6.2"
+objc2 = "0.6.4"
+objc2-core-foundation = { version = "0.3.2", features = ["objc2"] }

@@ -1051,6 +1051,21 @@ async fn build_tool_result(outcome: StepOutcome, action: &str) -> ToolExecutionR
             obj.insert("settle_ms".to_string(), json!(settle_ms));
         }
         obj.insert("timing".to_string(), serde_json::to_value(timing).unwrap_or_default());
+        // Preflight telemetry is also exposed at the top level so callers do
+        // not have to dig into `timing` to tell whether the screen was checked
+        // and by which backend.
+        if let Some(result) = timing.preflight_result {
+            obj.insert("preflight_result".to_string(), json!(result.as_str()));
+            if let Some(backend) = timing.preflight_backend {
+                obj.insert("preflight_backend".to_string(), json!(backend.as_str()));
+            }
+            if let Some(elapsed_ms) = timing.preflight_ms {
+                obj.insert("preflight_ms".to_string(), json!(elapsed_ms));
+            }
+            if let Some(code) = timing.preflight_code {
+                obj.insert("preflight_code".to_string(), json!(code.as_str()));
+            }
+        }
         // What the step had and what it spent. A caller that sees a slow
         // step can tell "the desktop was slow" from "the ceiling was tight".
         if let Some(budget) = budget {
@@ -1258,12 +1273,22 @@ mod tests {
         /// How long every call takes; zero except in budget tests, where the
         /// desktop has to be slower than the ceiling.
         delay: std::time::Duration,
+        /// How long only a dispatch takes, so a budget test can time out
+        /// during execute instead of during perception.
+        dispatch_delay: std::time::Duration,
     }
 
     impl MockAdapter {
         async fn pause(&self) {
             if !self.delay.is_zero() {
                 tokio::time::sleep(self.delay).await;
+            }
+        }
+
+        async fn pause_dispatch(&self) {
+            self.pause().await;
+            if !self.dispatch_delay.is_zero() {
+                tokio::time::sleep(self.dispatch_delay).await;
             }
         }
     }
@@ -1281,7 +1306,7 @@ mod tests {
         }
 
         async fn execute(&self, _action: DesktopAction) -> ComputerResult<ActionResult> {
-            self.pause().await;
+            self.pause_dispatch().await;
             Ok(ActionResult::success("done"))
         }
 
@@ -1306,13 +1331,15 @@ mod tests {
         ComputerTool::new(Some(Arc::new(MockAdapter {
             screenshot_b64: "aGVsbG8gd29ybGQ=".to_string(),
             delay: std::time::Duration::ZERO,
+            dispatch_delay: std::time::Duration::ZERO,
         })))
     }
 
     fn slow_tool(delay_ms: u64) -> ComputerTool {
         ComputerTool::new(Some(Arc::new(MockAdapter {
             screenshot_b64: "aGVsbG8gd29ybGQ=".to_string(),
-            delay: std::time::Duration::from_millis(delay_ms),
+            delay: std::time::Duration::ZERO,
+            dispatch_delay: std::time::Duration::from_millis(delay_ms),
         })))
     }
 
@@ -1335,16 +1362,18 @@ mod tests {
         assert_eq!(step_budget_for(Duration::ZERO), Duration::ZERO);
     }
 
-    /// A step that outlasts the call's timeout ends as a refusal carrying a
-    /// budget, not as the registry's opaque "tool timed out".
+    /// A step that outlasts the call's timeout during dispatch ends as an
+    /// uncertain delivery carrying its budget, not as the registry's opaque
+    /// "tool timed out" — the action may have landed, so it must not be
+    /// reported as never sent or retried automatically.
     #[tokio::test]
-    async fn a_slow_step_reports_a_budget_refusal_to_the_model() {
+    async fn a_slow_step_reports_uncertain_delivery_to_the_model() {
         let tool = slow_tool(50);
         let context = ToolContext::default().with_timeout(std::time::Duration::from_millis(20));
         let result = tool
             .execute(json!({"action": "click", "x": 10, "y": 20}), &context)
             .await
-            .expect("a budget refusal is still a tool result");
+            .expect("an uncertain dispatch is still a tool result");
 
         assert!(!result.success);
         // A failed result reaches the model through `error`, where the
@@ -1354,11 +1383,15 @@ mod tests {
             .clone()
             .unwrap_or_else(|| result.output.clone());
         assert!(
-            message.contains("budget") && message.contains("refused"),
-            "the model is told what ran out: {message}"
+            message.contains("uncertain") && message.contains("budget"),
+            "the model is told the dispatch outcome is uncertain: {message}"
         );
         let data = result.data.expect("data");
-        assert_eq!(data["effect"], json!("refused"));
+        assert_eq!(data["effect"], json!("unverifiable"));
+        assert_eq!(data["delivery"], json!("delivery_uncertain"));
+        assert_eq!(data["retry"], json!("unsafe"));
+        assert_eq!(data["uncertain"], json!(true));
+        assert_eq!(data["preflight_result"], json!("proceed"));
         let budget = data.get("budget").expect("the budget travels in data");
         assert_eq!(budget["total_ms"], 18, "20 ms less a 2 ms margin");
         assert_eq!(budget["remaining_ms"], 0);
@@ -1801,6 +1834,137 @@ mod tests {
         let tool_result = result.to_tool_result("c");
         assert!(
             tool_result.content.contains("\"effect\":\"refused\""),
+            "{}",
+            tool_result.content
+        );
+    }
+
+    #[tokio::test]
+    async fn a_tool_result_exposes_preflight_telemetry() {
+        let tool = mock_tool();
+        let result = tool
+            .execute(json!({"action": "pointer_move", "x": 10, "y": 20}), &ToolContext::default())
+            .await
+            .unwrap();
+        assert!(result.success);
+        let data = result.data.expect("data");
+        assert_eq!(data["preflight_result"], json!("proceed"));
+        assert_eq!(data["preflight_backend"], json!("default"));
+        assert!(
+            data.get("preflight_ms").and_then(Value::as_u64).is_some(),
+            "preflight_ms should be present: {data}"
+        );
+        assert!(data.get("preflight_code").is_none(), "{data}");
+        assert_eq!(data["preflight"]["result"], json!("proceed"));
+        assert_eq!(data["preflight"]["backend"], json!("default"));
+        assert_eq!(data["timing"]["preflight_result"], json!("proceed"));
+        assert_eq!(data["timing"]["preflight_backend"], json!("default"));
+    }
+
+    /// Adapter whose preflight refuses a click as occluded by a dialog.
+    struct RefusingPreflightAdapter {
+        executed: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl ComputerAdapter for RefusingPreflightAdapter {
+        async fn screenshot(&self, _region: Option<Rect>) -> ComputerResult<Screenshot> {
+            Ok(Screenshot::new(String::new(), 100, 100))
+        }
+
+        async fn read_ui_tree(&self, _app: Option<&str>) -> ComputerResult<Vec<UiElement>> {
+            Ok(Vec::new())
+        }
+
+        async fn execute(&self, _action: DesktopAction) -> ComputerResult<ActionResult> {
+            self.executed
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(ActionResult::success("done"))
+        }
+
+        async fn wait_for(
+            &self,
+            _condition: WaitCondition,
+            _timeout: std::time::Duration,
+        ) -> ComputerResult<bool> {
+            Ok(true)
+        }
+
+        async fn display_geometry(&self) -> ComputerResult<crate::computer::DisplayGeometry> {
+            Ok(crate::computer::DisplayGeometry::new(vec![crate::computer::DisplayInfo::new(
+                0, 0, 50, 50,
+            )
+            .primary()]))
+        }
+
+        async fn observation_binding(&self) -> Option<crate::computer::ObservationBinding> {
+            Some(crate::computer::ObservationBinding {
+                snapshot_id: Some(7),
+                observation_seq: 1,
+                app_pid: Some(42),
+                app_name: Some("Test".to_string()),
+                window_number: Some(99),
+                display_id: Some(1),
+                display_bounds: Some(Rect::new(0, 0, 50, 50)),
+                coordinate_space_known: true,
+                captured_at_ms: 1000,
+                backend: Some("native".to_string()),
+                display_pixel_width: Some(100),
+                display_pixel_height: Some(100),
+            })
+        }
+
+        async fn preflight(
+            &self,
+            _req: &crate::computer::PreflightRequest,
+        ) -> ComputerResult<crate::computer::PreflightVerdict> {
+            Ok(crate::computer::PreflightVerdict::Refused(
+                crate::computer::PreflightRefusal::new(
+                    "occluded",
+                    "dismiss the dialog over the target and re-observe",
+                )
+                .with_occluder(Some(crate::computer::Occluder {
+                    role: "AXWindow".to_string(),
+                    label: Some("Save".to_string()),
+                    bounds: Some(Rect::new(50, 60, 120, 80)),
+                }))
+                .with_current_app(Some("Safari".to_string())),
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_preflight_refusal_is_a_failed_tool_result_without_dispatch() {
+        let executed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let adapter = Arc::new(RefusingPreflightAdapter { executed: executed.clone() });
+        let tool = ComputerTool::new(Some(adapter));
+        let result = tool
+            .execute(json!({"action": "click", "x": 10, "y": 20}), &ToolContext::default())
+            .await
+            .unwrap();
+        assert!(!result.success);
+        assert_eq!(executed.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let error = result.error.clone().expect("error text");
+        assert!(error.contains("refused: occluded"), "{error}");
+        assert!(error.contains("dismiss the dialog"), "{error}");
+        let data = result.data.clone().expect("data");
+        assert_eq!(data["effect"], json!("refused"));
+        assert_eq!(data["preflight_result"], json!("refused"));
+        assert_eq!(data["preflight_backend"], json!("native"));
+        assert_eq!(data["preflight_code"], json!("occluded"));
+        assert!(data["preflight_ms"].as_u64().is_some(), "{data}");
+        assert_eq!(data["delivery"], json!("not_delivered"));
+        assert_eq!(data["retry"], json!("safe"));
+        assert_eq!(data["preflight"]["code"], json!("occluded"));
+        assert_eq!(data["preflight"]["backend"], json!("native"));
+        assert_eq!(data["preflight"]["current_app"], json!("Safari"));
+        assert_eq!(data["preflight"]["occluder"]["role"], json!("AXWindow"));
+        assert_eq!(data["preflight"]["occluder"]["label"], json!("Save"));
+        let tool_result = result.to_tool_result("c");
+        assert!(
+            tool_result
+                .content
+                .contains("\"preflight_code\":\"occluded\""),
             "{}",
             tool_result.content
         );

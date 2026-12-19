@@ -54,6 +54,9 @@ pub(super) struct LadderAdapter {
     /// a real desktop call is not instantaneous, and a budget test needs
     /// calls that can outlast it.
     delay: Duration,
+    /// How long only a dispatch takes. Lets a budget test reach dispatch and
+    /// time out there, rather than exhausting it during perception.
+    dispatch_delay: Duration,
     log: tokio::sync::Mutex<Vec<String>>,
 }
 
@@ -64,6 +67,7 @@ impl LadderAdapter {
             set_value_works,
             enabled: Tri::Known(true),
             delay: Duration::ZERO,
+            dispatch_delay: Duration::ZERO,
             log: tokio::sync::Mutex::new(Vec::new()),
         }
     }
@@ -74,9 +78,22 @@ impl LadderAdapter {
         self
     }
 
+    /// Make only the dispatch call take `ms` milliseconds.
+    pub(super) fn slow_dispatch(mut self, ms: u64) -> Self {
+        self.dispatch_delay = Duration::from_millis(ms);
+        self
+    }
+
     pub(super) async fn pause(&self) {
         if !self.delay.is_zero() {
             tokio::time::sleep(self.delay).await;
+        }
+    }
+
+    pub(super) async fn pause_dispatch(&self) {
+        self.pause().await;
+        if !self.dispatch_delay.is_zero() {
+            tokio::time::sleep(self.dispatch_delay).await;
         }
     }
 
@@ -139,7 +156,7 @@ impl ComputerAdapter for LadderAdapter {
         _target: &ActionTarget,
         action: crate::AxAction,
     ) -> crate::Result<ActionResult> {
-        self.pause().await;
+        self.pause_dispatch().await;
         let confirmed = || crate::ActionEvidence::new(Rung::AxAction, ActionEffect::Confirmed);
         match action {
             crate::AxAction::SetValue { value } => {
@@ -164,7 +181,7 @@ impl ComputerAdapter for LadderAdapter {
     }
 
     async fn execute(&self, action: DesktopAction) -> crate::Result<ActionResult> {
-        self.pause().await;
+        self.pause_dispatch().await;
         match action {
             DesktopAction::Click { target, .. } => {
                 self.record(format!("click:{target:?}")).await;

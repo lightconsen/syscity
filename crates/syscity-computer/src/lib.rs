@@ -101,6 +101,12 @@ pub enum ComputerError {
     BlankScreen(String),
     #[error("Accessibility permission not granted")]
     AccessibilityDenied,
+    /// A macOS privacy permission was not granted, with the pane named.
+    #[error("macOS {} permission is not granted", kind.display_name())]
+    PermissionMissing { kind: crate::MacosPermissionKind },
+    /// Screen Recording is not granted, so no pixels can be captured.
+    #[error("Screen Recording permission is not granted")]
+    ScreenRecordingDenied,
     #[error("Background input is not available: {0}")]
     BackgroundInputUnavailable(String),
     #[error("Tool execution failed: {0}")]
@@ -297,6 +303,31 @@ pub trait ComputerAdapter: Send + Sync {
             "{} has no way to deliver input to an app that is not in front",
             std::env::consts::OS
         )))
+    }
+
+    /// The observation binding of the most recent screenshot or UI-tree read.
+    ///
+    /// `None` for adapters that do not publish one; the session then treats
+    /// the adapter as unchanged and does not enforce observation epochs.
+    async fn observation_binding(&self) -> Option<ObservationBinding> {
+        None
+    }
+
+    /// Check, without dispatching, that an action planned against an
+    /// observation is still valid.
+    ///
+    /// The default proceeds, so adapters on other platforms and existing test
+    /// doubles keep their behaviour. A platform that can detect staleness,
+    /// focus changes, geometry changes or occlusion overrides this and fails
+    /// closed with a stable refusal code.
+    async fn preflight(&self, _req: &PreflightRequest) -> Result<PreflightVerdict> {
+        Ok(PreflightVerdict::Proceed)
+    }
+
+    /// Whether [`preflight`](Self::preflight) already performs the point
+    /// hit-test for a pixel rung, so the session need not query it twice.
+    fn preflight_handles_occlusion(&self) -> bool {
+        false
     }
 
     /// Geometry of the displays this adapter drives, in screen points.

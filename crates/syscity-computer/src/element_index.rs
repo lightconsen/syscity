@@ -124,7 +124,7 @@ pub fn find_by_path<'a>(roots: &'a [UiElement], path: &[usize]) -> Option<&'a Ui
 
 /// An element resolved from a snapshot, with everything an action rung needs:
 /// where it is, and how to address it again inside its application.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ResolvedElement {
     pub id: String,
     pub role: String,
@@ -189,7 +189,7 @@ impl ResolvedElement {
 }
 
 /// Where an action should be aimed, and what the caller may do about it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ActionTarget {
     /// The point to aim at, when the target has one.
     ///

@@ -48,6 +48,8 @@ mod account;
 mod core;
 mod helpers;
 mod ladder;
+mod preflight;
+pub(crate) use preflight::{action_has_side_effects, error_may_have_dispatched};
 mod read_back;
 mod scope;
 mod step;
@@ -99,6 +101,18 @@ struct SessionState {
     coordinate_space: Option<CoordinateSpace>,
     /// Where a `hover` probe left the pointer, when it is still there.
     pointer_on_probe: Option<ProbeRest>,
+    /// Monotonic generation of screen-mutating dispatches.
+    ///
+    /// Every potentially mutating dispatch bumps it after the call, whether
+    /// the call succeeded, failed or is uncertain. A preflight planned
+    /// against an observation from an older generation is refused as stale
+    /// until the adapter publishes a newer observation.
+    mutation_epoch: u64,
+    /// The last observation binding the adapter published, used to recognise
+    /// a fresh observation and remember the epoch it was recorded at.
+    last_binding: Option<crate::ObservationBinding>,
+    /// Epoch at which `last_binding` was observed.
+    observation_epoch: u64,
 }
 
 /// The control a `hover` probe left the pointer resting on.

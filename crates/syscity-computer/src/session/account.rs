@@ -219,7 +219,7 @@ pub fn score_evidence(
         (ActionEffect::Unverifiable, _) => None,
     };
 
-    crate::ActionEvidence {
+    let mut evidence = crate::ActionEvidence {
         rung,
         effect,
         delivery,
@@ -228,5 +228,20 @@ pub fn score_evidence(
         tried,
         recovery: driver.and_then(|d| d.recovery.clone()),
         occluder: driver.and_then(|d| d.occluder.clone()),
+    };
+    // An adapter that admitted the delivery outcome is uncertain is never
+    // upgraded to a confirmed delivery by a missing observation, never
+    // offered an escalation (the next rung would apply it a second time),
+    // and is never marked safe to retry.
+    if driver_delivery == crate::DeliveryDisposition::DeliveryUncertain
+        && evidence.effect != ActionEffect::Refused
+    {
+        if evidence.effect != ActionEffect::Confirmed {
+            evidence.effect = ActionEffect::Unverifiable;
+        }
+        evidence.delivery = crate::DeliveryDisposition::DeliveryUncertain;
+        evidence.retry = crate::RetryDisposition::Unsafe;
+        evidence.escalation = None;
     }
+    evidence
 }

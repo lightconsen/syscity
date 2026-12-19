@@ -10,77 +10,18 @@
 //! case this exists for, where a dialog or a notification is drawn over the
 //! element the caller named.
 //!
-//! # Verification status
+//! The Core Foundation / Accessibility interop lives in
+//! [`crate::platform_macos::ax`], which creates real `CFString` attribute
+//! names and owns every copied object. This module maps the native answer to
+//! the session's [`HitTestResult`] vocabulary.
 //!
-//! Compile-verified on every macOS build; the runtime path needs a real
-//! Accessibility grant, which a test run on CI does not have. Every failure
-//! path reports [`HitTestResult::Unknown`] rather than a guess, so a missing
-//! grant weakens the check to "not performed" instead of making it wrong.
-//!
-//! FFI surface: hand-written, following the `#![allow(unsafe_code)]`
-//! precedent set by `src/rag/sqlite_vec_store.rs` and
-//! `src/tools/win_appcontainer.rs`. The types mirrored here are the
-//! `AXUIElement` quartet documented in `AXUIElement.h`; they are
-//! stable ABI, but the crate pulls no binding for them (the workspace has no
-//! `accessibility-sys` dependency and adding one for four functions is not
-//! worth the third-party surface).
-
-#![allow(unsafe_code)]
-
-use std::ffi::{c_char, c_void, CString};
+//! Every failure path reports [`HitTestResult::Unknown`] rather than a guess,
+//! so a missing grant weakens the check to "not performed" instead of making
+//! it wrong.
 
 use crate::element_index::ActionTarget;
+use crate::platform_macos::ax;
 use crate::types::{HitTestResult, Occluder, Point, Rect};
-
-/// An `AXUIElementRef`. Opaque to everything outside Accessibility.
-type AxElementRef = *const c_void;
-
-/// The system-wide element: the entry point for a positional query.
-type AxSystemWide = AxElementRef;
-
-#[link(name = "ApplicationServices", kind = "framework")]
-extern "C" {
-    /// The system-wide accessibility element.
-    fn AXUIElementCreateSystemWide() -> AxSystemWide;
-    /// The element at a screen position, as the system's own hit test sees it.
-    fn AXUIElementCopyElementAtPosition(
-        application: AxSystemWide,
-        x: f32,
-        y: f32,
-        element: *mut AxElementRef,
-    ) -> i32;
-    /// One attribute of an element, as a `CFTypeRef`.
-    fn AXUIElementCopyAttributeValue(
-        element: AxElementRef,
-        attribute: *const c_char,
-        value: *mut *const c_void,
-    ) -> i32;
-    /// `CFString` / `CFArray` release, from Core Foundation.
-    fn CFRelease(value: *const c_void);
-    /// The process id of an application element.
-    fn AXUIElementGetPid(element: AxElementRef, pid: *mut i32) -> i32;
-    /// The process's short name, e.g. `"Safari"` for a bundle named `Safari`.
-    fn proc_name(pid: i32, buffer: *mut c_char, buffer_size: u32) -> i32;
-}
-
-#[link(name = "CoreFoundation", kind = "framework")]
-extern "C" {
-    /// Length of a `CFString`, in UTF-16 units.
-    fn CFStringGetLength(string: *const c_void) -> isize;
-    /// Copy characters out of a `CFString`.
-    fn CFStringGetCString(
-        string: *const c_void,
-        buffer: *mut c_char,
-        buffer_size: isize,
-        encoding: u32,
-    ) -> u8;
-}
-
-/// `kCFStringEncodingUTF8`.
-const CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
-
-/// `kAXErrorSuccess`.
-const AX_ERROR_SUCCESS: i32 = 0;
 
 /// One element as the hit test reported it.
 #[derive(Debug, Clone)]
@@ -140,95 +81,11 @@ impl HitElement {
 
 /// The application that would receive an event at `point`.
 ///
-/// `AXUIElementCopyElementAtPosition` answers with an element; the owning
-/// application is one attribute away (`AXParent` until the application
-/// element, which is what publishes `AXTitle` as the app's name). Walking up
-/// natively keeps this on the same side of the permission fence as
-/// [`element_at`]: both need the Accessibility grant, and neither needs a
-/// second tool round trip.
-///
 /// `None` covers every failure — no grant, a point outside every window, a
 /// pid the system would not translate — for the same reason [`element_at`]
 /// reports `None`: an unanswered query is not an answer.
 pub fn application_at(point: Point) -> Option<String> {
-    // SAFETY: `element_at_point` hands back an owned element (Copy
-    // convention), which this function releases on every path; the parent
-    // walk does the same for each step.
-    unsafe {
-        let element = element_at_point(point)?;
-        let mut current: AxElementRef = element;
-        // A window is nested under the application element, and a tree is not
-        // deeper than the screen's own hierarchy, so a small bound is plenty:
-        // a cycle here would be a malformed tree, and looping forever on it
-        // would hang a step.
-        for _ in 0..16 {
-            let Some(parent) = copy_attribute(current, "AXParent") else {
-                CFRelease(current);
-                return None;
-            };
-            CFRelease(current);
-            current = parent as AxElementRef;
-            // The application element is the one whose own role says so, not
-            // the one with no parent: an element that only *looks* rootward
-            // must not be reported as the app.
-            if attribute_string(current, "AXRole").as_deref() == Some("AXApplication") {
-                let name = attribute_string(current, "AXTitle")
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| pid_name(current));
-                CFRelease(current);
-                return name;
-            }
-        }
-        CFRelease(current);
-        None
-    }
-}
-
-/// Fall back to the process name for an application element with no
-/// `AXTitle`.
-///
-/// Some apps publish no title on their own element, and the tree read names
-/// them by process name; using the same fallback here keeps the two sides
-/// agreeing on what the app is called.
-///
-/// # Safety
-///
-/// `element` must be a live `AXUIElementRef` that the caller owns.
-unsafe fn pid_name(element: AxElementRef) -> Option<String> {
-    let mut pid: i32 = 0;
-    let status = AXUIElementGetPid(element, &mut pid);
-    if status != AX_ERROR_SUCCESS || pid <= 0 {
-        return None;
-    }
-    let mut buffer = [0 as c_char; 256];
-    let written = proc_name(pid, buffer.as_mut_ptr(), buffer.len() as u32);
-    if written <= 0 {
-        return None;
-    }
-    let bytes: Vec<u8> = buffer
-        .iter()
-        .take_while(|b| **b != 0)
-        .map(|b| *b as u8)
-        .collect();
-    let name = String::from_utf8(bytes).ok()?.trim().to_string();
-    (!name.is_empty()).then_some(name)
-}
-
-/// The element at `point`, unreleased — the caller owns it.
-///
-/// # Safety
-///
-/// The returned element must be released with `CFRelease`.
-unsafe fn element_at_point(point: Point) -> Option<AxElementRef> {
-    let system = AXUIElementCreateSystemWide();
-    if system.is_null() {
-        return None;
-    }
-    let mut element: AxElementRef = std::ptr::null();
-    let status =
-        AXUIElementCopyElementAtPosition(system, point.x as f32, point.y as f32, &mut element);
-    CFRelease(system);
-    (status == AX_ERROR_SUCCESS && !element.is_null()).then_some(element)
+    ax::application_at_position(point).ok().flatten()
 }
 
 /// The element at `point`, or `None` when the system could not say.
@@ -239,38 +96,15 @@ unsafe fn element_at_point(point: Point) -> Option<AxElementRef> {
 /// did not happen", and the caller must treat that as unknown rather than as
 /// clearance.
 pub fn element_at(point: Point) -> Option<HitElement> {
-    // SAFETY: the four calls below are the documented `AXUIElement` API with
-    // out-parameters this function owns. Every non-success result leaves the
-    // out-parameter untouched (`AXUIElementCopyElementAtPosition` and
-    // `AXUIElementCopyAttributeValue` follow the CF "Copy" convention and
-    // only write on success), so nothing is dereferenced uninitialised.
-    unsafe {
-        let system = AXUIElementCreateSystemWide();
-        if system.is_null() {
-            return None;
-        }
-        let mut element: AxElementRef = std::ptr::null();
-        let status =
-            AXUIElementCopyElementAtPosition(system, point.x as f32, point.y as f32, &mut element);
-        CFRelease(system);
-        if status != AX_ERROR_SUCCESS || element.is_null() {
-            return None;
-        }
-
-        let role = attribute_string(element, "AXRole").unwrap_or_default();
-        let label = attribute_string(element, "AXTitle")
-            .filter(|s| !s.is_empty())
-            .or_else(|| attribute_string(element, "AXDescription").filter(|s| !s.is_empty()));
-        let bounds = attribute_rect(element);
-        CFRelease(element);
-
-        if role.is_empty() {
-            // An element the system would not describe is one this check
-            // cannot reason about.
-            return None;
-        }
-        Some(HitElement { role, label, bounds })
+    let info = ax::element_at_position(point).ok().flatten()?;
+    if info.role.is_empty() {
+        return None;
     }
+    Some(HitElement {
+        role: info.role,
+        label: info.label,
+        bounds: info.bounds,
+    })
 }
 
 /// Ask the system what would receive an event at `point`, and turn that into
@@ -295,128 +129,6 @@ pub fn check(point: Point, target: Option<&ActionTarget>) -> HitTestResult {
     } else {
         HitTestResult::InterceptedBy(hit.to_occluder())
     }
-}
-
-/// Read one string attribute.
-///
-/// # Safety
-///
-/// `element` must be a live `AXUIElementRef` that the caller owns; the
-/// returned string is copied out before the value is released.
-unsafe fn attribute_string(element: AxElementRef, name: &str) -> Option<String> {
-    let value = copy_attribute(element, name)?;
-    let text = cf_string_to_utf8(value);
-    CFRelease(value);
-    text
-}
-
-/// Read `AXPosition` and `AXSize` together; both are needed for a rectangle.
-///
-/// # Safety
-///
-/// As [`attribute_string`].
-unsafe fn attribute_rect(element: AxElementRef) -> Option<Rect> {
-    let position = copy_attribute(element, "AXPosition")?;
-    let size = copy_attribute(element, "AXSize")?;
-    let origin = point_from_ax_value(position);
-    let extent = size_from_ax_value(size);
-    CFRelease(position);
-    CFRelease(size);
-    match (origin, extent) {
-        (Some((x, y)), Some((w, h))) => Some(Rect::new(
-            x as i32,
-            y as i32,
-            w.max(0.0).round() as u32,
-            h.max(0.0).round() as u32,
-        )),
-        _ => None,
-    }
-}
-
-/// Copy one attribute, or `None` when it is missing or not a value.
-///
-/// # Safety
-///
-/// As [`attribute_string`].
-unsafe fn copy_attribute(element: AxElementRef, name: &str) -> Option<*const c_void> {
-    let name = CString::new(name).ok()?;
-    let mut value: *const c_void = std::ptr::null();
-    let status = AXUIElementCopyAttributeValue(element, name.as_ptr(), &mut value);
-    if status != AX_ERROR_SUCCESS || value.is_null() {
-        return None;
-    }
-    Some(value)
-}
-
-/// A `CFString` as Rust text, or `None` when it is not one.
-///
-/// # Safety
-///
-/// `value` must be a live Core Foundation object.
-unsafe fn cf_string_to_utf8(value: *const c_void) -> Option<String> {
-    // A bundle-like object has no character content; asking one for its
-    // length is not meaningful, and a zero length is the cheap guard.
-    let length = CFStringGetLength(value);
-    if length <= 0 {
-        return None;
-    }
-    // The encoding is UTF-8, so the byte buffer is bounded by the UTF-16
-    // length × 4 plus the terminator; `CFStringGetCString` refuses to
-    // overflow it and reports failure instead.
-    let capacity = (length as usize).saturating_mul(4).saturating_add(1);
-    let mut buffer = vec![0u8; capacity];
-    let wrote = CFStringGetCString(
-        value,
-        buffer.as_mut_ptr() as *mut c_char,
-        buffer.len() as isize,
-        CF_STRING_ENCODING_UTF8,
-    );
-    if wrote == 0 {
-        return None;
-    }
-    let end = buffer.iter().position(|b| *b == 0).unwrap_or(buffer.len());
-    String::from_utf8(buffer[..end].to_vec()).ok()
-}
-
-/// `AXValue` holding a `CGPoint`: type 1.
-const AX_VALUE_CG_POINT: u32 = 1;
-/// `AXValue` holding a `CGSize`: type 2.
-const AX_VALUE_CG_SIZE: u32 = 2;
-
-/// Read the numeric payload of an `AXValue`.
-///
-/// # Safety
-///
-/// `value` must be a live `AXValue` object of the requested type.
-unsafe fn ax_value_payload(value: *const c_void, kind: u32) -> Option<(f64, f64)> {
-    // `AXValueGetValue` is not exported by Core Foundation alone; it lives in
-    // the same ApplicationServices framework as the AXUIElement calls.
-    #[link(name = "ApplicationServices", kind = "framework")]
-    extern "C" {
-        fn AXValueGetValue(value: *const c_void, kind: u32, out: *mut c_void) -> u8;
-    }
-    #[repr(C)]
-    struct Pair {
-        a: f64,
-        b: f64,
-    }
-    let mut out = Pair { a: 0.0, b: 0.0 };
-    let ok = AXValueGetValue(value, kind, &mut out as *mut Pair as *mut c_void);
-    (ok != 0).then_some((out.a, out.b))
-}
-
-/// # Safety
-///
-/// `value` must be a live `AXValue` holding a `CGPoint`.
-unsafe fn point_from_ax_value(value: *const c_void) -> Option<(f64, f64)> {
-    ax_value_payload(value, AX_VALUE_CG_POINT)
-}
-
-/// # Safety
-///
-/// `value` must be a live `AXValue` holding a `CGSize`.
-unsafe fn size_from_ax_value(value: *const c_void) -> Option<(f64, f64)> {
-    ax_value_payload(value, AX_VALUE_CG_SIZE)
 }
 
 #[cfg(test)]

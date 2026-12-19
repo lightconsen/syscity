@@ -5035,7 +5035,9 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2a180dd8642fa45cdb7dd721cd4c11b1cadd4929ce112ebd8b9f5803cc79d536"
 dependencies = [
  "bitflags 2.13.0",
+ "block2",
  "dispatch2",
+ "libc",
  "objc2",
 ]
 
@@ -8466,11 +8468,14 @@ dependencies = [
  "async-trait",
  "axum",
  "base64 0.23.1",
+ "block2",
  "chrono",
  "dirs 7.0.0",
  "hex",
  "image",
  "ndarray",
+ "objc2",
+ "objc2-core-foundation",
  "ort",
  "rand 0.10.5",
  "regex",

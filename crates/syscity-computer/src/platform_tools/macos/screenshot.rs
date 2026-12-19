@@ -1,16 +1,16 @@
-//! macOS screenshot tool using `screencapture`.
+//! macOS screenshot tool using ScreenCaptureKit with `screencapture` fallback.
 
 use async_trait::async_trait;
 use base64::Engine;
 use serde_json::Value;
-use tokio::process::Command;
-use tokio::time::{timeout, Duration};
 use tracing::{info, warn};
 
+use crate::platform_macos::capture::{capture, CaptureFormat, CaptureRequest};
+use crate::platform_macos::permissions;
 use crate::platform_tools::{create_schema, Tool, ToolContext, ToolExecutionResult};
-use crate::screenshot_encoder::maybe_encode_screenshot;
 
-/// Take screenshots on macOS using the built-in `screencapture` utility.
+/// Take screenshots on macOS, preferring ScreenCaptureKit and falling back to
+/// `screencapture` only when the native path is unavailable.
 #[derive(Debug)]
 pub struct ScreenshotTool;
 
@@ -41,6 +41,7 @@ impl ScreenshotTool {
     /// *join* rather than its two halves. Testing the parser and the flag
     /// builder separately would have passed while `execute` ignored the region
     /// entirely, which is exactly the defect this replaces.
+    #[cfg(test)]
     fn invocation_arguments(args: &Value, destination: &std::path::Path) -> Vec<String> {
         let region = Self::region_argument(args);
         let display = args
@@ -54,6 +55,7 @@ impl ScreenshotTool {
         Self::capture_arguments_with_display(region.as_deref(), display.as_deref(), destination)
     }
 
+    #[cfg(test)]
     fn capture_arguments_with_display(
         region: Option<&str>,
         display: Option<&str>,
@@ -82,8 +84,62 @@ impl ScreenshotTool {
     /// The shape rules live in [`crate::platform_common::screenshot_region`],
     /// shared with the other platforms' tools, so a region cannot mean one thing
     /// to the macOS tool and another to the x11 one.
+    #[cfg(test)]
     fn region_argument(args: &Value) -> Option<String> {
         crate::platform_common::screenshot_region_commas(args)
+    }
+
+    /// Parse the tool's structured `region` into a capture rectangle.
+    ///
+    /// A supplied but malformed region is an error: silently capturing the
+    /// whole screen would hand a caller a full-screen image it will map as a
+    /// close-up. An absent or null region means the whole display.
+    fn capture_region(args: &Value) -> Result<Option<crate::types::Rect>, String> {
+        match args.get("region") {
+            None | Some(Value::Null) => Ok(None),
+            Some(_) => {
+                let (x, y, width, height) = crate::platform_common::screenshot_region(args)
+                    .ok_or_else(|| {
+                        "`region` must be {x, y, width, height} with positive width and \
+                         height (or \"x,y,width,height\")"
+                            .to_string()
+                    })?;
+                let x = i32::try_from(x).map_err(|_| format!("region x {x} is out of range"))?;
+                let y = i32::try_from(y).map_err(|_| format!("region y {y} is out of range"))?;
+                let width = u32::try_from(width)
+                    .map_err(|_| format!("region width {width} is out of range"))?;
+                let height = u32::try_from(height)
+                    .map_err(|_| format!("region height {height} is out of range"))?;
+                Ok(Some(crate::types::Rect::new(x, y, width, height)))
+            }
+        }
+    }
+
+    /// Parse the tool's optional display number (1-based, 1 = main display).
+    fn capture_display(args: &Value) -> Result<Option<u32>, String> {
+        let Some(value) = args.get("display").filter(|v| !v.is_null()) else {
+            return Ok(None);
+        };
+        let parsed = match value {
+            Value::Number(number) => number
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| "`display` must be a positive integer".to_string())?,
+            Value::String(text) => {
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
+                    return Ok(None);
+                }
+                trimmed
+                    .parse::<u32>()
+                    .map_err(|_| format!("`display` must be a positive integer, got {text:?}"))?
+            }
+            other => return Err(format!("`display` must be a positive integer, got {other}")),
+        };
+        if parsed == 0 {
+            return Err("`display` numbers start at 1 (the main display)".to_string());
+        }
+        Ok(Some(parsed))
     }
 }
 
@@ -94,8 +150,9 @@ impl Tool for ScreenshotTool {
     }
 
     fn description(&self) -> &str {
-        "Take a screenshot on macOS using `screencapture`. Returns a base64-encoded PNG image. Use \
-         when you need to visually verify the current screen state."
+        "Take a screenshot on macOS using ScreenCaptureKit (with a `screencapture` fallback). \
+         Returns a base64-encoded PNG image. Use when you need to visually verify the current \
+         screen state."
     }
 
     fn capabilities(&self) -> crate::platform_tools::ToolCapabilities {
@@ -114,9 +171,10 @@ impl Tool for ScreenshotTool {
                 "region": {
                     "type": "object",
                     "description": "Optional region to capture, as {\"x\", \"y\", \"width\", \
-                                    \"height\"} in screen points. The capture is cropped by \
-                                    `screencapture -R`, so the pixels are the screen's own \
-                                    resolution rather than a zoom of the full screen.",
+                                    \"height\"} in screen points. The capture is cropped on the \
+                                    display (or by `screencapture -R` on the legacy path), so \
+                                    the pixels are the screen's own resolution rather than a \
+                                    zoom of the full screen.",
                     "properties": {
                         "x": { "type": "integer" },
                         "y": { "type": "integer" },
@@ -146,6 +204,14 @@ impl Tool for ScreenshotTool {
                     .to_string(),
             ));
         }
+        let region = match Self::capture_region(&args) {
+            Ok(region) => region,
+            Err(message) => return Ok(ToolExecutionResult::error(message)),
+        };
+        let display_number = match Self::capture_display(&args) {
+            Ok(display_number) => display_number,
+            Err(message) => return Ok(ToolExecutionResult::error(message)),
+        };
         let _t0 = std::time::Instant::now();
 
         // ── Determine output path ───────────────────────────────────────
@@ -163,109 +229,109 @@ impl Tool for ScreenshotTool {
         let final_path =
             screenshot_dir.join(format!("screenshot_{}.png", crate::paths::ms_timestamp()));
 
-        // Use a random suffix for the temp staging path to avoid collisions
-        // when two calls happen in the same millisecond (e.g., parallel tests).
-        let suffix: u16 = uuid::Uuid::new_v4().as_u128() as u16;
-        let temp_path = std::env::temp_dir().join(format!(
-            "screenshot_{}_{}.tmp",
-            crate::paths::ms_timestamp(),
-            suffix,
-        ));
+        info!(
+            display_number = ?display_number,
+            capture_region = ?region,
+            "Taking screenshot via macOS capture service"
+        );
 
-        info!("Taking screenshot: {} (final: {})", temp_path.display(), final_path.display());
-
-        let command_args = Self::invocation_arguments(&args, &temp_path);
-        let mut command = Command::new("screencapture");
-        command.args(&command_args);
-
-        let result = timeout(Duration::from_secs(15), command.output()).await;
-
-        match result {
-            Ok(Ok(output)) if output.status.success() => {
-                info!("screencapture done in {:?}", _t0.elapsed());
-
-                // Compress the screenshot using the cross-platform ScreenshotEncoder.
-                let encoded_path = maybe_encode_screenshot(&temp_path).await;
-                let format = if encoded_path
-                    .extension()
-                    .map(|e| e == "jpg" || e == "jpeg")
-                    .unwrap_or(false)
-                {
-                    "jpeg"
-                } else {
-                    "png"
-                };
-
-                // Move/copy the encoded file to the final path in workspace.
-                if encoded_path.as_os_str() != final_path.as_os_str() {
-                    if let Err(e) = tokio::fs::copy(&encoded_path, &final_path).await {
-                        warn!("Failed to copy screenshot to workspace: {}", e);
-                        // fall through — still have the encoded file
+        let frame = match capture(CaptureRequest {
+            display: display_number,
+            region,
+            include_cursor: true,
+            format: CaptureFormat::Png,
+        })
+        .await
+        {
+            Ok(frame) => frame,
+            Err(error) => {
+                warn!(error = %error, "macOS screenshot capture failed");
+                let mut data = serde_json::json!({
+                    "macos_permissions": permissions::permission_status(),
+                });
+                if let Some(map) = data.as_object_mut() {
+                    match &error {
+                        crate::ComputerError::PermissionMissing { kind } => {
+                            map.insert(
+                                "permission_kind".to_string(),
+                                serde_json::json!(kind.as_str()),
+                            );
+                            map.insert("needs_permission".to_string(), serde_json::json!(true));
+                        }
+                        crate::ComputerError::ScreenRecordingDenied => {
+                            map.insert(
+                                "permission_kind".to_string(),
+                                serde_json::json!("screen_recording"),
+                            );
+                            map.insert("needs_permission".to_string(), serde_json::json!(true));
+                        }
+                        crate::ComputerError::Timeout => {
+                            map.insert("timeout".to_string(), serde_json::json!(true));
+                        }
+                        crate::ComputerError::BlankScreen(_) => {
+                            map.insert("blank_screen".to_string(), serde_json::json!(true));
+                        }
+                        _ => {}
                     }
                 }
-
-                let bytes = tokio::fs::read(&encoded_path).await.map_err(|e| {
-                    crate::platform_tools::context_error(
-                        format!("Failed to read screenshot: {}", encoded_path.display()),
-                        e,
-                    )
-                })?;
-
-                // Extract dimensions from image header.
-                let (width, height) = Self::image_dimensions(&bytes);
-
-                // Clean up temp file(s)
-                if let Err(e) = tokio::fs::remove_file(&temp_path).await {
-                    tracing::warn!("Failed to cleanup temp file '{}': {}", temp_path.display(), e);
-                }
-                if encoded_path != temp_path {
-                    if let Err(e) = tokio::fs::remove_file(&encoded_path).await {
-                        tracing::warn!(
-                            "Failed to cleanup temp file '{}': {}",
-                            encoded_path.display(),
-                            e
-                        );
-                    }
-                }
-
-                let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-                let data_url = format!("data:image/{};base64,{}", format, b64);
-
-                info!(
-                    "Screenshot tool: read+encode done in {:?}, final width={} height={} size={}",
-                    _t0.elapsed(),
-                    width,
-                    height,
-                    bytes.len()
-                );
-
-                Ok(ToolExecutionResult::success(format!(
-                    "Screenshot captured ({}x{}, {} bytes, file: {})",
-                    width,
-                    height,
-                    bytes.len(),
-                    final_path.display(),
-                ))
-                .with_data(serde_json::json!({
-                    "image_base64": b64,
-                    "data_url": data_url,
-                    "file_path": final_path.to_string_lossy().to_string(),
-                    "width": width,
-                    "height": height,
-                    "format": format,
-                    "size": bytes.len()
-                })))
+                return Ok(ToolExecutionResult::error(error.to_string()).with_data(data));
             }
-            Ok(Ok(output)) => {
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                warn!("screencapture failed: {}", stderr);
-                Ok(ToolExecutionResult::error(format!("screencapture failed: {}", stderr)))
-            }
-            Ok(Err(e)) => {
-                Ok(ToolExecutionResult::error(format!("Failed to run screencapture: {}", e)))
-            }
-            Err(_) => Ok(ToolExecutionResult::error("screencapture timed out".to_string())),
+        };
+
+        // Keep the full-resolution frame: no sips/ImageMagick pass that would
+        // resize it or add a child process. The geometry returned here is the
+        // pixels the caller can map back through `scale`.
+        tokio::fs::write(&final_path, &frame.bytes)
+            .await
+            .map_err(|e| {
+                crate::platform_tools::context_error(
+                    format!("Failed to write screenshot: {}", final_path.display()),
+                    e,
+                )
+            })?;
+
+        let (width, height) = Self::image_dimensions(&frame.bytes);
+        if width == 0 || height == 0 {
+            return Ok(ToolExecutionResult::error(
+                "capture produced bytes with unrecognized image dimensions".to_string(),
+            ));
         }
+        let format = frame.format.as_str();
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&frame.bytes);
+        let data_url = format!("data:{};base64,{}", frame.format.mime_type(), b64);
+
+        info!(
+            backend = frame.backend.as_str(),
+            duration_ms = frame.duration_ms,
+            elapsed_ms = _t0.elapsed().as_millis() as u64,
+            width,
+            height,
+            size = frame.bytes.len(),
+            "Screenshot tool completed"
+        );
+
+        Ok(ToolExecutionResult::success(format!(
+            "Screenshot captured ({}x{}, {} bytes, file: {})",
+            width,
+            height,
+            frame.bytes.len(),
+            final_path.display(),
+        ))
+        .with_data(serde_json::json!({
+            "image_base64": b64,
+            "data_url": data_url,
+            "file_path": final_path.to_string_lossy().to_string(),
+            "width": width,
+            "height": height,
+            "format": format,
+            "size": frame.bytes.len(),
+            "backend": frame.backend.as_str(),
+            "display_id": frame.display_id,
+            "display_bounds": frame.display_bounds,
+            "scale": frame.scale,
+            "duration_ms": frame.duration_ms,
+            "macos_permissions": permissions::permission_status()
+        })))
     }
 
     fn is_available(&self, _context: &ToolContext) -> bool {
@@ -290,6 +356,15 @@ mod tests {
 
     #[tokio::test]
     async fn test_screenshot_timing_direct() {
+        let status = permissions::permission_status();
+        if !status.screen_recording {
+            eprintln!(
+                "[LIVE SKIP] test_screenshot_timing_direct skipped: Screen Recording is not \
+                 granted (status={status:?}). Grant it in System Settings → Privacy & Security → \
+                 Screen Recording for the terminal/host running tests, restart it, and re-run."
+            );
+            return;
+        }
         let tool = ScreenshotTool::new();
         let ctx = ToolContext::default();
 
@@ -299,6 +374,7 @@ mod tests {
         eprintln!("[TIMING_TEST] ScreenshotTool::execute() took {:?}", elapsed);
         assert!(result.is_ok(), "screenshot should succeed: {:?}", result.err());
         let r = result.unwrap();
+        assert!(r.success, "screenshot tool failed: {:?}", r.error);
         let keys: Vec<String> = r
             .data
             .as_ref()
@@ -306,6 +382,19 @@ mod tests {
             .map(|m| m.keys().cloned().collect())
             .unwrap_or_default();
         eprintln!("[TIMING_TEST] screenshot result data keys: {:?}", keys);
+        for expected in [
+            "image_base64",
+            "data_url",
+            "file_path",
+            "width",
+            "height",
+            "format",
+            "size",
+            "backend",
+            "macos_permissions",
+        ] {
+            assert!(keys.iter().any(|k| k == expected), "missing result key {expected}: {keys:?}");
+        }
         if let Some(b64) = r
             .data
             .as_ref()
@@ -314,6 +403,41 @@ mod tests {
         {
             eprintln!("[TIMING_TEST] base64 length: {} chars", b64.len());
         }
+    }
+
+    #[test]
+    fn malformed_or_zero_region_is_refused() {
+        assert_eq!(ScreenshotTool::capture_region(&serde_json::json!({})), Ok(None));
+        assert_eq!(ScreenshotTool::capture_region(&serde_json::json!({"region": null})), Ok(None));
+        let region = ScreenshotTool::capture_region(&serde_json::json!({
+            "region": { "x": 10, "y": 20, "width": 30, "height": 40 }
+        }))
+        .expect("valid region");
+        assert_eq!(region, Some(crate::types::Rect::new(10, 20, 30, 40)));
+        for bad in [
+            serde_json::json!({"region": "0,0,0,10"}),
+            serde_json::json!({"region": {"x": 0, "y": 0, "width": 10}}),
+            serde_json::json!({"region": {"x": 0, "y": 0, "width": 0, "height": 10}}),
+        ] {
+            assert!(ScreenshotTool::capture_region(&bad).is_err(), "must refuse {bad}");
+        }
+    }
+
+    #[test]
+    fn display_numbers_parse_and_reject_zero() {
+        assert_eq!(ScreenshotTool::capture_display(&serde_json::json!({})), Ok(None));
+        assert_eq!(
+            ScreenshotTool::capture_display(&serde_json::json!({"display": 1})),
+            Ok(Some(1))
+        );
+        assert_eq!(
+            ScreenshotTool::capture_display(&serde_json::json!({"display": "2"})),
+            Ok(Some(2))
+        );
+        assert_eq!(ScreenshotTool::capture_display(&serde_json::json!({"display": " "})), Ok(None));
+        assert!(ScreenshotTool::capture_display(&serde_json::json!({"display": 0})).is_err());
+        assert!(ScreenshotTool::capture_display(&serde_json::json!({"display": -1})).is_err());
+        assert!(ScreenshotTool::capture_display(&serde_json::json!({"display": "main"})).is_err());
     }
 
     /// The adapter's structured region becomes `screencapture -R`'s argument.

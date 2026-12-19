@@ -193,7 +193,11 @@ impl ComputerErrorCode {
             E::TreeIncomplete { .. } => (Self::TreeIncomplete, None),
             E::AmbiguousTarget(_) => (Self::AmbiguousTarget, None),
             E::BackgroundInputUnavailable(_) => (Self::PolicyDenied, None),
-            E::AccessibilityDenied => (Self::PermissionDenied, None),
+            E::AccessibilityDenied | E::ScreenRecordingDenied => (Self::PermissionDenied, None),
+            E::PermissionMissing { kind } => (
+                Self::PermissionDenied,
+                Some(serde_json::json!({ "permission_kind": kind.as_str() })),
+            ),
             E::UnsupportedPlatform(_) | E::NoDisplay | E::NotInitialized => {
                 (Self::PlatformNotSupported, None)
             }

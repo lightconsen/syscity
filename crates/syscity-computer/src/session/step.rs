@@ -364,7 +364,7 @@ impl ComputerSession {
             // first. Only a positive "something else is there" refuses; an
             // unanswered hit test is not clearance, but it is not a refusal
             // either, and must not block an action nobody could check.
-            if rung == Rung::Pixel {
+            if rung == Rung::Pixel && !self.adapter.preflight_handles_occlusion() {
                 let occlusion =
                     match crate::budget::within(
                         &budget,
@@ -563,12 +563,154 @@ impl ComputerSession {
             }
             safety_ms = Some(safety_start.elapsed().as_millis() as u64);
 
+            // Preflight: check, without dispatching, that the observation the
+            // action was planned against still holds. A refusal never reaches
+            // dispatch, and a proceed is the only path to `dispatch`.
+            let check = self.check_preflight(&action, rung, &budget).await;
+            if let Some(refusal) = check.refused().cloned() {
+                let evidence = Self::preflight_refusal_evidence(rung, &refusal, &tried);
+                let result = Self::preflight_refusal_result(&check, &refusal, &evidence);
+                let (rolled_back, reflection) = self
+                    .account(
+                        &action,
+                        &result,
+                        StepVerification::Unverifiable,
+                        ActionEffect::Refused,
+                    )
+                    .await;
+                // A refusal is not a verification failure, so it never moves
+                // the rollback counter — but it is a step the model should
+                // see reflected on, so its root cause is recorded too.
+                let reflection = reflection.or_else(|| {
+                    Some(self.reflection.analyze_failure(
+                        &VerificationCriteria::Success,
+                        &action,
+                        &result,
+                        0,
+                    ))
+                });
+                let mut timing = StepTiming {
+                    perceive_ms,
+                    safety_ms,
+                    dispatch_ms: None,
+                    event_driven_settle: false,
+                    ..Default::default()
+                };
+                check.fill_timing(&mut timing);
+                return Ok(StepOutcome {
+                    action,
+                    result,
+                    verification: StepVerification::Unverifiable,
+                    evidence: Some(evidence),
+                    state_after: None,
+                    screenshot_before: None,
+                    diff: None,
+                    sensitive_before: sensitive_before.clone(),
+                    sensitive_after: self.sensitive_findings().await,
+                    sensitive_target,
+                    reflection,
+                    snapshots_taken,
+                    rolled_back,
+                    settle_ms: None,
+                    budget: Some(budget.summary()),
+                    timing,
+                });
+            }
+            let preflight_check = Some(check);
+
+            // Perception and preflight can spend the last of the budget. A
+            // dispatch started with none left is cancelled before it reaches
+            // the adapter — that is a refusal, not an uncertain delivery.
+            if budget.is_exhausted() {
+                last_error = Some(ComputerError::BudgetExhausted(format!(
+                    "the step spent its {} ms before rung {rung:?} could dispatch",
+                    budget.total().map(|t| t.as_millis()).unwrap_or_default()
+                )));
+                break;
+            }
+
             let dispatch_start = std::time::Instant::now();
             let dispatch_result = self.dispatch(&action, rung, &budget).await;
             dispatch_ms = Some(dispatch_start.elapsed().as_millis() as u64);
             let result = match dispatch_result {
-                Ok(result) => result,
+                Ok(result) => {
+                    // Every screen-mutating dispatch advances the generation,
+                    // whether the adapter reported success or not: it may
+                    // have changed the screen, so observations taken before
+                    // it are no longer a safe basis for another action.
+                    // Pointer gestures count too: they can open tooltips.
+                    if super::preflight::action_needs_fresh_observation(&action) {
+                        self.bump_mutation_epoch().await;
+                    }
+                    result
+                }
                 Err(e) => {
+                    // A dispatch that may have reached the system and timed out
+                    // (or failed without saying it never ran) is uncertain, not
+                    // a rung that did not run: retrying or escalating it can
+                    // double the effect. Report it honestly and stop.
+                    if action_has_side_effects(&action) && error_may_have_dispatched(&e) {
+                        if super::preflight::action_needs_fresh_observation(&action) {
+                            self.bump_mutation_epoch().await;
+                        }
+                        tracing::warn!("rung {:?} outcome is uncertain: {}", rung, e);
+                        let msg = e.to_string();
+                        let recovery = format!(
+                            "the action's delivery outcome is uncertain ({msg}); it may have \
+                             taken effect — re-observe the screen before acting again, and do \
+                             not retry automatically"
+                        );
+                        let mut evidence =
+                            crate::ActionEvidence::new(rung, ActionEffect::Unverifiable)
+                                .with_delivery(crate::DeliveryDisposition::DeliveryUncertain)
+                                .with_retry(crate::RetryDisposition::Unsafe)
+                                .with_recovery(recovery.clone())
+                                .with_tried(tried.clone());
+                        evidence.escalation = None;
+                        let mut data = serde_json::json!({ "uncertain": true });
+                        if let Some(check) = preflight_check.as_ref() {
+                            data["preflight"] = check.data_json();
+                        }
+                        let result = ActionResult::error(format!("uncertain: {msg} — {recovery}"))
+                            .with_data(data)
+                            .with_evidence(evidence.clone());
+                        let (rolled_back, reflection) = self
+                            .account(
+                                &action,
+                                &result,
+                                StepVerification::Unverifiable,
+                                ActionEffect::Unverifiable,
+                            )
+                            .await;
+                        let mut timing = StepTiming {
+                            perceive_ms,
+                            safety_ms,
+                            dispatch_ms,
+                            event_driven_settle: false,
+                            ..Default::default()
+                        };
+                        if let Some(check) = preflight_check.as_ref() {
+                            check.fill_timing(&mut timing);
+                        }
+                        return Ok(StepOutcome {
+                            action,
+                            result,
+                            verification: StepVerification::Unverifiable,
+                            evidence: Some(evidence),
+                            state_after: None,
+                            screenshot_before: None,
+                            diff: None,
+                            sensitive_before,
+                            sensitive_after: self.sensitive_findings().await,
+                            sensitive_target,
+                            reflection,
+                            snapshots_taken,
+                            rolled_back,
+                            settle_ms: None,
+                            budget: Some(budget.summary()),
+                            timing,
+                        });
+                    }
                     // A rung that could not run is not a failed action: the
                     // next rung is exactly the answer.
                     tracing::info!("rung {:?} unavailable: {}", rung, e);
@@ -591,6 +733,13 @@ impl ComputerSession {
                 }
             };
             let mut result = result;
+            if let Some(check) = preflight_check.as_ref() {
+                let data = result.data.get_or_insert_with(|| serde_json::json!({}));
+                if let Some(obj) = data.as_object_mut() {
+                    obj.entry("preflight".to_string())
+                        .or_insert_with(|| check.data_json());
+                }
+            }
             if let Err(e) = crate::budget::within(
                 &budget,
                 "recording the result's coordinate space",
@@ -642,6 +791,37 @@ impl ComputerSession {
             let settle_ms = state_after
                 .is_some()
                 .then(|| settle_start.elapsed().as_millis() as u64);
+
+            // A successor observation must still describe the same display
+            // and app/window context. If the action or a racing window
+            // change replaced the context, say so rather than treating the
+            // frame as a continuation of the old context.
+            if watch_screen {
+                if let Some(before) = preflight_check.as_ref().and_then(|c| c.binding.as_ref()) {
+                    if let Some(after) = self.adapter.observation_binding().await {
+                        if observation_context_changed(before, &after) {
+                            tracing::warn!(
+                                "successor observation context changed (before pid={:?} \
+                                 window={:?} display={:?}; after pid={:?} window={:?} \
+                                 display={:?})",
+                                before.app_pid,
+                                before.window_number,
+                                before.display_id,
+                                after.app_pid,
+                                after.window_number,
+                                after.display_id,
+                            );
+                            let data = result.data.get_or_insert_with(|| serde_json::json!({}));
+                            if let Some(obj) = data.as_object_mut() {
+                                obj.insert(
+                                    "successor_context_changed".to_string(),
+                                    serde_json::json!(true),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
 
             // An unobserved action has nothing to verify against: no
             // baseline, no frame after, no tree. Saying `Unverifiable` is the
@@ -698,6 +878,16 @@ impl ComputerSession {
                 .account(&action, &result, verification, evidence.effect)
                 .await;
 
+            let mut timing = StepTiming {
+                perceive_ms,
+                safety_ms,
+                dispatch_ms,
+                event_driven_settle,
+                ..Default::default()
+            };
+            if let Some(check) = preflight_check.as_ref() {
+                check.fill_timing(&mut timing);
+            }
             return Ok(StepOutcome {
                 action,
                 result,
@@ -716,12 +906,7 @@ impl ComputerSession {
                 rolled_back,
                 settle_ms,
                 budget: Some(budget.summary()),
-                timing: StepTiming {
-                    perceive_ms,
-                    safety_ms,
-                    dispatch_ms,
-                    event_driven_settle,
-                },
+                timing,
             });
         }
 
@@ -785,4 +970,27 @@ impl ComputerSession {
             evidence: Box::new(evidence),
         })
     }
+}
+
+/// Whether two observations are of different app/window/display contexts.
+///
+/// Only a positive change on both sides counts; an adapter that stopped
+/// publishing a field is not evidence that the context changed.
+fn observation_context_changed(
+    before: &crate::ObservationBinding,
+    after: &crate::ObservationBinding,
+) -> bool {
+    let changed = |a: Option<u64>, b: Option<u64>| matches!((a, b), (Some(a), Some(b)) if a != b);
+    let pid_changed = matches!(
+        (before.app_pid, after.app_pid),
+        (Some(a), Some(b)) if a != b
+    );
+    let app_changed = match (before.app_name.as_deref(), after.app_name.as_deref()) {
+        (Some(a), Some(b)) => a != b,
+        _ => false,
+    };
+    pid_changed
+        || app_changed
+        || changed(before.window_number, after.window_number)
+        || changed(before.display_id.map(u64::from), after.display_id.map(u64::from))
 }
