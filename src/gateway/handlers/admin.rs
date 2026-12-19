@@ -15,7 +15,41 @@ use crate::mcp::McpToolWrapper;
 /// `GET /v1/models` — available model IDs in OpenAI wire format.
 pub async fn openai_list_models_handler(
     State(state): State<Arc<GatewayState>>,
-) -> impl IntoResponse {
+    auth: Option<axum::Extension<crate::gateway::middleware::RestAuthContext>>,
+) -> axum::response::Response {
+    if let Some(axum::Extension(ctx)) = &auth {
+        if !crate::gateway::protocol::scopes_allow(&ctx.scopes, "models.list") {
+            warn!("Rejected GET /v1/models for user {}: missing scope 'read'", ctx.user_id);
+            state
+                .auth
+                .audit_log
+                .log(
+                    crate::security::runtime_audit::AuditEventType::Security,
+                    &ctx.user_id,
+                    "/v1/models",
+                    false,
+                    "REST request refused: missing scope 'read'",
+                    Some(serde_json::json!({
+                        "reason": "missing_scope",
+                        "required_scope": crate::gateway::protocol::SCOPE_READ,
+                        "method": "GET",
+                        "path": "/v1/models",
+                        "bound_agent": ctx.bound_agent.as_deref(),
+                    })),
+                )
+                .await;
+            return (
+                axum::http::StatusCode::FORBIDDEN,
+                Json(serde_json::json!({
+                    "error": {
+                        "message": "token lacks the 'read' scope",
+                        "type": "permission_error"
+                    }
+                })),
+            )
+                .into_response();
+        }
+    }
     let entries = state.infra.model_router.model_catalog.list().await;
     let data: Vec<_> = entries
         .iter()
@@ -28,7 +62,7 @@ pub async fn openai_list_models_handler(
             })
         })
         .collect();
-    Json(serde_json::json!({ "object": "list", "data": data }))
+    Json(serde_json::json!({ "object": "list", "data": data })).into_response()
 }
 
 /// Run a comprehensive reload (plugins/config/providers/MCP/skills) for the

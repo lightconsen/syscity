@@ -596,6 +596,7 @@ mod tests {
                 principal: String::new(),
                 agent_id: "secretary-carol".into(),
                 scopes: crate::gateway::config::default_agent_token_scopes(),
+                expires_at: None,
             },
         );
         let state = Arc::new(make_test_state(config).await);

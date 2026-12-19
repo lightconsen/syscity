@@ -1015,6 +1015,12 @@ pub(crate) fn validate_auth_config(config: &GatewayConfig) -> crate::Result<()> 
                      one agent it reaches."
                 )));
             }
+            if let Err(reason) = entry.expiry() {
+                return Err(crate::error::SyscityError::Validation(format!(
+                    "security.agent_tokens.{label} has an invalid expires_at: {reason}. Use an \
+                     RFC 3339 timestamp such as 2030-01-01T00:00:00Z."
+                )));
+            }
             // Compared exactly as `agent_token_match` compares them: that
             // function does no trimming, so `"tok"` and `" tok"` are two
             // different credentials and are not a duplicate.

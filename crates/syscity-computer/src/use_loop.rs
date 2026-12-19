@@ -17,6 +17,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::authority::DesktopAuthority;
 use crate::perception::{PerceptionConfig, PerceptionHub};
 use crate::session::{ComputerSession, SessionConfig};
 use crate::{ActionResult, ComputerAdapter, DesktopAction, Result, Screenshot, VerificationConfig};
@@ -234,6 +235,18 @@ pub struct LoopResume {
 }
 
 /// The canonical Computer Use orchestrator.
+/// Safety posture restored from a checkpoint when a run resumes.
+///
+/// A resume always takes a fresh observation; the persisted epoch is only
+/// carried far enough that dispatch after resume can never reuse the old one.
+#[derive(Debug, Clone, Default)]
+pub struct ResumePosture {
+    /// Mutation epoch to start above.
+    pub mutation_epoch: u64,
+    /// Held input still pending cleanup from the previous process.
+    pub held_input: Option<crate::HeldInputState>,
+}
+
 pub struct ComputerUseLoop {
     adapter: Arc<dyn ComputerAdapter>,
     config: LoopConfig,
@@ -246,8 +259,12 @@ pub struct ComputerUseLoop {
     /// The step engine. Shared with the `computer` tool's code path, so the
     /// loop and the tool cannot drift apart in what "verified" means.
     session: Arc<ComputerSession>,
+    /// Shared admission and held-input ledger handed to the step engine.
+    desktop_authority: DesktopAuthority,
     /// Where a resumed run starts, when it is one.
     resume: Option<LoopResume>,
+    /// Safety posture carried from the checkpoint this run resumes.
+    resume_posture: Option<ResumePosture>,
     /// A perception hub supplied by a caller (tests, a shared capture task).
     /// A loop with `LoopConfig::perception` starts its own when `run` begins.
     perception_hub: Option<Arc<PerceptionHub>>,
@@ -272,8 +289,12 @@ impl Drop for CaptureGuard {
 impl ComputerUseLoop {
     pub fn new(adapter: Arc<dyn ComputerAdapter>) -> Self {
         let session_config = SessionConfig::default();
-        let session =
-            Arc::new(ComputerSession::new(adapter.clone()).with_config(session_config.clone()));
+        let desktop_authority = DesktopAuthority::new();
+        let session = Arc::new(
+            ComputerSession::new(adapter.clone())
+                .with_desktop_authority(desktop_authority.clone())
+                .with_config(session_config.clone()),
+        );
         Self {
             adapter,
             config: LoopConfig::default(),
@@ -281,15 +302,25 @@ impl ComputerUseLoop {
             rollback_manager: None,
             execution_controller: None,
             session,
+            desktop_authority,
             resume: None,
+            resume_posture: None,
             perception_hub: None,
         }
     }
 
+    /// Share one desktop authority across sessions acting on the same desktop.
+    pub fn with_desktop_authority(mut self, authority: DesktopAuthority) -> Self {
+        self.desktop_authority = authority;
+        self.rebuild_session();
+        self
+    }
+
     /// Rebuild the step engine after a setting changed.
     fn rebuild_session(&mut self) {
-        let mut session =
-            ComputerSession::new(self.adapter.clone()).with_config(self.session_config.clone());
+        let mut session = ComputerSession::new(self.adapter.clone())
+            .with_desktop_authority(self.desktop_authority.clone())
+            .with_config(self.session_config.clone());
         if let Some(mgr) = self.rollback_manager.clone() {
             session = session.with_rollback_manager(mgr);
         }
@@ -439,6 +470,17 @@ impl ComputerUseLoop {
         self
     }
 
+    /// Restore safety posture from a resumed checkpoint.
+    pub fn with_resume_posture(mut self, posture: ResumePosture) -> Self {
+        self.resume_posture = Some(posture);
+        self
+    }
+
+    /// The session shared with the loop (for posture/evidence inspection).
+    pub fn session(&self) -> &Arc<ComputerSession> {
+        &self.session
+    }
+
     /// Set the consecutive-failure threshold for auto-rollback.
     /// Default is 3.
     pub fn with_auto_rollback_threshold(mut self, threshold: usize) -> Self {
@@ -507,6 +549,11 @@ impl ComputerUseLoop {
         // survives a process, and rebuilding it from a checkpoint would be
         // inventing facts about a screen that may have changed.
         self.session.reset().await;
+        if let Some(posture) = self.resume_posture.as_ref() {
+            self.session
+                .adopt_resume_posture(posture.mutation_epoch, posture.held_input.clone())
+                .await;
+        }
 
         let mut step = resume.start_step;
         while step < self.config.max_steps {

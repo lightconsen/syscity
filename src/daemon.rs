@@ -1364,6 +1364,7 @@ mod tests {
                 principal: String::new(),
                 agent_id: "secretary".to_string(),
                 scopes: crate::gateway::config::default_agent_token_scopes(),
+                expires_at: None,
             },
         );
 

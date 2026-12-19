@@ -476,6 +476,13 @@ async fn launch(
         // has no queue to put a second question on.
         approved_by: "computer.run".to_string(),
         conversation_id: session_id.clone().unwrap_or_default(),
+        assessor: config
+            .computer
+            .assessor
+            .enabled
+            .then(|| crate::computer::Assessor::new(config.computer.assessor.clone())),
+        // Gateway runs share the process-wide admission boundary.
+        desktop_authority: None,
     };
 
     let task_state = state.clone();
@@ -1374,8 +1381,9 @@ async fn spawn_play(
     let task = tokio::spawn(async move {
         // One session for the whole replay, so the ladder's step history and
         // the verification engine see the task, not N unrelated actions.
-        let session = crate::computer::session::ComputerSession::new(adapter).with_config(
-            crate::computer::session::SessionConfig {
+        let session = crate::computer::session::ComputerSession::new(adapter)
+            .with_desktop_authority(crate::computer::DesktopAuthority::global().clone())
+            .with_config(crate::computer::session::SessionConfig {
                 allow_apps,
                 // The replay was asked for by a `computer.play` request that
                 // already passed the gate; its inner desktop calls inherit
@@ -1384,8 +1392,7 @@ async fn spawn_play(
                 conversation_id,
                 read_back_ocr: crate::computer::vision::read_back_ocr_backend(),
                 ..Default::default()
-            },
-        );
+            });
         let mut outcomes = Vec::with_capacity(total);
         let mut last: Option<StepResult> = None;
         let mut cancelled = false;
@@ -2009,6 +2016,11 @@ mod tests {
             rung: None,
             effect: None,
             aim_missed: None,
+            mutation_epoch: None,
+            backend: None,
+            observation: None,
+            cleanup: None,
+            evidence: None,
         });
         cp.model_calls = 1;
         RunStore::for_paths(&state.paths)

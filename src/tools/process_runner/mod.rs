@@ -111,8 +111,10 @@ pub struct WriteFence {
 /// `.git` is the sharp one: writing `.git/hooks/*` or `.git/config` gives code
 /// execution on the next `git` command — which is exactly the escape a fence
 /// exists to prevent. `.syscity` is this runtime's own per-workspace
-/// metadata, which the agent has no business editing through a shell.
-pub const PROTECTED_WRITE_NAMES: &[&str] = &[".git", ".syscity"];
+/// metadata, and `.ssh` holds user credentials; the agent has no business
+/// editing either through a shell, even when a granted root happens to hold
+/// them.
+pub const PROTECTED_WRITE_NAMES: &[&str] = &[".git", ".syscity", ".ssh"];
 
 impl WriteFence {
     /// A fence for one tool call: the granted roots plus every protected name

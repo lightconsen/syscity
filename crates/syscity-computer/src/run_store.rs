@@ -150,6 +150,21 @@ pub struct CompletedStep {
     /// this field existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aim_missed: Option<crate::Rect>,
+    /// Mutation epoch of the session when this step ran, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mutation_epoch: Option<u64>,
+    /// Native backend that handled the action, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<String>,
+    /// Observation binding the step was dispatched against, when published.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observation: Option<crate::ObservationBinding>,
+    /// Held-input cleanup status after the step, when relevant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleanup: Option<crate::CleanupState>,
+    /// Structured action evidence for goal-level assessment, when recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<crate::ActionEvidence>,
 }
 
 /// What a checkpoint needs to rebuild a run.
@@ -206,6 +221,28 @@ pub struct Checkpoint {
     pub stop_reason: Option<StopReason>,
     /// When the checkpoint was last written (RFC 3339).
     pub updated_at: String,
+    /// Session mutation epoch at the last checkpoint write. Legacy files read
+    /// as 0; a resumed run never reuses the old epoch for dispatch.
+    #[serde(default)]
+    pub mutation_epoch: u64,
+    /// Latest observation binding carried by the checkpoint, when published.
+    /// A resume always re-observes; the stored binding is diagnostic history,
+    /// not authority to act.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observation: Option<crate::ObservationBinding>,
+    /// Native backend of the last recorded action, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<String>,
+    /// Held-input state that was outstanding at the last checkpoint write.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_input: Option<crate::HeldInputState>,
+    /// Rollback snapshot id the session may restore after resume, when one
+    /// was recorded. Optional and advisory: a missing snapshot is not fatal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollback_snapshot_id: Option<String>,
+    /// Goal-level assessment from the optional Assessor, when one ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assessment: Option<crate::assessor::Assessment>,
 }
 
 impl Checkpoint {
@@ -228,7 +265,54 @@ impl Checkpoint {
             tokens_out: 0,
             stop_reason: None,
             updated_at: chrono::Utc::now().to_rfc3339(),
+            mutation_epoch: 0,
+            observation: None,
+            backend: None,
+            held_input: None,
+            rollback_snapshot_id: None,
+            assessment: None,
         }
+    }
+
+    /// A resume must always take a fresh observation; an old checkpoint
+    /// binding or epoch is never sufficient authority to dispatch.
+    pub fn needs_reobservation(&self) -> bool {
+        true
+    }
+
+    /// Whether held input at checkpoint time still blocks new input.
+    pub fn has_pending_cleanup(&self) -> bool {
+        self.held_input
+            .as_ref()
+            .is_some_and(crate::HeldInputState::blocks_input)
+    }
+
+    /// Whether new input is permitted by the checkpoint's held-input state.
+    pub fn held_input_ready(&self) -> bool {
+        !self.has_pending_cleanup()
+    }
+
+    /// The mutation epoch a resumed session should start above.
+    ///
+    /// Never equals the persisted epoch, so dispatch after resume cannot be
+    /// confused with a dispatch from the previous process.
+    pub fn resume_mutation_epoch(&self) -> u64 {
+        self.mutation_epoch.saturating_add(1)
+    }
+
+    /// Record the session's current safety posture in the checkpoint.
+    pub fn record_posture(
+        &mut self,
+        mutation_epoch: u64,
+        observation: Option<crate::ObservationBinding>,
+        backend: Option<String>,
+        held_input: Option<crate::HeldInputState>,
+    ) {
+        self.mutation_epoch = mutation_epoch;
+        self.observation = observation;
+        self.backend = backend;
+        self.held_input = held_input;
+        self.updated_at = chrono::Utc::now().to_rfc3339();
     }
 
     /// The loop configuration to resume with.
@@ -704,6 +788,27 @@ impl RunCheckpointer {
         let snapshot = {
             let mut checkpoint = self.checkpoint.lock().await;
             checkpoint.completed.push(step.clone());
+            if let Some(epoch) = step.mutation_epoch {
+                checkpoint.mutation_epoch = checkpoint.mutation_epoch.max(epoch);
+            }
+            if step.backend.is_some() {
+                checkpoint.backend = step.backend.clone();
+            }
+            if step.observation.is_some() {
+                checkpoint.observation = step.observation.clone();
+            }
+            if let Some(cleanup) = step.cleanup {
+                if cleanup.permits_input() {
+                    checkpoint.held_input = None;
+                } else {
+                    checkpoint.held_input = Some(crate::HeldInputState {
+                        cleanup,
+                        backend: step.backend.clone(),
+                        observation: step.observation.clone(),
+                        ..Default::default()
+                    });
+                }
+            }
             checkpoint.model_calls = spent.model_calls();
             checkpoint.images_attached = spent.images_attached();
             checkpoint.images_repeated = spent.images_repeated();
@@ -714,6 +819,43 @@ impl RunCheckpointer {
         };
         if let Err(e) = self.store.save(&snapshot).await {
             tracing::warn!("[computer] could not checkpoint run {}: {e}", snapshot.run_id);
+        }
+    }
+
+    /// Update the persisted safety posture and write the file.
+    pub async fn record_posture(
+        &self,
+        mutation_epoch: u64,
+        observation: Option<crate::ObservationBinding>,
+        backend: Option<String>,
+        held_input: Option<crate::HeldInputState>,
+    ) {
+        let snapshot = {
+            let mut checkpoint = self.checkpoint.lock().await;
+            checkpoint.record_posture(mutation_epoch, observation, backend, held_input);
+            checkpoint.clone()
+        };
+        if let Err(e) = self.store.save(&snapshot).await {
+            tracing::warn!(
+                "[computer] could not checkpoint posture for run {}: {e}",
+                snapshot.run_id
+            );
+        }
+    }
+
+    /// Persist the goal-level assessment with the checkpoint.
+    pub async fn record_assessment(&self, assessment: crate::assessor::Assessment) {
+        let snapshot = {
+            let mut checkpoint = self.checkpoint.lock().await;
+            checkpoint.assessment = Some(assessment);
+            checkpoint.updated_at = chrono::Utc::now().to_rfc3339();
+            checkpoint.clone()
+        };
+        if let Err(e) = self.store.save(&snapshot).await {
+            tracing::warn!(
+                "[computer] could not checkpoint assessment for run {}: {e}",
+                snapshot.run_id
+            );
         }
     }
 
@@ -769,6 +911,11 @@ mod tests {
             rung: Some(crate::types::Rung::AxAction),
             effect: Some(crate::types::ActionEffect::Confirmed),
             aim_missed: None,
+            mutation_epoch: Some(1),
+            backend: Some("legacy".to_string()),
+            observation: None,
+            cleanup: None,
+            evidence: None,
         });
         cp.model_calls = 1;
         cp
@@ -855,6 +1002,11 @@ mod tests {
             rung: None,
             effect: None,
             aim_missed: None,
+            mutation_epoch: None,
+            backend: None,
+            observation: None,
+            cleanup: None,
+            evidence: None,
         });
         assert_eq!(cp.next_step(), 2);
     }

@@ -206,6 +206,23 @@ impl ComputerAdapter for LadderAdapter {
     }
 }
 
+/// A session whose settling does no waiting, for adapters that have no ladder
+/// fixture of their own.
+pub(super) fn fast_session<A: ComputerAdapter + 'static>(adapter: Arc<A>) -> ComputerSession {
+    ComputerSession::new(adapter)
+        .with_desktop_authority(crate::authority::DesktopAuthority::new())
+        .with_config(SessionConfig {
+            settle: SettleConfig {
+                initial_delay_ms: 0,
+                poll_interval_ms: 0,
+                max_rounds: 1,
+                stable_threshold: 0.5,
+                min_window_ms: 0,
+            },
+            ..SessionConfig::default()
+        })
+}
+
 /// A session whose settling does no waiting, so ladder tests stay fast.
 pub(super) fn ladder_session(adapter: &Arc<LadderAdapter>) -> ComputerSession {
     ComputerSession::new(adapter.clone()).with_config(SessionConfig {

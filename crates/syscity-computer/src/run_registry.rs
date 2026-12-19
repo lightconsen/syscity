@@ -95,6 +95,8 @@ pub struct RunState {
     /// and `computer.status` is the only view that exists before a run writes
     /// its first checkpoint.
     pub session_id: Option<String>,
+    /// Goal-level assessment, when the optional assessor ran.
+    pub assessment: Option<crate::assessor::Assessment>,
 }
 
 impl Default for RunState {
@@ -115,6 +117,7 @@ impl Default for RunState {
             vision: None,
             message: None,
             session_id: None,
+            assessment: None,
         }
     }
 }

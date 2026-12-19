@@ -1756,6 +1756,15 @@ pub struct AgentTokenEntry {
     /// explicitly (`scopes = ["chat", "read"]`).
     #[serde(default = "default_agent_token_scopes")]
     pub scopes: Vec<String>,
+    /// Optional expiry as an RFC 3339 timestamp (e.g. `2030-01-01T00:00:00Z`).
+    ///
+    /// Absent means no expiry, matching tokens written before this field
+    /// existed. A malformed value is refused at config validation and fails
+    /// closed (expired) at authentication, never open. An expired entry stays
+    /// in the table so the token still cannot fall through to a broader
+    /// credential with the same string.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
 }
 
 impl Default for AgentTokenEntry {
@@ -1765,11 +1774,36 @@ impl Default for AgentTokenEntry {
             principal: String::new(),
             agent_id: String::new(),
             scopes: default_agent_token_scopes(),
+            expires_at: None,
         }
     }
 }
 
 impl AgentTokenEntry {
+    /// The parsed expiry, if configured. `Err` means the configured value is
+    /// not a valid RFC 3339 timestamp and is treated as expired.
+    pub fn expiry(&self) -> Result<Option<chrono::DateTime<chrono::Utc>>, String> {
+        let Some(raw) = self.expires_at.as_deref().map(str::trim) else {
+            return Ok(None);
+        };
+        if raw.is_empty() {
+            return Ok(None);
+        }
+        chrono::DateTime::parse_from_rfc3339(raw)
+            .map(|dt| Some(dt.with_timezone(&chrono::Utc)))
+            .map_err(|e| format!("invalid RFC 3339 expires_at {raw:?}: {e}"))
+    }
+
+    /// Whether the credential may authenticate at `now`. Fails closed when
+    /// the expiry cannot be parsed; an expiry exactly at `now` is expired.
+    pub fn is_active_at(&self, now: chrono::DateTime<chrono::Utc>) -> bool {
+        match self.expiry() {
+            Ok(None) => true,
+            Ok(Some(expires)) => now < expires,
+            Err(_) => false,
+        }
+    }
+
     /// The principal name to authenticate as: the declared one, or the table
     /// label when it was left empty.
     pub fn principal_or_label(&self, label: &str) -> String {
@@ -3739,6 +3773,7 @@ shared_token = "abc"
                 principal: String::new(),
                 agent_id: "alpha".into(),
                 scopes: default_agent_token_scopes(),
+                expires_at: None,
             },
         );
         config.security.agent_tokens.insert(
@@ -3748,6 +3783,7 @@ shared_token = "abc"
                 principal: "robert".into(),
                 agent_id: "beta".into(),
                 scopes: default_agent_token_scopes(),
+                expires_at: None,
             },
         );
 

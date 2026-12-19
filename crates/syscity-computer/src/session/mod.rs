@@ -22,10 +22,13 @@
 //! - **pinned notes** — session-scoped key/value memory, because a value read
 //!   at step 30 is gone by step 300
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::Mutex;
+
+use crate::authority::DesktopAuthority;
 
 use crate::budget::StepBudget;
 use crate::display::CoordinateSpace;
@@ -40,8 +43,9 @@ use crate::sensitive_ui::{scan_sensitive, SensitiveUiFinding};
 use crate::use_loop::StepVerification;
 use crate::verification::{VerificationConfig, VerificationCriteria, VerificationEngine};
 use crate::{
-    ActionEffect, ActionResult, ActionTarget, ClickTarget, ComputerAdapter, ComputerError,
-    DeliveryMode, DesktopAction, Escalation, Rect, Rung, Screenshot, UiElement,
+    ActionEffect, ActionResult, ActionTarget, CleanupState, ClickTarget, ComputerAdapter,
+    ComputerError, DeliveryMode, DesktopAction, Escalation, HeldInputState, ObservationBinding,
+    PreflightRefusal, Rect, Rung, Screenshot, UiElement,
 };
 
 mod account;
@@ -99,6 +103,15 @@ struct SessionState {
     coordinate_space: Option<CoordinateSpace>,
     /// Where a `hover` probe left the pointer, when it is still there.
     pointer_on_probe: Option<ProbeRest>,
+    /// Monotonic mutation epoch: incremented before any potentially mutating
+    /// dispatch, whether or not dispatch reports success.
+    mutation_epoch: u64,
+    /// Latest observation binding recorded by the adapter.
+    observation: Option<ObservationBinding>,
+    /// Input this session may still hold down.
+    held_input: HeldInputState,
+    /// Last preflight refusal, for diagnostics and checkpointing.
+    last_preflight_refusal: Option<PreflightRefusal>,
 }
 
 /// The control a `hover` probe left the pointer resting on.
@@ -137,6 +150,10 @@ pub struct ComputerSession {
     /// original polling settle path; attached, `settle_and_capture` waits on
     /// the frame stream instead.
     perception: std::sync::RwLock<Option<Arc<crate::perception::PerceptionHub>>>,
+    /// Stable owner identity for desktop admission and held-input cleanup.
+    owner: String,
+    /// Shared admission/ownership boundary for mutating desktop work.
+    authority: DesktopAuthority,
 }
 
 /// A page actor and the conversation whose tab it may act on.

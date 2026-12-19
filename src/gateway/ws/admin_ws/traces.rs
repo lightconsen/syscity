@@ -956,6 +956,11 @@ mod tests {
                 rung: Some(Rung::AxAction),
                 effect: Some(ActionEffect::Confirmed),
                 aim_missed: None,
+                mutation_epoch: None,
+                backend: None,
+                observation: None,
+                cleanup: None,
+                evidence: None,
             });
         }
         cp.model_calls = 3;
@@ -1062,6 +1067,11 @@ mod tests {
                 rung: None,
                 effect: None,
                 aim_missed: Some(run_target),
+                mutation_epoch: None,
+                backend: None,
+                observation: None,
+                cleanup: None,
+                evidence: None,
             });
         RunStoreForTest::for_paths(&state.paths)
             .save(&cp)

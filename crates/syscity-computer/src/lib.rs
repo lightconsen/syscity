@@ -6,6 +6,8 @@
 
 use std::time::Duration;
 
+pub use assessor::*;
+pub use authority::*;
 pub use budget::StepBudget;
 pub use display::{CoordinateSpace, DisplayGeometry, DisplayInfo};
 pub use element_index::{ActionTarget, ResolveError, ResolvedElement, SnapshotCache, UiSnapshot};
@@ -23,12 +25,16 @@ pub use screen_recorder::{
 };
 pub use system::SystemMonitor;
 pub use types::*;
-pub use use_loop::{ComputerUseLoop, LoopConfig, LoopDecision, LoopResult, LoopState, StepRecord};
+pub use use_loop::{
+    ComputerUseLoop, LoopConfig, LoopDecision, LoopResult, LoopState, ResumePosture, StepRecord,
+};
 pub use verification::{VerificationConfig, VerificationCriteria, VerificationEngine};
 
 pub mod app_scope;
 pub mod approval;
+pub mod assessor;
 pub mod atspi;
+pub mod authority;
 pub mod backend;
 pub mod budget;
 pub mod control;
@@ -185,6 +191,42 @@ pub trait ComputerAdapter: Send + Sync {
 
     /// Execute a desktop action.
     async fn execute(&self, action: DesktopAction) -> Result<ActionResult>;
+
+    /// The observation binding for the most recent state this adapter saw.
+    ///
+    /// Defaults to `None`: legacy adapters keep their old behavior and are
+    /// treated as not publishing observation metadata rather than as having
+    /// proven the observed screen is still current.
+    fn observation_binding(&self) -> Option<ObservationBinding> {
+        None
+    }
+
+    /// Validate, without side effects, that an action may be dispatched.
+    ///
+    /// Runs immediately before native dispatch. A refusal must happen without
+    /// delivering any input. Defaults to `Proceed` so existing adapters stay
+    /// compatible; platform adapters override this to check window identity,
+    /// focus, geometry, display changes and occlusion against the binding.
+    async fn preflight(&self, _request: &PreflightRequest) -> Result<PreflightVerdict> {
+        Ok(PreflightVerdict::Proceed)
+    }
+
+    /// Whether this adapter currently permits input delivery.
+    ///
+    /// False while held keys/buttons may still be pressed from an earlier
+    /// interrupted gesture. Defaults to true for legacy adapters.
+    fn input_ready(&self) -> bool {
+        true
+    }
+
+    /// Release held input left behind by a cancelled or failed action.
+    ///
+    /// The default reports `NotNeeded`. An adapter that overrides it must
+    /// release only input its originating owner/backend pressed, and report
+    /// `Failed`/`Unknown` (never fake `Completed`) when it cannot confirm.
+    async fn cleanup_input(&self, _binding: Option<&ObservationBinding>) -> Result<CleanupState> {
+        Ok(CleanupState::NotNeeded)
+    }
 
     /// Wait until a condition becomes true or timeout expires.
     async fn wait_for(&self, condition: WaitCondition, timeout: Duration) -> Result<bool>;

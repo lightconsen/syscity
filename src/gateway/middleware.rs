@@ -595,10 +595,41 @@ pub async fn auth_middleware(
                                     entry.principal_or_label(label),
                                     entry.agent_id.clone(),
                                     entry.scopes.clone(),
+                                    entry.is_active_at(chrono::Utc::now()),
+                                    entry.expires_at.clone(),
                                 )
                             })
                     };
-                    if let Some((label, principal, agent_id, scopes)) = agent_token {
+                    if let Some((label, principal, agent_id, scopes, active, expires_at)) =
+                        agent_token
+                    {
+                        if !active {
+                            // An expired entry is not "no credential": falling
+                            // through could let the same string match a broader
+                            // shared token, so refuse it here and record why.
+                            warn!(
+                                "Rejected expired agent token '{}' (agent '{}') on {}",
+                                label, agent_id, path
+                            );
+                            state
+                                .auth
+                                .audit_log
+                                .log(
+                                    AuditEventType::TokenValidation,
+                                    &actor,
+                                    &path,
+                                    false,
+                                    "Agent token expired",
+                                    Some(serde_json::json!({
+                                        "reason": "agent_token_expired",
+                                        "agent_token_label": label,
+                                        "agent_id": agent_id,
+                                        "expires_at": expires_at,
+                                    })),
+                                )
+                                .await;
+                            return Err(StatusCode::UNAUTHORIZED);
+                        }
                         debug!("Valid agent token '{}' (agent '{}')", label, agent_id);
                         req.extensions_mut().insert(RestAuthContext {
                             user_id: principal,
@@ -629,6 +660,20 @@ pub async fn auth_middleware(
                         return Ok(next.run(req).await);
                     }
                     warn!("Invalid or expired auth token");
+                    state
+                        .auth
+                        .audit_log
+                        .log(
+                            AuditEventType::TokenValidation,
+                            &actor,
+                            &path,
+                            false,
+                            "Invalid or expired Bearer token",
+                            Some(serde_json::json!({
+                                "reason": "invalid_token",
+                            })),
+                        )
+                        .await;
                     return Err(StatusCode::UNAUTHORIZED);
                 }
             }
