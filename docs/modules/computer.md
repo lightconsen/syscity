@@ -27,7 +27,8 @@ ToolRegistry ──→ CapabilitySet ──→ xdotool / SendKeys / AXUIElement
   budget, recording supervisor, run budget/registry, run checkpoint store,
   failure/badcase records, handoff notes, replay preflight, and the
   optional-`vision` OCR/OmniParser/model-download pipeline, iOS device tools,
-  Android ADB toolset implementation and shared mobile seams); re-exported here
+  Android ADB toolset implementation, shared mobile seams and platform
+  tool-set manifests/constraints/groups); re-exported here
   as `syscity::computer::*`. Root-only concerns are injected through seams
   such as `ReadBackOcr`, `VisionConfigLike`, and
   `WorkspacePaths`/`RecordingSession`; root keeps `PlatformToolSet`

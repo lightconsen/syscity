@@ -259,3 +259,50 @@ bridge_platform_tool!(
     syscity_computer::platform_tools::ios::IdeviceScreenshotTool,
     syscity_computer::platform_tools::ios::IdeviceInstallerTool,
 );
+
+/// Root `Tool` adapter around an arbitrary crate platform tool object.
+struct PlatformToolObject(Box<dyn CrateTool>);
+
+#[async_trait::async_trait]
+impl crate::tools::Tool for PlatformToolObject {
+    fn name(&self) -> &str {
+        CrateTool::name(self.0.as_ref())
+    }
+
+    fn description(&self) -> &str {
+        CrateTool::description(self.0.as_ref())
+    }
+
+    fn parameters_schema(&self) -> serde_json::Value {
+        CrateTool::parameters_schema(self.0.as_ref())
+    }
+
+    async fn execute(
+        &self,
+        args: serde_json::Value,
+        context: &crate::tools::ToolContext,
+    ) -> crate::Result<crate::tools::ToolExecutionResult> {
+        let ctx = convert_context(context);
+        CrateTool::execute(self.0.as_ref(), args, &ctx)
+            .await
+            .map(convert_result)
+            .map_err(crate::error::SyscityError::from)
+    }
+
+    fn capabilities(&self) -> crate::tools::sdk::ToolCapabilities {
+        convert_capabilities(CrateTool::capabilities(self.0.as_ref()))
+    }
+
+    fn is_available(&self, context: &crate::tools::ToolContext) -> bool {
+        let ctx = convert_context(context);
+        CrateTool::is_available(self.0.as_ref(), &ctx)
+    }
+
+    fn skip_content_filter(&self) -> bool {
+        CrateTool::skip_content_filter(self.0.as_ref())
+    }
+}
+
+pub(crate) fn wrap_platform_tool(tool: Box<dyn CrateTool>) -> Box<dyn crate::tools::Tool> {
+    Box::new(PlatformToolObject(tool))
+}

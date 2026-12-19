@@ -53,6 +53,7 @@ pub mod platform_linux;
 #[cfg(target_os = "macos")]
 pub mod platform_macos;
 pub mod platform_screen;
+pub mod platform_sets;
 pub mod platform_tools;
 #[cfg(target_os = "windows")]
 pub mod platform_windows;

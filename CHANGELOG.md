@@ -47,7 +47,9 @@ if no section matches, the release falls back to auto-generated notes.
   all macOS/Windows/X11/Wayland/Linux platform tool implementations plus
   file/target locking primitives, the Android ADB toolset implementation,
   device-bridge core, ask-to-human queue, mobile-control config, memory
-  effectiveness and browser navigation guard now live in an independent crate;
+  effectiveness, browser navigation guard, and the platform tool-set
+  manifests (constraints, scopes, tool lists, groups, `all_known_toolsets`
+  and host environment summary) now live in an independent crate;
   `syscity::computer::*`, `computer::platform::*` and `tools::target_lock`/
   `file_lock` re-export them unchanged. Vision model settings accept the
   `VisionConfigLike` trait (`model_dir`/`mode`/`ocr`), and the

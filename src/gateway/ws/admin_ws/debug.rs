@@ -86,6 +86,7 @@ pub(crate) async fn invoke_platform_tool_with(
         .into_iter()
         .filter(|set| set.is_available())
         .flat_map(|set| set.tools())
+        .map(crate::computer::platform_tool_bridge::wrap_platform_tool)
         .collect();
     let available: Vec<String> = tools.iter().map(|tool| tool.name().to_string()).collect();
 

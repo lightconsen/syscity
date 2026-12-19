@@ -189,7 +189,7 @@ mod tests {
         for set in every_compiled_toolset() {
             for tool in set.tools() {
                 if tool.name() == name {
-                    return tool;
+                    return crate::computer::platform_tool_bridge::wrap_platform_tool(tool);
                 }
             }
         }

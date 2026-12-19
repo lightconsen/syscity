@@ -3896,11 +3896,8 @@ mod tests {
                 std::sync::OnceLock::new();
             NONE.get_or_init(Default::default)
         }
-        fn tools(&self) -> Vec<BoxedTool> {
-            vec![
-                spy("plain_a", Arc::new(AtomicBool::new(false))),
-                spy("plain_b", Arc::new(AtomicBool::new(false))),
-            ]
+        fn tools(&self) -> Vec<Box<dyn syscity_computer::platform_tools::Tool>> {
+            Vec::new()
         }
         fn core_tools(&self) -> &'static [&'static str] {
             self.core
