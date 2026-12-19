@@ -11,6 +11,8 @@ if no section matches, the release falls back to auto-generated notes.
 
 ## [Unreleased]
 
+## [0.3.29] - 2026-12-19
+
 ### Security
 
 - **`allow_apps` boundary holes closed**: PID-only process actions and window
