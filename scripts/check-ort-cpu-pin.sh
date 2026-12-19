@@ -27,7 +27,7 @@
 # Exit 0 = every session is pinned; exit 1 = list what is not.
 set -euo pipefail
 
-HELPER='src/computer/vision/mod.rs'
+HELPER='crates/syscity-computer/src/vision/mod.rs'
 # The policy, not the whole call: the path is qualified as
 # `ort::session::builder::AutoDevicePolicy::PreferCPU`, and pinning on the
 # full expression made this guard fail on a tree that was correct.
@@ -49,13 +49,13 @@ failures=0
 # guard red on a correct tree. It only counts when the same line names `ort`
 # or one of the two editors that produce it.
 SESSION_API='(commit_from_(file|memory|url)|edit_from_(file|memory)|into_session)\('
-build_sites=$(git grep -n -E "$SESSION_API" -- 'src/*.rs' 'src/**/*.rs' 2>/dev/null \
+build_sites=$(git grep -n -E "$SESSION_API" -- 'src/*.rs' 'src/**/*.rs' 'crates/syscity-computer/src/*.rs' 'crates/syscity-computer/src/**/*.rs' 2>/dev/null \
     | grep -v "^${HELPER}:" \
     | grep -E 'commit_from_|edit_from_|ort::|::ort|EditableSession' || true)
 if [[ -n "$build_sites" ]]; then
     echo "ONNX sessions built outside ${HELPER}:" >&2
     echo "$build_sites" | sed 's/^/  /' >&2
-    echo "  → use computer::vision::cpu_session(), which pins the CPU EP." >&2
+    echo "  → use vision::cpu_session(), which pins the CPU EP." >&2
     failures=$((failures + 1))
 fi
 
@@ -83,7 +83,7 @@ if ! git grep -qF "$POLICY_EXPR" -- "$HELPER" 2>/dev/null; then
 fi
 
 # ── 4. Bypasses the helper by asking for the raw environment ───────────────
-env_users=$(git grep -n -E 'ort_environment\(\)' -- 'src/*.rs' 'src/**/*.rs' 2>/dev/null \
+env_users=$(git grep -n -E 'ort_environment\(\)' -- 'src/*.rs' 'src/**/*.rs' 'crates/syscity-computer/src/*.rs' 'crates/syscity-computer/src/**/*.rs' 2>/dev/null \
     | grep -v "^${HELPER}:" || true)
 if [[ -n "$env_users" ]]; then
     echo "ort_environment() used outside ${HELPER}:" >&2

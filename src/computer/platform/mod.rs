@@ -1,144 +1,35 @@
-//! Platform tool sets for Syscity
+//! Platform tool sets for Syscity — agent-facing exposure and policy.
 //!
-//! This module defines `PlatformToolSet` — a way to group platform-specific
-//! tools by environment (Linux Server, macOS Desktop, etc.). Tools are
-//! registered individually into `ToolRegistry`; `PlatformToolSet` is only an
-//! organizational unit that controls *which* tools are exposed for the current
-//! environment.
+//! Actual platform tool implementations, platform manifests and constraints
+//! live in `syscity-computer`. This module keeps syscity's exposure policy
+//! (`CapabilityProfile`, conflict strategy, capability registry) and
+//! re-exports the crate definitions under their historical paths.
+// INVARIANTS-NONE: platform tool exposure metadata and policy; no local persistent state.
 
 use std::collections::HashSet;
 
-use serde::{Deserialize, Serialize};
+#[cfg(target_os = "macos")]
+pub use syscity_computer::platform_sets::MacosToolset;
+pub use syscity_computer::platform_sets::{
+    all_known_toolsets, host_environment_summary, host_environment_summary_for, AndroidToolset,
+    IosToolset, LinuxDesktopWaylandToolset, LinuxDesktopX11Toolset, LinuxToolset, OsControlScope,
+    PlatformConstraints, PlatformToolSet, ToolGroupSpec, WindowsToolset,
+};
 
-use crate::tools::Tool;
+pub use syscity_computer::platform_screen as screen;
+pub use syscity_computer::platform_screen::{
+    changed_threshold, classify as classify_effect, content_event_matters, place_changed, Effect,
+    Judgment, ReadbackVerdict, ScreenSemantics, Signal, TreeDelta, EFFECT_CHANGED,
+    EFFECT_PLACE_CHANGED, EFFECT_SMALL_CHANGE, EFFECT_UNCHANGED, EFFECT_UNKNOWN, READBACK_MATCH,
+    READBACK_MISMATCH, READBACK_UNKNOWN,
+};
 
-pub mod capabilities;
+pub mod registry;
+pub use registry::PlatformCapabilityRegistry;
 
-/// OS control permission scope.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum OsControlScope {
-    /// Read-only observation (processes, logs, configs).
-    ReadOnly = 0,
-    /// User-space operations (user processes, user configs).
-    UserSpace = 1,
-    /// System-level operations (services, packages, system configs).
-    System = 2,
-    /// Full control (kernel params, firewall, user management).
-    Root = 3,
-}
-
-/// Platform constraints that determine whether a `PlatformToolSet` is
-/// available.
-#[derive(Debug, Clone, Default)]
-pub struct PlatformConstraints {
-    /// Target operating systems (e.g. `["linux"]`, `["macos"]`).
-    pub target_os: Vec<String>,
-    /// Whether a GUI/display server is required.
-    pub requires_gui: bool,
-    /// Optional services that must be available (e.g. `["systemd"]`).
-    pub requires_services: Vec<String>,
-}
-
-impl PlatformConstraints {
-    /// Check whether the current environment satisfies all constraints.
-    pub fn check(&self) -> bool {
-        let current_os = std::env::consts::OS;
-        if !self.target_os.is_empty() && !self.target_os.iter().any(|os| os == current_os) {
-            return false;
-        }
-
-        if self.requires_gui && !crate::computer::has_display_server() {
-            return false;
-        }
-
-        for svc in &self.requires_services {
-            if !is_service_available(svc) {
-                return false;
-            }
-        }
-
-        true
-    }
-}
-
-/// An optional group of tools a set offers only when asked.
-///
-/// A set with twenty tools and a model that has not yet decided to use the
-/// phone is twenty schemas of prompt for no decision. The groups split them:
-/// everything in `core_tools` is offered always, and a tool named here is
-/// offered only after someone opens its group (see
-/// [`crate::tools::list_capabilities`]). What belongs together is a fact about
-/// the toolset — "locating a control", "reading a list as data" — so it is
-/// declared here rather than on each tool.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct ToolGroupSpec {
-    /// Stable key the caller names when it opens the group, e.g.
-    /// `"android.locate"`.
-    pub id: &'static str,
-    /// One line for the catalog: what opening the group gives you.
-    pub about: &'static str,
-    /// The tool names in this group.
-    pub tools: &'static [&'static str],
-}
-
-/// A set of tools scoped to a specific platform / environment.
-pub trait PlatformToolSet: Send + Sync {
-    /// Unique identifier, e.g. `"linux-server"`.
-    fn id(&self) -> &str;
-
-    /// Human-readable name.
-    fn name(&self) -> &str;
-
-    /// Description shown to users / in logs.
-    fn description(&self) -> &str;
-
-    /// Platform constraints for runtime availability checks.
-    fn constraints(&self) -> &PlatformConstraints;
-
-    /// Maximum permission scope this set requires.
-    fn scope(&self) -> OsControlScope {
-        OsControlScope::ReadOnly
-    }
-
-    /// Tools provided by this set.
-    fn tools(&self) -> Vec<Box<dyn Tool>>;
-
-    /// Tools offered without opening anything.
-    ///
-    /// Only meaningful together with [`tool_groups`](Self::tool_groups): this
-    /// list names the tools that must stay visible when the rest are held
-    /// back. A set that declares no groups has no tiering at all, whatever it
-    /// returns here.
-    fn core_tools(&self) -> &'static [&'static str] {
-        &[]
-    }
-
-    /// The optional groups this set offers, each opened by name.
-    fn tool_groups(&self) -> &'static [ToolGroupSpec] {
-        &[]
-    }
-
-    /// Which of the shared action judgments this set actually makes.
-    ///
-    /// The vocabularies — the five effect words, the three read-back verdicts,
-    /// the event rule — are defined once in [`screen`] so that a second set
-    /// inherits them instead of re-deriving them. This is where a set states
-    /// which of them it can honestly answer: a caller told `unknown` deserves
-    /// to know whether that is "the screen could not be read" or "this device
-    /// never reads a field back".
-    ///
-    /// The default is [`ScreenSemantics::NONE`], because a set that has not
-    /// said it makes these judgments should not be assumed to.
-    fn screen_semantics(&self) -> screen::ScreenSemantics {
-        screen::ScreenSemantics::NONE
-    }
-
-    /// Whether this set is available on the current platform.
-    fn is_available(&self) -> bool {
-        self.constraints().check()
-    }
-}
+#[cfg(target_os = "macos")]
+pub use syscity_computer::platform_tools::macos;
+pub use syscity_computer::platform_tools::{android, ios, linux, wayland, windows, x11};
 
 /// Strategy when two sets register tools with the same name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -232,225 +123,262 @@ impl CapabilityProfile {
     }
 }
 
-/// Detect whether a system service is available.
-fn is_service_available(name: &str) -> bool {
-    match name {
-        "systemd" => std::path::Path::new("/run/systemd/system").exists(),
-        _ => false,
+#[cfg(test)]
+mod tests {
+
+    /// Every compiled set, not just the ones this host would register.
+    ///
+    /// `all_known_toolsets()` filters by `cfg(target_os)`, so on a macOS runner
+    /// it would leave the Windows and Linux sets unexamined — exactly the ones
+    /// whose declarations a macOS developer cannot otherwise check. The modules
+    /// are compiled on every platform, so the sets can be built directly.
+    fn every_compiled_toolset() -> Vec<Box<dyn crate::computer::platform::PlatformToolSet>> {
+        use crate::computer::platform as p;
+        vec![
+            Box::new(p::LinuxToolset::new()),
+            Box::new(p::LinuxDesktopX11Toolset::new()),
+            Box::new(p::LinuxDesktopWaylandToolset::new()),
+            Box::new(p::WindowsToolset::new()),
+            #[cfg(target_os = "macos")]
+            Box::new(p::MacosToolset::new()),
+            Box::new(p::AndroidToolset::new()),
+            Box::new(p::IosToolset::new()),
+        ]
     }
-}
 
-pub mod android;
-/// The AT-SPI2 UI-tree read, shared by the Linux desktop tools.
-pub mod atspi;
-pub mod common;
-pub mod ios;
-pub mod linux;
-#[cfg(target_os = "macos")]
-pub mod macos;
-pub mod registry;
-pub mod screen;
-pub mod server_operator;
-pub mod wayland;
-pub mod windows;
-pub mod x11;
+    fn compiled_tool(name: &str) -> Box<dyn crate::tools::Tool> {
+        for set in every_compiled_toolset() {
+            for tool in set.tools() {
+                if tool.name() == name {
+                    return crate::computer::platform_tool_bridge::wrap_platform_tool(tool);
+                }
+            }
+        }
+        panic!("no compiled platform tool is named {name}");
+    }
 
-pub use android::AndroidToolset;
-pub use ios::IosToolset;
-pub use linux::LinuxToolset;
-#[cfg(target_os = "macos")]
-pub use macos::MacosToolset;
-pub use registry::PlatformCapabilityRegistry;
-pub use screen::{
-    changed_threshold, classify as classify_effect, content_event_matters, place_changed, Effect,
-    Judgment, ReadbackVerdict, ScreenSemantics, Signal, TreeDelta, EFFECT_CHANGED,
-    EFFECT_PLACE_CHANGED, EFFECT_SMALL_CHANGE, EFFECT_UNCHANGED, EFFECT_UNKNOWN, READBACK_MATCH,
-    READBACK_MISMATCH, READBACK_UNKNOWN,
-};
-pub use server_operator::{Diagnosis, ServerOperator, SystemInspector, SystemSnapshot};
-pub use wayland::LinuxDesktopWaylandToolset;
-pub use windows::WindowsToolset;
-pub use x11::LinuxDesktopX11Toolset;
+    /// The declaration only matters if it stops the call.
+    ///
+    /// Every other test here reads `capabilities()`. This one puts a real
+    /// desktop tool through the real registry with nobody available to answer,
+    /// and asserts the body never runs. A tool that advertises
+    /// `requires_approval` and a registry that ignores it would pass all the
+    /// others and still take over the pointer unattended.
+    #[tokio::test]
+    async fn a_desktop_input_tool_does_not_run_unattended() {
+        // A `system` user in a `cron:` conversation is the plan's unattended
+        // shape: no window, nobody to ask, a job that must not silently type
+        // into whatever holds focus.
+        const UNATTENDED: &str = "macos_desktop_control";
+        if !cfg!(target_os = "macos") {
+            return; // only the host's own tool can be exercised end to end
+        }
 
-/// Return all platform tool sets compiled into this binary.
-///
-/// This is the single source of truth for what *could* be available;
-/// runtime detection (`PlatformConstraints::check`) decides what *is*
-/// available on the current host.
-pub fn all_known_toolsets() -> Vec<Box<dyn PlatformToolSet>> {
-    let mut sets: Vec<Box<dyn PlatformToolSet>> = Vec::new();
+        let tool = compiled_tool(UNATTENDED);
+        assert!(
+            tool.capabilities().requires_approval,
+            "{UNATTENDED} must advertise approval before this test can mean anything"
+        );
 
-    #[cfg(target_os = "linux")]
-    {
-        sets.push(Box::new(LinuxToolset::new()));
-        sets.push(Box::new(LinuxDesktopX11Toolset::new()));
-        sets.push(Box::new(LinuxDesktopWaylandToolset::new()));
+        let mut registry = crate::tools::ToolRegistry::new();
+        registry.register(tool);
+        let ctx = crate::tools::ToolContext::new("system", "cron:capability-gate")
+            .with_ask_queue(std::sync::Arc::new(crate::tools::ask_user::AskQueue::new()));
+
+        // `inspect` is a read; it must be refused anyway, because the tool can
+        // also click and type and the gate is per tool, not per argument.
+        let call = crate::providers::FunctionCall {
+            name: UNATTENDED.to_string(),
+            arguments: serde_json::json!({ "action": "inspect" }).to_string(),
+        };
+
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            registry.execute_call(&call, &ctx),
+        )
+        .await
+        .expect("an unattended call must be refused promptly, not wait on a timeout");
+
+        match outcome {
+            Err(e) => {
+                assert!(e.to_string().contains("no human is present"), "the deny must say why: {e}")
+            }
+            Ok(r) => assert!(
+                !r.success,
+                "a requires_approval tool must not succeed unattended: {:?}",
+                r.output
+            ),
+        }
+    }
+
+    /// The gate: every tool a platform set can hand to the model, classified.
+    ///
+    /// This is the regression that would have caught the original hole. It walks
+    /// the sets compiled for the current host and fails on any tool that can
+    /// deliver input, run code, or write the clipboard while advertising
+    /// `requires_approval: false`.
+    ///
+    /// A tool name is classified by what it does, not by how it is spelled. The
+    /// lists below are the contract; adding a new input tool without adding it
+    /// here is exactly the failure mode this test exists to make loud.
+    ///
+    /// Android is deliberately absent: it gates inside the tool, per action,
+    /// because a per-tool `requires_approval` would either ask before every
+    /// scroll or before none. See `computer::platform::android::gate`.
+    #[test]
+    fn no_platform_tool_delivers_input_without_approval() {
+        // Names whose actions move the pointer, inject keys, change focus, run
+        // arbitrary code, write the clipboard, or change system state.
+        const MUST_ASK: &[&str] = &[
+            "applescript",
+            "windows_powershell",
+            "macos_desktop_control",
+            "windows_desktop_control",
+            "linux_x11_desktop_control",
+            "linux_wayland_desktop_control",
+            "windows_clipboard",
+            "linux_x11_clipboard",
+            "linux_wayland_clipboard",
+            "service_manager",
+            "package_manager",
+            "firewall_manager",
+            "user_manager",
+            "cron_manager",
+            "ios_app_manager",
+        ];
+
+        let mut checked = 0;
+        for set in every_compiled_toolset() {
+            for tool in set.tools() {
+                let name = tool.name().to_string();
+                let caps = tool.capabilities();
+                if !MUST_ASK.contains(&name.as_str()) {
+                    continue;
+                }
+                checked += 1;
+                assert!(
+                    caps.requires_approval,
+                    "{name} (in set {}) delivers input or changes the system but \
+                     advertises requires_approval=false — it would run unattended",
+                    set.id()
+                );
+                assert!(!caps.read_only, "{name} changes the world but claims read_only");
+            }
+        }
+        // A set that stopped listing a name would make the loop vacuous and the
+        // test green for the wrong reason. Fifteen names are expected above;
+        // the floor is loose so a platform-specific set dropping out does not
+        // force an unrelated edit, but a wholesale regression is caught.
+        assert!(
+            checked >= 8,
+            "only {checked} input tools were found — the gate is not seeing the sets"
+        );
+
+        // And a listed name that no tool answers to is a stale entry: the tool
+        // was renamed (or the set stopped exposing it) and the gate has been
+        // quietly watching a name that does not exist.
+        //
+        // Except where the absence is the build rather than a rename: the
+        // macOS toolset is the one set compiled only on its own host
+        // (`platform::macos` is `cfg(target_os = "macos")` in the lib), so on
+        // any other host its names answer to nothing by construction. They are
+        // still checked for staleness — on a macOS checkout, where the set
+        // exists.
+        #[cfg(not(target_os = "macos"))]
+        const ABSENT_BY_BUILD: &[&str] = &["applescript", "macos_desktop_control"];
+        #[cfg(target_os = "macos")]
+        const ABSENT_BY_BUILD: &[&str] = &[];
+
+        let present: std::collections::HashSet<String> = every_compiled_toolset()
+            .iter()
+            .flat_map(|set| set.tools())
+            .map(|t| t.name().to_string())
+            .collect();
+        let missing: Vec<&str> = MUST_ASK
+            .iter()
+            .copied()
+            .filter(|n| !present.contains(*n))
+            .filter(|n| !ABSENT_BY_BUILD.contains(n))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "these names are gated here but no platform tool answers to them: \
+             {missing:?} — rename the entry, or the tool escaped the gate"
+        );
+    }
+
+    /// The reverse direction: a tool that only observes must not demand approval.
+    ///
+    /// Without this, the fix for the first test would be "mark everything
+    /// requires_approval", which passes the gate and makes the product unusable.
+    #[test]
+    fn observation_tools_stay_unapproved() {
+        const READS_ONLY: &[&str] = &[
+            "macos_accessibility",
+            "windows_accessibility",
+            "linux_x11_accessibility",
+            "linux_wayland_accessibility",
+            "macos_screenshot",
+            "windows_screenshot",
+            "linux_x11_screenshot",
+            "linux_wayland_screenshot",
+            "ios_screenshot",
+            "ios_list_devices",
+            "system_inspect",
+            "log_analyzer",
+            "network_diag",
+        ];
+
+        let mut checked = 0;
+        for set in every_compiled_toolset() {
+            for tool in set.tools() {
+                let name = tool.name().to_string();
+                if !READS_ONLY.contains(&name.as_str()) {
+                    continue;
+                }
+                checked += 1;
+                let caps = tool.capabilities();
+                assert!(
+                    !caps.requires_approval,
+                    "{name} only observes but asks for approval — that trains \
+                     people to approve without reading"
+                );
+                assert!(caps.read_only, "{name} only observes but is not read_only");
+            }
+        }
+        assert!(checked >= 8, "only {checked} observation tools were found");
     }
 
     #[cfg(target_os = "macos")]
-    {
-        sets.push(Box::new(MacosToolset::new()));
-    }
+    mod macos_screenshot_registry_tests {
+        use crate::computer::platform::macos::screenshot::ScreenshotTool;
+        use crate::tools::{ToolContext, ToolRegistry};
+        use std::sync::Arc;
 
-    #[cfg(target_os = "windows")]
-    {
-        sets.push(Box::new(WindowsToolset::new()));
-    }
-
-    // Mobile bridges are platform-agnostic (depend on external CLI tools)
-    sets.push(Box::new(AndroidToolset::new()));
-    sets.push(Box::new(IosToolset::new()));
-
-    sets
-}
-
-/// Build a human-readable summary of the current host environment
-/// and which capability sets are available.
-pub fn host_environment_summary() -> String {
-    host_environment_summary_for(None)
-}
-
-/// The same summary, told which machine the desktop tools actually act on.
-///
-/// When `desktop_os` names a machine other than this one, the line says so and
-/// the host's own capability sets are left out: they are not what the agent can
-/// use. Without that, a gateway on macOS reaching a Linux container over SSH
-/// tells the model "Host: macos", and the model asks for `Terminal` — an
-/// application the Linux box does not have. The summary is the model's only
-/// statement about which programs exist, so it must describe the computer the
-/// tools reach, not the one the gateway runs on.
-pub fn host_environment_summary_for(desktop_os: Option<&str>) -> String {
-    use std::fmt::Write;
-
-    let mut buf = String::new();
-    let local_os = std::env::consts::OS;
-    let _ = writeln!(&mut buf, "Host: {local_os} ({})", std::env::consts::ARCH);
-
-    let remote = desktop_os.filter(|os| *os != local_os);
-    let Some(remote_os) = remote else {
-        // Desktop and host are the same machine: list what is available as
-        // before.
-        let sets = all_known_toolsets();
-        if sets.is_empty() {
-            let _ = writeln!(&mut buf, "No OS-specific platform tool sets compiled.");
-            return buf;
+        #[tokio::test]
+        async fn test_screenshot_timing_via_registry() {
+            let ctx = ToolContext::default();
+            let mut registry = ToolRegistry::new();
+            registry.register(Box::new(ScreenshotTool::new()));
+            let result = registry
+                .execute("macos_screenshot", serde_json::json!({}), &ctx)
+                .await;
+            assert!(result.is_some(), "tool should be found");
+            assert!(result.unwrap().is_ok(), "screenshot should succeed");
         }
 
-        let mut available = Vec::new();
-
-        for set in sets {
-            if set.is_available() {
-                available.push(capability_row(set.id(), set.name(), set.tool_groups()));
-            }
-        }
-
-        if !available.is_empty() {
-            let _ = writeln!(&mut buf, "Available capabilities:");
-            for row in &available {
-                let _ = write!(&mut buf, "{row}");
-            }
-        }
-
-        return buf;
-    };
-
-    // A remote desktop: name it, and say plainly that the host's own
-    // application names do not apply.
-    let _ = writeln!(
-        &mut buf,
-        "Desktop: {remote_os} on a remote host, reached over SSH from this {local_os} \
-         machine."
-    );
-    let _ = writeln!(
-        &mut buf,
-        "All desktop actions (`computer`, `computer_run`, `screen_state`) operate on that \
-         {remote_os} machine. Its programs, paths and window manager are {remote_os} ones: do \
-         not name {local_os} applications or use {local_os} paths."
-    );
-    buf
-}
-
-/// One set's row in the host summary, with the groups it holds back.
-///
-/// Most of a large set is not advertised, and a model that cannot see a tool
-/// cannot ask for it. Naming the groups is what turns the tiering into a
-/// choice instead of a blind spot: the tool itself is withheld, but the fact
-/// that it exists is not.
-fn capability_row(id: &str, name: &str, groups: &[ToolGroupSpec]) -> String {
-    use std::fmt::Write;
-
-    let mut row = format!("  - {name} ({id})\n");
-    for group in groups {
-        let _ = writeln!(
-            &mut row,
-            "      · {} — {} (not advertised yet; open with \
-             `list_capabilities {{\"open\": \"{}\"}}`)",
-            group.id, group.about, group.id
-        );
-    }
-    row
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_set_row_names_the_groups_it_holds_back() {
-        // A tool nobody advertises is only usable if something says it exists.
-        // The summary must name the groups — and the open-call that reveals
-        // them — or the tiering is a blind spot rather than a choice.
-        let android = all_known_toolsets()
-            .into_iter()
-            .find(|set| set.id() == "android")
-            .expect("the android set is always known");
-        assert!(!android.tool_groups().is_empty(), "android declares no groups");
-
-        let row = capability_row("android", "Android Device Bridge", android.tool_groups());
-        for group in android.tool_groups() {
-            assert!(row.contains(group.id), "{} missing from:\n{row}", group.id);
-            assert!(row.contains(group.about), "{} about missing", group.id);
-        }
-        assert!(row.contains("list_capabilities"), "{row}");
-    }
-
-    #[test]
-    fn a_set_with_no_groups_adds_no_lines() {
-        let row = capability_row("ios", "iOS Device Bridge", &[]);
-        assert_eq!(row.lines().count(), 1, "{row}");
-        assert!(!row.contains("list_capabilities"), "{row}");
-    }
-
-    #[test]
-    fn a_remote_desktop_of_another_os_is_named_instead_of_the_host() {
-        // A macOS gateway driving a Linux container told the model "Host:
-        // macos", and the model asked to launch `Terminal` — a program the
-        // Linux box does not have. The summary must describe the computer the
-        // tools reach.
-        let local = std::env::consts::OS;
-        let other = if local == "linux" { "macos" } else { "linux" };
-
-        let summary = host_environment_summary_for(Some(other));
-        assert!(summary.contains(other), "{summary}");
-        assert!(
-            summary.contains("remote"),
-            "the summary must say the desktop is remote:\n{summary}"
-        );
-        assert!(
-            !summary.contains("Available capabilities:"),
-            "the host's own sets are not what the agent can use:\n{summary}"
-        );
-    }
-
-    #[test]
-    fn a_desktop_on_this_host_lists_capabilities_as_before() {
-        let local = std::env::consts::OS;
-        // Naming this host is the same as naming nothing: same machine, so the
-        // ordinary capability list is right.
-        for desktop_os in [None, Some(local)] {
-            let summary = host_environment_summary_for(desktop_os);
-            assert!(summary.starts_with("Host: "), "{summary}");
-            assert!(!summary.contains("remote"), "{summary}");
+        #[tokio::test]
+        async fn test_screenshot_timing_with_filter() {
+            let ctx = ToolContext::default();
+            use crate::security::content_filter::ContentFilter;
+            let mut registry =
+                ToolRegistry::new().with_content_filter(Arc::new(ContentFilter::default()));
+            registry.register(Box::new(ScreenshotTool::new()));
+            let result = registry
+                .execute("macos_screenshot", serde_json::json!({}), &ctx)
+                .await;
+            assert!(result.is_some(), "tool should be found");
+            assert!(result.unwrap().is_ok(), "screenshot should succeed");
         }
     }
 }

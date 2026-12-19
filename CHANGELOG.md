@@ -11,6 +11,179 @@ if no section matches, the release falls back to auto-generated notes.
 
 ## [Unreleased]
 
+### Security
+
+- **`allow_apps` boundary holes closed**: PID-only process actions and window
+  actions (whose `title_pattern` is not an owning app) are now unresolved and
+  refused under a non-empty allowlist instead of slipping through.
+- **Sensitive-UI actions refused by default**: a step whose target is flagged
+  by the sensitive-UI scan is refused before dispatch unless the session opts
+  in (`SessionConfig::allow_sensitive_targets` / `ComputerUseLoop::with_sensitive_targets_allowed`).
+  Previously the flag was advisory and only carried on the outcome/prompt.
+- **Script injection fixes**: AppleScript/PowerShell interpolations are escaped
+  through shared helpers (remote macOS typing, macOS desktop/notification
+  scripts, Windows notifications), and Linux log search/inspection pass
+  arguments directly via argv instead of `$SHELL -c`.
+- **Download sanity/atomicity**: ONNX models and auto-downloaded FFmpeg archives
+  reject empty/HTML bodies, write to a temp sibling and rename; truncated
+  writes no longer become accepted cached files.
+- **UTF-8-safe previews**: clipboard/log truncation counts characters rather
+  than slicing bytes (no panic on CJK/emoji boundaries).
+
+- **New workspace crate `crates/syscity-computer`** (driver-layer slices):
+  the adapter trait/errors, `types`, `display`, `element_index`, `budget`,
+  `verification`, `sensitive_ui`, `app_scope`, tree budget/render,
+  screenshot encoder, screen recorder, watch/watch-registry, perception
+  hub, wait helpers, the step session, `ComputerUseLoop` orchestration,
+  execution control (`ExecutionController`/`RuntimeState`), desktop approval
+  task-local (`DesktopGrant`), the page actor seam, rule-based failure
+  reflection, rollback snapshots, system monitoring, the headless adapter,
+  macOS/Linux/Windows platform adapters (with macOS hit-test and permission
+  helpers), shared platform screen-verdict rules, the AT-SPI2 reader, remote SSH control adapter, OSWorld HTTP
+  remote desktop adapter, image budget, recording supervisor, run budget,
+  run registry, run checkpoints/`RunStore`, failure/badcase records,
+  handoff notes, replay preflight, the optional-vision model downloader,
+  OCR (`RapidOcr`/`ocr_file`), OmniParser detector and preprocessing modules,
+  all macOS/Windows/X11/Wayland/Linux platform tool implementations plus
+  file/target locking primitives, the Android ADB toolset implementation,
+  device-bridge core, ask-to-human queue, mobile-control config, memory
+  effectiveness, browser navigation guard, and the platform tool-set
+  manifests (constraints, scopes, tool lists, groups, `all_known_toolsets`
+  and host environment summary) now live in an independent crate; root
+  `src/computer/platform` is reduced to the agent-exposure policy and
+  `PlatformCapabilityRegistry` facade;
+  `syscity::computer::*`, `computer::platform::*` and `tools::target_lock`/
+  `file_lock` re-export them unchanged. Vision model settings accept the
+  `VisionConfigLike` trait (`model_dir`/`mode`/`ocr`), and the
+  `check-ort-cpu-pin.sh` guard now points at the crate's single
+  `cpu_session()` helper. Platform adapters call `NativePlatformBackend`
+  with typed `PlatformTool` operations; root keeps only `PlatformToolSet`
+  exposure, capability metadata and thin `Tool` bridge impls. Root-only
+  pieces stay injected through seams (`ReadBackOcr`, `VisionConfigLike`,
+  `WorkspacePaths`/`RecordingSession`, and `RunBudgetConfig` re-exported by
+  root config).fig). CI and `scripts/ci-check.sh` run the crate's tests with and
+  without `vision`.
+
+### Removed
+
+- Unwired computer modules `audio` (cpal microphone capture), `network`,
+  `fs_watch`, `log_aggregator` and `ProcessMonitor` in `system.rs`, plus their
+  exports/tests and the now-unused `cpal` dependency. They had no production
+  callers; removal trims dead surface and dependency weight.
+
+### Fixed
+
+- **Unified screenshot verification diff semantics**: `VerificationEngine`
+  (`ScreenshotChanged`/`ScreenshotStable`) and `WaitCondition::ScreenshotStable`
+  now use the shared block-level `pixel_diff` with `max_pixel_diff` as a
+  percentage of changed 32×32 blocks (0–100); decode failures establish
+  nothing instead of reporting change. Byte-level `compute_screenshot_diff` is
+  removed, and `screen_state.rs` moved into `syscity-computer` (re-exported
+  from `syscity::computer::vision`).
+
+- **Downloaded FFmpeg executable magic**: archive extraction now verifies
+  ELF/Mach-O/PE header bytes before installing/running the binary; new test.
+
+- **Reflection trace/checkpoint**: failure reflection computed by the session
+  is appended to the recorded step result so run traces, checkpoints and
+  handoff notes keep the root cause instead of dropping it after
+  `StepOutcome`.
+- **AudioCapture lifecycle**: `Drop` stops the capture loop and a second
+  `start()` refuses while running (was leaking blocking capture threads).
+
+- **Action dispatch helper**: Windows and Linux adapters now route their 39
+  standard desktop-control/clipboard arms through `common::run_action_tool`
+  (one missing-tool/error/success mapping implementation, net -447 lines).
+
+- **Rollback/snapshot paths wired**: new `[computer] snapshot_paths` config
+  list gives ComputerTool sessions and RunExecutor runs a per-run
+  RollbackManager with those snapshot paths, so pre-action filesystem
+  snapshots, `undo`, and auto-rollback actually run when configured (empty by
+  default keeps the old no-op behavior). Filesystem-only, never UI state.
+
+- **P2 follow-ups**: tree-budget priority now ranks by area visible inside
+  the display layout (mostly off-screen windows no longer outrank smaller
+  visible ones); the `computer` tool description only advertises implemented
+  actions; removed the unused Windows adapter file-watcher field; added a
+  shared wait-loop regression test.
+
+- **Verification/adapter cleanup**: removed the unused
+  `VerificationEngine::execute_with_verification` retry/reflection path (the
+  session path only uses `verify`); `VerificationCriteria::UiTreeContains` now
+  walks nested trees; shared `accessibility_via_tool` handles accessibility
+  tool invocation/error mapping for macOS/Windows/X11/Wayland.
+
+- **P2 adapter deduplication**: `WaitHost`/`wait_for_condition` now owns the
+  poll loop and most wait conditions for every desktop adapter;
+  `resolve_snapshot_target` and `screenshot_via_tool` replace duplicated
+  snapshot-resolution and screenshot-tool boilerplate in the macOS/Windows/X11/
+  Wayland adapters (and fixed the Linux `wait_for` match accidentally missing
+  ProcessExited/ScreenshotStable on Wayland and duplicating them on X11).
+
+- **macOS clicks use CoreGraphics**: left/right/middle single and double
+  clicks are posted with the requested button and click state (previously the
+  AppleScript path only left-clicked; right/middle now work instead of being
+  rejected). X11/Wayland accessibility reads now honor the `app` argument
+  through the AT-SPI registry. Removed explicitly unwired
+  `server_operator`/`LinuxSystemInspector` modules and dead Windows helper
+  functions.
+
+- **Platform follow-ups**: Windows window screenshots read the window rectangle
+  via `GetWindowRect` (no silent full-screen fallback); `macos_screenshot`
+  rejects `window` explicitly, supports `-D display`, and macOS `CloseWindow`
+  locates the window by title instead of treating the title as an app name;
+  Linux firewall `list` refuses unsupported backends instead of parsing
+  `iptables` output; the Linux D-Bus notification listener parses
+  app/icon/summary/body in wire order (and urgency from byte/int32 hints);
+  iOS tools honor the schema `udid` argument and use the platform temp
+  directory; remote SSH and display probes set `kill_on_drop` and launch
+  commands honor the configured timeout.
+- **Run telemetry/lifecycle**: `RunState`/`computer.status` expose last
+  decision first-token/total latency; a loop-started perception hub is
+  detached from the session when the run ends; `RunBudget` repeated-image
+  tracking and `CaptureGuard` cleanup hardened.
+
+- **Vision API coordinate mapping on downscaled captures**: boxes returned for
+  the resized image are mapped using the encoded dimensions, and `pixel_diff`
+  marks undecodable frames as `decode_failed` (unverifiable) instead of 100%
+  changed; the no-vision byte fallback fixes its sample denominator and length
+  handling, and PNG/JPEG dimensions are read from headers when passing through.
+- **Image encoding**: JPEG conversion now composites alpha over white; the
+  screenshot encoder honors its PNG preference for `Local` and treats
+  `SYSCITY_LOCAL_MODE=0`/`false` as unset.
+- **Resume actually continues**: resuming a `MaxSteps` run requires a higher
+  `max_steps` (or a higher config value) and a `Budget` run requires room in
+  the budget; otherwise a clear `RUN_CEILING_REACHED` / `RUN_BUDGET_EXHAUSTED`
+  error is returned instead of a zero-step no-op.
+- **Verification truthfulness**: `Wait` and `Screenshot`/`PointerMove` honor
+  `ActionResult.success`; a truncated wait is no longer `Verified`;
+  `score_evidence` no longer promotes an unverified driver `Confirmed` to
+  `Confirmed`; undecodable frames are `Unverifiable`.
+- **Batch stops on an intermediate `ActionResult::error`**; refusal evidence is
+  carried on `ActionResult` so traces/checkpoints keep rung/effect; `undo_steps`
+  only drops snapshot bookkeeping after rollback succeeds; failed
+  `pointer_move` keeps the hover-probe state.
+- **Streaming pipeline (#375) hardening**: stale-decision discard preserves
+  steers and steers persist across steps; the pre-dispatch tree is stamped
+  with the sequence read *before* the tree read; `PerceptionConfig` threshold
+  and floor govern settle consistently; `event_driven_settle` reports the path
+  actually used; chunk usage read before the early decision return; stale
+  discards are capped; per-step time budget is applied in `run_executor` and
+  covers app-boundary/ladder/safety/reread calls; `StepTiming` is surfaced in
+  the tool result data; `LoopConfig.screenshot_region` is honored.
+- **Platform correctness**: macOS accessibility rows keep 11 columns with
+  sanitized fields (`clean` prevents `|`/newline corruption); Windows UIA
+  reports `children_count`/`truncated` and honors click buttons/scroll axes;
+  macOS rejects unimplemented right/middle buttons instead of sending left;
+  `wait_for` handles all conditions recursively; Wayland implements `move`
+  and refuses/reports scrolling, dragging and clicks honestly; X11 scroll
+  checks command results; headless Linux starts Xvfb through the factory,
+  reports crop dimensions honestly and guards drag release; recorder resets
+  its running flag on failed start, aborts a stuck capture task and bounds
+  encoder finish; `record_stop` only reports a video that exists.
+- **Tests**: contract tests for the allowlist holes, script/UTF-8 helpers,
+  argv-only log search, API resize mapping, decode-failure handling, streaming
+  usage, batch error stop, resume ceilings, and sensitive-target refusal/opt-in.
 ### Added
 
 - **Low-latency streaming computer pipeline** (opt-in, off by default):

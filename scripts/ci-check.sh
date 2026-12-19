@@ -124,6 +124,7 @@ check "fmt" cargo fmt -- --check
 # resolved to a newer release than CI's 1.97 and failed the mirror on lints CI
 # never reports (scripts/check-toolchain-parity.sh now rejects that drift).
 check "clippy" cargo clippy --all-features -- -D warnings
+check "clippy (syscity-computer)" cargo clippy -p syscity-computer --all-features -- -D warnings
 check "toolchain-parity" ./scripts/check-toolchain-parity.sh
 check "static-analysis" ./scripts/static-analysis.sh
 # CI runs these two as their own jobs; the mirror skipped both, so a local
@@ -149,6 +150,8 @@ check "cargo check (default)" cargo check
 # ── Jobs: test + test-macos (ci.yml `test` / `test-macos`) ─────────────────
 if $RUN_TESTS; then
     check "tests (all-features)" cargo test --all-features -- --skip e2e:: --nocapture
+    check "tests (syscity-computer)" cargo test -p syscity-computer -- --nocapture
+    check "tests (syscity-computer vision)" cargo test -p syscity-computer --features vision -- --nocapture
     # The chat journeys run against the mock provider when no real one is
     # configured, so they belong here. `browser_chat_tests` is the exception:
     # it needs a real Chrome, and self-skips without one — a self-skip inside a

@@ -48,6 +48,10 @@ pub struct ComputerTool {
     /// Whether a step may read a typed value back off the screen
     /// (`[computer.vision]`). See [`ReadBack`].
     read_back: ReadBack,
+    /// Filesystem paths snapshotted before each mutating step (`[computer]
+    /// snapshot_paths`). Empty means no snapshots; a session created with a
+    /// non-empty list gets its own rollback manager for `undo`/auto-rollback.
+    snapshot_paths: Vec<String>,
 }
 
 impl ComputerTool {
@@ -59,7 +63,15 @@ impl ComputerTool {
             recording: None,
             allow_apps: Arc::new(crate::computer::app_scope::AppAllowlist::default()),
             read_back: ReadBack::default(),
+            snapshot_paths: Vec::new(),
         }
+    }
+
+    /// Set the filesystem paths snapshotted before mutating steps and attach
+    /// a per-session rollback manager when non-empty.
+    pub fn with_snapshot_paths(mut self, paths: Vec<String>) -> Self {
+        self.snapshot_paths = paths;
+        self
     }
 
     /// Set what `[computer.vision]` allows for reading a field back.
@@ -135,11 +147,13 @@ impl ComputerTool {
                     // across calls, and a ceiling set here would belong to
                     // whichever call happened to create it. The per-call
                     // budget is passed to `execute_with_budget` instead.
-                    let session = ComputerSession::new(adapter).with_config(
+                    let mut session = ComputerSession::new(adapter).with_config(
                         crate::computer::session::SessionConfig {
                             delivery,
                             allow_apps: self.allow_apps.as_ref().clone(),
                             read_back: self.read_back.clone(),
+                            read_back_ocr: crate::computer::vision::read_back_ocr_backend(),
+                            snapshot_paths: self.snapshot_paths.clone(),
                             // This tool passed the gate before any action was
                             // dispatched, and the adapter drives the screen by
                             // calling other approval-gated tools. Carrying the
@@ -150,6 +164,21 @@ impl ComputerTool {
                             ..Default::default()
                         },
                     );
+                    if !self.snapshot_paths.is_empty() {
+                        match crate::computer::RollbackManager::new() {
+                            Ok(manager) => {
+                                session = session.with_rollback_manager(Arc::new(
+                                    tokio::sync::Mutex::new(manager),
+                                ));
+                            }
+                            Err(e) => {
+                                tracing::warn!(
+                                    "computer snapshots disabled: rollback manager could not be \
+                                     created: {e}"
+                                );
+                            }
+                        }
+                    }
                     match page {
                         // The page belongs to the conversation, not to the
                         // session key: the browser tool files tabs under the
@@ -171,7 +200,7 @@ impl Tool for ComputerTool {
     }
 
     fn description(&self) -> &str {
-        r#"Perform desktop automation operations: capture screenshots, move and click the mouse, type text, press keyboard shortcuts, scroll, drag, manage windows, launch applications, read UI accessibility trees, query system status, list/kill processes, test network connectivity, list firewall rules, manage file watchers, and browse files.
+        r#"Perform desktop automation operations: capture screenshots, move and click the mouse, type text, press keyboard shortcuts, scroll, drag, manage windows, launch applications, read UI accessibility trees, query system status, and list/kill/restart processes.
 
 Use the `action` parameter to choose the operation. Each action uses its own set of parameters — see the action enum descriptions for details.
 
@@ -925,6 +954,7 @@ async fn build_tool_result(outcome: StepOutcome, action: &str) -> ToolExecutionR
         verification,
         settle_ms,
         budget,
+        timing,
         ..
     } = outcome;
 
@@ -1020,6 +1050,7 @@ async fn build_tool_result(outcome: StepOutcome, action: &str) -> ToolExecutionR
         if let Some(settle_ms) = settle_ms {
             obj.insert("settle_ms".to_string(), json!(settle_ms));
         }
+        obj.insert("timing".to_string(), serde_json::to_value(timing).unwrap_or_default());
         // What the step had and what it spent. A caller that sees a slow
         // step can tell "the desktop was slow" from "the ceiling was tight".
         if let Some(budget) = budget {
@@ -1879,5 +1910,30 @@ mod tests {
             .await
             .unwrap();
         assert!(!result.output.contains("[verification]"));
+    }
+
+    /// `[computer] snapshot_paths` reaches the tool's session with a rollback
+    /// manager, so a mutating step snapshots files and `undo` restores them.
+    #[tokio::test]
+    async fn snapshot_paths_enable_undo_on_the_tool_session() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("notes.txt");
+        tokio::fs::write(&file, "before").await.expect("write");
+
+        let tool = mock_tool().with_snapshot_paths(vec![file.to_string_lossy().to_string()]);
+        let ctx = ToolContext::default();
+        tool.execute(json!({"action": "click", "x": 10, "y": 10}), &ctx)
+            .await
+            .expect("click runs");
+
+        tokio::fs::write(&file, "after").await.expect("rewrite");
+        tool.execute(json!({"action": "undo"}), &ctx)
+            .await
+            .expect("undo runs");
+        assert_eq!(
+            tokio::fs::read_to_string(&file).await.expect("read"),
+            "before",
+            "undo restored the configured snapshot path"
+        );
     }
 }

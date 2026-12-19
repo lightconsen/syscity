@@ -1,0 +1,45 @@
+[package]
+name = "syscity-computer"
+version = "0.3.28"
+edition = "2021"
+rust-version = "1.97"
+authors = ["Syscity Contributors"]
+description = "Driver-layer computer-use types, adapter trait, session primitives and pure helpers"
+license = "Apache-2.0"
+repository = "https://github.com/lightconsen/syscity.git"
+
+[dependencies]
+async-trait = "0.1"
+base64 = "0.23"
+chrono = "0.4"
+dirs = "7.0"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"], optional = true }
+ndarray = { version = "0.17", optional = true }
+ort = { version = "2.0.0-rc.15", optional = true }
+hex = "0.4"
+reqwest = { version = "0.12", features = ["json", "rustls-tls", "stream", "blocking", "multipart"], default-features = false }
+rand = "0.10"
+regex = "1"
+resvg = "0.50"
+url = "2"
+roxmltree = "0.21"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.11"
+sysinfo = "0.40"
+thiserror = "2.0"
+tokio = { version = "1.35", features = ["full"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+tracing = "0.1"
+uuid = { version = "1.6", features = ["v4", "serde"] }
+
+[features]
+default = []
+vision = ["dep:image", "dep:ndarray", "dep:ort"]
+
+[dev-dependencies]
+axum = "0.7"
+tempfile = "3.10"
+
+[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
+zip = "9"

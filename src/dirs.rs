@@ -373,6 +373,20 @@ pub struct InvalidProfile {
     pub reason: &'static str,
 }
 
+impl syscity_computer::paths::WorkspacePaths for SyscityPaths {
+    fn workspace_data_dir(&self) -> PathBuf {
+        SyscityPaths::workspace_data_dir(self)
+    }
+
+    fn artifacts_dir(&self) -> PathBuf {
+        SyscityPaths::artifacts_dir(self)
+    }
+
+    fn computer_runs_dir(&self) -> PathBuf {
+        SyscityPaths::computer_runs_dir(self)
+    }
+}
+
 impl std::fmt::Display for InvalidProfile {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "invalid profile name {:?}: {}", self.name, self.reason)
@@ -478,7 +492,15 @@ pub fn installed_paths() -> Option<Arc<SyscityPaths>> {
 }
 
 pub fn set_default_paths(paths: Arc<SyscityPaths>) -> Result<(), Arc<SyscityPaths>> {
-    DEFAULT_PATHS.set(paths)
+    let lock_root = paths.data_dir().join("locks");
+    let memory_dir = paths.memory_dir();
+    let result = DEFAULT_PATHS.set(paths);
+    if result.is_ok() {
+        let _installed = syscity_computer::paths::set_lock_root(lock_root);
+        let _memory = syscity_computer::paths::set_installed_memory_dir(memory_dir);
+        let _ = crate::computer::platform_tool_bridge::install_process_backend();
+    }
+    result
 }
 
 /// Resolve the base directory from the `SYSCITY_HOME` override value,

@@ -824,6 +824,52 @@ async fn an_app_off_the_allowlist_is_refused_before_dispatch() {
     assert!(outcome.result.message.contains("allow_apps"), "{}", outcome.result.message);
 }
 
+/// A process identified only by pid carries no application claim. The
+/// allowlist must refuse it instead of reading "no app named" as "no app to
+/// check" and letting it reach the adapter.
+#[tokio::test]
+async fn a_pid_only_process_action_is_refused_under_an_allowlist() {
+    let adapter = Arc::new(ContractAdapter::new(ENABLED, true));
+    let outcome = scoped_session(adapter.clone(), &["Safari"])
+        .execute(DesktopAction::KillProcess {
+            pid: Some(4242),
+            name: None,
+            force: true,
+        })
+        .await
+        .expect("a refusal is an outcome");
+
+    assert!(
+        adapter.delivered().is_empty(),
+        "a refused process action must not reach the adapter: {:?}",
+        adapter.delivered()
+    );
+    assert_eq!(outcome.evidence.as_ref().map(|e| e.effect), Some(ActionEffect::Refused));
+    assert!(outcome.result.message.contains("allow_apps"), "{}", outcome.result.message);
+}
+
+/// A window title pattern is not an application name: naming the allowed app
+/// in `title_pattern` must not admit a window action the platform cannot
+/// attribute to that app.
+#[tokio::test]
+async fn a_window_action_whose_owner_cannot_be_established_is_refused() {
+    let adapter = Arc::new(ContractAdapter::new(ENABLED, true));
+    let outcome = scoped_session(adapter.clone(), &["Safari"])
+        .execute(DesktopAction::CloseWindow {
+            title_pattern: "Safari".to_string(),
+        })
+        .await
+        .expect("a refusal is an outcome");
+
+    assert!(
+        adapter.delivered().is_empty(),
+        "a refused window action must not reach the adapter: {:?}",
+        adapter.delivered()
+    );
+    assert_eq!(outcome.evidence.as_ref().map(|e| e.effect), Some(ActionEffect::Refused));
+    assert!(outcome.result.message.contains("allow_apps"), "{}", outcome.result.message);
+}
+
 /// The listed app passes the boundary: the same click is delivered.
 #[tokio::test]
 async fn a_listed_app_passes_the_boundary() {

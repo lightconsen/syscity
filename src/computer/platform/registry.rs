@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 
 use super::{OsControlScope, PlatformToolSet, ToolConflictStrategy};
+use crate::computer::platform_tool_bridge::wrap_platform_tool;
 use crate::tools::ToolRegistry;
 
 /// Registry of all platform tool sets, with runtime environment detection.
@@ -121,6 +122,7 @@ impl PlatformCapabilityRegistry {
         let mut seen = HashSet::new();
         for set in sets {
             for tool in set.tools() {
+                let tool = wrap_platform_tool(tool);
                 let name = tool.name().to_string();
                 if seen.contains(&name) {
                     match strategy {
@@ -209,7 +211,7 @@ mod tests {
             }))
         }
 
-        fn tools(&self) -> Vec<Box<dyn crate::tools::Tool>> {
+        fn tools(&self) -> Vec<Box<dyn syscity_computer::platform_tools::Tool>> {
             Vec::new()
         }
 

@@ -21,6 +21,9 @@
 //!   with another action is the one that wanders a screen doing damage. The
 //!   prompt makes "I cannot" a first-class reply, and the parser honours it.
 
+pub use syscity_computer::describe::describe_action;
+pub(crate) use syscity_computer::describe::summary_of;
+
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -588,7 +591,11 @@ impl ModelDriver {
                         }
                         None => (shot.width as f64, shot.height as f64, None),
                     };
-                    let scaled = image.width != area_w as u32 || image.height != area_h as u32;
+                    // Unknown dimensions (a passthrough build that could
+                    // not read the header) say nothing about scale.
+                    let known = image.width > 0 && image.height > 0;
+                    let scaled =
+                        known && (image.width != area_w as u32 || image.height != area_h as u32);
                     if !scaled {
                         String::new()
                     } else {
@@ -735,6 +742,12 @@ impl ModelDriver {
                     if let Some(err) = chunk.error {
                         return Err(DriverError::Provider(err));
                     }
+                    // Take usage before parsing content: providers that put
+                    // usage on the same chunk as the final content delta had
+                    // it dropped because the early return ran first.
+                    if chunk.usage.is_some() {
+                        usage = chunk.usage;
+                    }
                     if (chunk.content.is_some() || chunk.reasoning_content.is_some())
                         && first_token_ms.is_none()
                     {
@@ -757,9 +770,6 @@ impl ModelDriver {
                                 total_ms: started.elapsed().as_millis() as u64,
                             });
                         }
-                    }
-                    if chunk.usage.is_some() {
-                        usage = chunk.usage;
                     }
                     if chunk.is_done {
                         break;
@@ -868,18 +878,6 @@ fn render_step(record: &StepRecord) -> String {
     )
 }
 
-/// Trim a tool message to something that fits on one prompt line.
-fn summary_of(message: &str) -> String {
-    let flat = message.replace(['\n', '\r'], " ");
-    let mut chars = flat.chars();
-    let head: String = chars.by_ref().take(120).collect();
-    if chars.next().is_some() {
-        format!("{head}…")
-    } else {
-        head
-    }
-}
-
 /// How many windows a `list_windows` step prints into the prompt.
 ///
 /// A desktop with forty windows is not a list the model can use — it needs the
@@ -974,81 +972,6 @@ fn typed_window_list(windows: &[serde_json::Value]) -> String {
 }
 
 /// A short human-readable form of an action, for the history lines.
-pub fn describe_action(action: &DesktopAction) -> String {
-    match action {
-        DesktopAction::Click { target, .. } => format!("click {}", describe_target(target)),
-        DesktopAction::DoubleClick { target, .. } => {
-            format!("double-click {}", describe_target(target))
-        }
-        DesktopAction::Hover { target } => format!("hover {}", describe_target(target)),
-        DesktopAction::PointerMove { to } => format!("move the pointer to ({}, {})", to.x, to.y),
-        DesktopAction::Type { text, target } => {
-            let preview = summary_of(text);
-            match target {
-                Some(t) => format!("type {:?} into {}", preview, describe_target(t)),
-                None => format!("type {:?}", preview),
-            }
-        }
-        DesktopAction::KeyPress { keys } => format!("press {}", keys.join("+")),
-        DesktopAction::Scroll { target, direction, amount } => format!(
-            "scroll {} by {} at {}",
-            direction_word(*direction),
-            amount,
-            describe_target(target)
-        ),
-        DesktopAction::Drag { from, to } => {
-            format!("drag {} to {}", describe_target(from), describe_target(to))
-        }
-        DesktopAction::ReadUiTree { app } => match app {
-            Some(app) => format!("read the UI tree of {app}"),
-            None => "read the UI tree".to_string(),
-        },
-        DesktopAction::LaunchApp { name, .. } => format!("launch {name}"),
-        DesktopAction::ActivateWindow { title_pattern } => {
-            format!("activate the window {title_pattern:?}")
-        }
-        DesktopAction::CloseWindow { title_pattern } => {
-            format!("close the window {title_pattern:?}")
-        }
-        DesktopAction::ListWindows => "list windows".to_string(),
-        DesktopAction::GetWindowGeometry { title_pattern } => {
-            format!("measure the window {title_pattern:?}")
-        }
-        DesktopAction::MoveWindow { title_pattern, .. } => {
-            format!("move the window {title_pattern:?}")
-        }
-        DesktopAction::ResizeWindow { title_pattern, .. } => {
-            format!("resize the window {title_pattern:?}")
-        }
-        DesktopAction::MinimizeWindow { title_pattern } => {
-            format!("minimize the window {title_pattern:?}")
-        }
-        DesktopAction::MaximizeWindow { title_pattern } => {
-            format!("maximize the window {title_pattern:?}")
-        }
-        DesktopAction::Screenshot { .. } => "take a screenshot".to_string(),
-        other => format!("{other:?}"),
-    }
-}
-
-fn describe_target(target: &ClickTarget) -> String {
-    match target {
-        ClickTarget::ElementId(id) => format!("[{id}]"),
-        ClickTarget::ElementLabel(label) => format!("{label:?}"),
-        ClickTarget::ElementRoleLabel { role, label } => format!("{role} {label:?}"),
-        ClickTarget::Coordinate(p) => format!("({}, {})", p.x, p.y),
-    }
-}
-
-fn direction_word(direction: ScrollDirection) -> &'static str {
-    match direction {
-        ScrollDirection::Up => "up",
-        ScrollDirection::Down => "down",
-        ScrollDirection::Left => "left",
-        ScrollDirection::Right => "right",
-    }
-}
-
 /// The wire format the model is asked to produce.
 ///
 /// A step carries one action or a short list of them. Both are accepted, and
@@ -3542,6 +3465,9 @@ mod tests {
         /// `is_done` hangs here, an incremental one has already returned.
         hang: bool,
         stream_fails: bool,
+        /// Attach usage to the first chunk, as providers that put usage on the
+        /// final content chunk do.
+        usage_on_first: bool,
         complete_answer: String,
         stream_requests: std::sync::Mutex<Vec<CompletionRequest>>,
         complete_requests: std::sync::Mutex<Vec<CompletionRequest>>,
@@ -3553,6 +3479,7 @@ mod tests {
                 chunks: chunks.iter().map(|c| c.to_string()).collect(),
                 hang,
                 stream_fails: false,
+                usage_on_first: false,
                 complete_answer: r#"{"decision": "done", "message": "from complete"}"#.to_string(),
                 stream_requests: std::sync::Mutex::new(Vec::new()),
                 complete_requests: std::sync::Mutex::new(Vec::new()),
@@ -3599,12 +3526,21 @@ mod tests {
             let chunks: Vec<crate::providers::CompletionChunk> = self
                 .chunks
                 .iter()
-                .map(|delta| crate::providers::CompletionChunk {
+                .enumerate()
+                .map(|(index, delta)| crate::providers::CompletionChunk {
                     content: Some(delta.clone()),
                     reasoning_content: None,
                     tool_calls: None,
                     is_done: false,
-                    usage: None,
+                    usage: if self.usage_on_first && index == 0 {
+                        Some(crate::providers::Usage {
+                            prompt_tokens: 7,
+                            completion_tokens: 3,
+                            ..Default::default()
+                        })
+                    } else {
+                        None
+                    },
                     error: None,
                 })
                 .collect();
@@ -3695,5 +3631,20 @@ mod tests {
         let (_system, user) = driver().render_prompt(&s, &ctx(true));
         assert!(user.contains("use the blue button instead"), "{user}");
         assert!(user.contains("User instructions"), "{user}");
+    }
+
+    #[tokio::test]
+    async fn streaming_usage_on_a_content_chunk_is_counted() {
+        let mut provider =
+            StreamingProvider::deltas(&[r#"{"decision": "done", "message": "ok"}"#], false);
+        provider.usage_on_first = true;
+        let provider = Arc::new(provider);
+        let driver = ModelDriver::new(provider, "test-model").with_streaming(true);
+        let report = driver
+            .decide_reporting(&state(), &ctx(true))
+            .await
+            .expect("a decision");
+        assert_eq!(report.tokens_in, 7);
+        assert_eq!(report.tokens_out, 3);
     }
 }

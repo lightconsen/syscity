@@ -65,6 +65,7 @@ cognitive_complexity = "allow"
 members = ["crates/*", "desktop"]
 
 [dependencies]
+syscity-computer = { path = "crates/syscity-computer" }
 # Async runtime
 tokio = { version = "1.35", features = ["full"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
@@ -229,7 +230,6 @@ tar = "0.4"
 tempfile = "3.10"
 
 # Audio capture (cross-platform I/O)
-cpal = "0.18"
 
 # Embed frontend assets into binary for single-file distribution (optional)
 rust-embed = { version = "8", optional = true }
@@ -376,7 +376,7 @@ browser = ["chromiumoxide", "sourcemap"]
 local-embeddings = ["llama-cpp-2", "hf-hub"]
 plugins = ["wasmtime", "wasmtime-wasi"]
 hot-reload = ["notify-debouncer-full"]
-vision = ["ort", "image", "ndarray"]
+vision = ["ort", "image", "ndarray", "syscity-computer/vision"]
 pgvector = ["dep:pgvector", "pgvector/sqlx", "sqlx/postgres"]
 sqlite-vec = ["dep:sqlite-vec", "dep:libsqlite3-sys"]
 embedded-assets = ["dep:rust-embed"]

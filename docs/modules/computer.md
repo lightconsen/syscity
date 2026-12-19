@@ -14,6 +14,26 @@ ComputerAdapter  ←── Unified interface
 ToolRegistry ──→ CapabilitySet ──→ xdotool / SendKeys / AXUIElement
 ```
 
+- **`crates/syscity-computer`** — independent workspace crate holding the
+  driver-layer slices (adapter trait/errors, `types`, `display`, `element_index`,
+  `budget`, `verification`, `sensitive_ui`, `app_scope`, tree budget/render,
+  screenshot encoder, screen recorder, watch/watch registry, perception hub,
+  wait helpers, session/use-loop orchestration, execution control, desktop
+  approval grant, page actor seam, reflection, rollback, system monitor,
+  headless adapter, macOS/Linux/Windows platform adapters, typed
+  `PlatformBackend`/`NativePlatformBackend` native platform tool
+  implementations (macOS/Windows/X11/Wayland/Linux), shared platform
+  screen-verdict rules, remote SSH and OSWorld HTTP desktop adapters, image
+  budget, recording supervisor, run budget/registry, run checkpoint store,
+  failure/badcase records, handoff notes, replay preflight, and the
+  optional-`vision` OCR/OmniParser/model-download pipeline, iOS device tools,
+  Android ADB toolset implementation, shared mobile seams and platform
+  tool-set manifests/constraints/groups; root platform module keeps only
+  exposure policy and registry facade); re-exported here
+  as `syscity::computer::*`. Root-only concerns are injected through seams
+  such as `ReadBackOcr`, `VisionConfigLike`, and
+  `WorkspacePaths`/`RecordingSession`; root keeps `PlatformToolSet`
+  exposure and a thin `Tool` bridge over crate-level platform tools.
 - **`ComputerAdapter` trait** — Cross-platform adapter for desktop perception and action
 - **`types.rs`** — Core types: `DesktopAction`, `Screenshot`, `UiElement`, `Rect`, `Point`, etc.
 - **`system.rs`** — System information gathering
@@ -21,10 +41,6 @@ ToolRegistry ──→ CapabilitySet ──→ xdotool / SendKeys / AXUIElement
 - **`use_loop.rs`** — `ComputerUseLoop` with `LoopDecision` parsing for iterative desktop interaction
 - **`rollback.rs`** — `RollbackManager` with snapshot-based state restoration
 - **`headless.rs`** — `HeadlessComputerAdapter` with virtual display support
-- **`fs_watch.rs`** — `FileWatcher` for directory and file change monitoring
-- **`network.rs`** — `NetworkInspector` for port scanning and firewall inspection
-- **`log_aggregator.rs`** — `LogAggregator` for system log collection and alerting
-- **`audio.rs`** — `AudioCapture` for audio event detection
 - **`screen_recorder.rs`** — `ScreenRecorder` for video capture
 - **`screenshot_encoder.rs`** — Screenshot encoding utilities
 - **`sensitive_ui.rs`** — Sensitive UI element detection and masking

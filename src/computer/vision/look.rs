@@ -549,8 +549,8 @@ impl VisionLook {
                         return Err(format!("{exhausted}"));
                     }
                 }
-                let elements = self.api_look(shot, goal).await?;
-                Ok(self.finish(elements, shot, geometry, region, "api"))
+                let (elements, image_width, image_height) = self.api_look(shot, goal).await?;
+                Ok(self.finish_with(elements, image_width, image_height, geometry, region, "api"))
             }
         }
     }
@@ -571,9 +571,29 @@ impl VisionLook {
         region: Option<crate::computer::types::Rect>,
         source: &'static str,
     ) -> VisionElements {
+        self.finish_with(elements, shot.width, shot.height, geometry, region, source)
+    }
+
+    /// Like [`Self::finish`], with the dimensions of the image the elements
+    /// were actually detected in. The API rung sends a resized copy; mapping
+    /// its boxes with the original screenshot's dimensions scaled every
+    /// coordinate by the resize ratio on wide screens.
+    #[allow(clippy::too_many_arguments)]
+    fn finish_with(
+        &self,
+        elements: Vec<UiElement>,
+        image_width: u32,
+        image_height: u32,
+        geometry: &DisplayGeometry,
+        region: Option<crate::computer::types::Rect>,
+        source: &'static str,
+    ) -> VisionElements {
         let space = match region {
-            Some(region) => CoordinateSpace::for_region(region, shot.width, shot.height),
-            None => CoordinateSpace::from_screenshot(shot, geometry),
+            Some(region) => CoordinateSpace::for_region(region, image_width, image_height),
+            None => {
+                let measured = Screenshot::new(String::new(), image_width, image_height);
+                CoordinateSpace::from_screenshot(&measured, geometry)
+            }
         };
         let mut roots = elements;
         match &space {
@@ -844,7 +864,11 @@ impl VisionLook {
     }
 
     /// The API rung: one narrow question, one JSON answer.
-    async fn api_look(&self, shot: &Screenshot, goal: &str) -> Result<Vec<UiElement>, String> {
+    async fn api_look(
+        &self,
+        shot: &Screenshot,
+        goal: &str,
+    ) -> Result<(Vec<UiElement>, u32, u32), String> {
         let Some(api) = self.api.as_ref() else {
             return Err("no provider is configured for the API vision rung".to_string());
         };
@@ -889,7 +913,8 @@ impl VisionLook {
                     ))
                 }
             };
-        parse_api_elements(&response.message.content)
+        let elements = parse_api_elements(&response.message.content)?;
+        Ok((elements, encoded.width, encoded.height))
     }
 }
 
@@ -1255,14 +1280,15 @@ mod tests {
 
     /// A one-pixel PNG: the API rung refuses a capture with no bytes, so an
     /// empty payload would make every API assertion vacuous.
-    const ONE_PIXEL_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
 
     /// A different picture, with a different digest. The cache keys on the
     /// digest, so "two screens" in a test has to mean two payloads.
-    const OTHER_PIXEL_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEElEQVR4nGNgZGIGIgYIBQAArgAZhy4cnQAAAABJRU5ErkJggg==";
 
     fn shot(width: u32, height: u32) -> Screenshot {
-        Screenshot::new(ONE_PIXEL_PNG.to_string(), width, height)
+        // Real `width × height` PNG bytes: the API rung resizes/crops the
+        // image and maps boxes with the encoded dimensions, so a 1×1 PNG
+        // declared as a larger screenshot would test a lie.
+        Screenshot::test_frame_sized("look-one", width, height)
     }
 
     /// A capture of different pixels, for proving two screens are not one.
@@ -1270,7 +1296,7 @@ mod tests {
     /// `Screenshot::new` digests its payload, so this differs from [`shot`] in
     /// exactly the way the cache keys on.
     fn other_shot(width: u32, height: u32) -> Screenshot {
-        Screenshot::new(OTHER_PIXEL_PNG.to_string(), width, height)
+        Screenshot::test_frame_sized("look-other", width, height)
     }
 
     fn geometry() -> DisplayGeometry {
@@ -2035,5 +2061,28 @@ mod tests {
             point.x,
             point.y
         );
+    }
+
+    /// When the API rung sends a downscaled copy (wide screen -> 1024 px),
+    /// the returned image-pixel boxes must be mapped using the *encoded*
+    /// dimensions, not the original capture's dimensions.
+    #[tokio::test]
+    async fn an_api_box_from_a_downscaled_image_maps_at_the_right_scale() {
+        let answer = r#"{"elements": [{"role": "button", "label": "Save", "x": 100, "y": 100, "width": 100, "height": 100}]}"#;
+        let (api, _provider) = api("openai", "gpt-4o", answer);
+        let look = VisionLook::new(resolver("api", true, false), api);
+        let geometry = DisplayGeometry::new(vec![DisplayInfo::new(0, 0, 2048, 1024).primary()]);
+        let capture = shot(2048, 1024);
+
+        let outcome = look
+            .look(&capture, "click Save", &geometry, &unlimited())
+            .await;
+        let LookOutcome::Found(found) = outcome else {
+            panic!("expected a found look, got {}", outcome.status());
+        };
+        let bounds = found.snapshot.roots[0].bounds.expect("the box was mapped");
+        // Encoded copy was resized to 1024×512; screen is 2048×1024 (2×).
+        // Box (100,100) 100×100 -> screen (200,200) 200×200.
+        assert_eq!(bounds, Rect::new(200, 200, 200, 200));
     }
 }

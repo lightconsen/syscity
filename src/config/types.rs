@@ -588,6 +588,14 @@ pub struct ComputerConfig {
     /// JPEG quality for images sent to the model.
     #[serde(default = "default_screenshot_jpeg_quality")]
     pub screenshot_jpeg_quality: u8,
+    /// Filesystem files/directories snapshotted before each screen-mutating
+    /// action, enabling `undo` and auto-rollback after repeated failures.
+    ///
+    /// Empty (the default) means no snapshots are taken: rollback covers
+    /// filesystem state only, never desktop/UI state, and copying large trees
+    /// is opt-in on purpose.
+    #[serde(default)]
+    pub snapshot_paths: Vec<String>,
     /// Capture a video alongside `computer.record_start`/`.record_stop`.
     ///
     /// Off by default, and not because it is expensive to run: it starts a
@@ -657,24 +665,7 @@ pub struct VisionConfig {
     pub timeout_secs: u64,
 }
 
-/// Ceilings for a single computer-use run.
-///
-/// These exist because the default shape of a loop — 30 steps, one model call
-/// and one full-screen image each — is expensive enough that an ungoverned run
-/// can spend a day's budget in minutes without anyone being able to say
-/// afterwards where it went. The counters are per *run*, not per request: the
-/// existing eight-image cap limits one request, so a thirty-step run satisfies
-/// it every single step and still attaches thirty images.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RunBudgetConfig {
-    /// Maximum model calls in one run. Slightly above `max_steps` so a retry
-    /// has room.
-    #[serde(default = "default_max_calls_per_run")]
-    pub max_calls_per_run: usize,
-    /// Maximum images attached across the whole run.
-    #[serde(default = "default_max_images_per_run")]
-    pub max_images_per_run: usize,
-}
+pub use syscity_computer::run_budget::RunBudgetConfig;
 
 fn default_screenshot_max_width() -> u32 {
     1024
@@ -708,14 +699,6 @@ fn default_vision_timeout_secs() -> u64 {
     10
 }
 
-fn default_max_calls_per_run() -> usize {
-    40
-}
-
-fn default_max_images_per_run() -> usize {
-    15
-}
-
 impl Default for VisionConfig {
     fn default() -> Self {
         Self {
@@ -729,75 +712,7 @@ impl Default for VisionConfig {
     }
 }
 
-impl Default for RunBudgetConfig {
-    fn default() -> Self {
-        Self {
-            max_calls_per_run: default_max_calls_per_run(),
-            max_images_per_run: default_max_images_per_run(),
-        }
-    }
-}
-
-/// What an Android tap may do without a human saying yes.
-///
-/// The rule the phone follows is: a tap that sends something to another
-/// person, moves money, places an order or deletes data is classified by its
-/// label (see `computer::platform::android::risk`). When a human is reachable
-/// it is asked about; when nobody is there it runs and says in its result what
-/// it judged the tap to be, so the transcript carries the risk even though no
-/// one approved it.
-///
-/// This is the per-agent knob because it is a judgement about *this* agent's
-/// duties — a shopping assistant and a support bot do not need the same
-/// answer about a send button.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct MobileControlConfig {
-    /// Ask a human before an irreversible tap. Default on.
-    ///
-    /// Turn it off and the taps simply run, with `risk` still reported. It
-    /// does not change what happens when no human is reachable: nobody is
-    /// asked either way.
-    #[serde(default = "default_true")]
-    pub ask_before_irreversible: bool,
-    /// Which kinds of tap are irreversible enough to ask about when the
-    /// switch above is on: `send`, `submit`, `pay`, `delete`, `order`.
-    ///
-    /// Defaults to all of them except `submit` — a submitted form is undone on
-    /// the phone itself, where the others reach another person or an account.
-    /// An unknown name is kept in the list and simply never matches.
-    #[serde(default = "default_mobile_ask_kinds")]
-    pub ask_kinds: Vec<String>,
-    /// Pace repeated actions that reach outward, at the speed a person would
-    /// make them. Default on; off makes them as fast as the device allows.
-    #[serde(default = "default_true")]
-    pub pace_outward: bool,
-}
-
-fn default_mobile_ask_kinds() -> Vec<String> {
-    vec![
-        "send".to_string(),
-        "pay".to_string(),
-        "delete".to_string(),
-        "order".to_string(),
-    ]
-}
-
-impl Default for MobileControlConfig {
-    fn default() -> Self {
-        Self {
-            ask_before_irreversible: true,
-            ask_kinds: default_mobile_ask_kinds(),
-            pace_outward: true,
-        }
-    }
-}
-
-impl MobileControlConfig {
-    /// Whether a tap of this kind should be put to a human.
-    pub fn asks(&self, kind: &str) -> bool {
-        self.ask_before_irreversible && self.ask_kinds.iter().any(|k| k == kind)
-    }
-}
+pub use syscity_computer::platform_tools::mobile_config::MobileControlConfig;
 
 /// Remote control configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -902,6 +817,7 @@ impl Default for ComputerConfig {
             screenshot_max_width: default_screenshot_max_width(),
             screenshot_format: default_screenshot_format(),
             screenshot_jpeg_quality: default_screenshot_jpeg_quality(),
+            snapshot_paths: Vec::new(),
             record_video: false,
         }
     }
@@ -1378,5 +1294,19 @@ timeout_secs = 30
         assert_eq!(second.name, "hourly_check");
         assert!(!second.enabled);
         assert_eq!(second.timeout_secs, Some(30));
+    }
+}
+
+impl crate::computer::session::VisionConfigLike for VisionConfig {
+    fn mode(&self) -> &str {
+        &self.mode
+    }
+
+    fn model_dir(&self) -> &str {
+        &self.model_dir
+    }
+
+    fn ocr(&self) -> &str {
+        &self.ocr
     }
 }

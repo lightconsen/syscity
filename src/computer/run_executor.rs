@@ -141,6 +141,9 @@ pub struct RunPlan {
     /// the loop's starting state, and carries it forward so the next
     /// interruption has the same information this one did.
     pub checkpoint: Option<crate::computer::run_store::Checkpoint>,
+    /// Filesystem paths snapshotted before mutating steps (`[computer]
+    /// snapshot_paths`). Empty means snapshot/undo/auto-rollback is off.
+    pub snapshot_paths: Vec<String>,
     /// The apps this run may act on (`[computer] allow_apps`).
     ///
     /// Shared rather than copied: a run outlives a config edit, and the edit
@@ -320,10 +323,28 @@ async fn run_loop(
         .unwrap_or_default();
     let mut computer_loop = ComputerUseLoop::new(plan.adapter.clone())
         .with_config(plan.loop_config)
+        // Every step gets a ceiling; without one a single hung adapter call
+        // could hold a run forever. 120 s matches the computer tool's default
+        // per-call timeout and comfortably covers settle + OCR read-back.
+        .with_step_budget(std::time::Duration::from_secs(120))
         .with_allow_apps(plan.allow_apps.clone())
         .with_read_back(plan.read_back.clone())
         .with_approval_provenance(plan.approved_by.clone(), plan.conversation_id.clone())
         .with_execution_controller(controller.clone());
+    if !plan.snapshot_paths.is_empty() {
+        match crate::computer::RollbackManager::new() {
+            Ok(manager) => {
+                computer_loop = computer_loop
+                    .with_rollback_manager(Arc::new(Mutex::new(manager)))
+                    .with_snapshot_paths(plan.snapshot_paths.clone());
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "run snapshots disabled: rollback manager could not be created: {e}"
+                );
+            }
+        }
+    }
     if resume.start_step > 0 {
         // A resumed run's status must read like the run it continues, not like
         // a new one that happens to start at step 4: seed the visible steps and
@@ -769,9 +790,13 @@ async fn record_decision(
     let calls = b.model_calls();
     let images = b.images_attached();
     drop(b);
+    let first_token_ms = report.first_token_ms;
+    let total_ms = report.total_ms;
     run.update(|s| {
         s.model_calls = calls;
         s.images_attached = images;
+        s.last_first_token_ms = first_token_ms;
+        s.last_decision_ms = Some(total_ms);
     })
     .await;
 }
@@ -1034,7 +1059,6 @@ mod tests {
 
     /// A one-pixel PNG of a different pixel: same shape, different bytes, so a
     /// frame-to-frame comparison sees a change without an image decoder.
-    const ONE_PIXEL_PNG_BLUE: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYPgPAAEDAQAIicLsAAAAAElFTkSuQmCC";
 
     /// Answers with a fixed list, then repeats the last answer forever.
     ///
@@ -1243,12 +1267,15 @@ mod tests {
             // capture within one step, and keying on the capture count would
             // make the two disagree inside a step that has not acted yet.
             let acted = self.executions.load(Ordering::SeqCst);
-            let png = if self.screen_changes && acted % 2 == 1 {
-                ONE_PIXEL_PNG_BLUE
+            // Real 100×100 PNG pixels: the api vision rung encodes and resizes
+            // the bytes it receives and maps boxes using the encoded image's
+            // dimensions, so a 1×1 PNG declared 100×100 gave the wrong scale.
+            let tag = if self.screen_changes {
+                format!("fake-screen-{acted}")
             } else {
-                ONE_PIXEL_PNG
+                "fake-screen".to_string()
             };
-            Ok(Screenshot::new(png.to_string(), 100, 100))
+            Ok(Screenshot::test_frame_sized(&tag, 100, 100))
         }
 
         async fn read_ui_tree(
@@ -1348,6 +1375,7 @@ mod tests {
             store: None,
             checkpoint: None,
             allow_apps: Default::default(),
+            snapshot_paths: Vec::new(),
             // A unit-test plan is not an approved run; it drives a fake adapter
             // that reaches no registry, so nothing inherits this.
             approved_by: String::new(),
