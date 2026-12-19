@@ -20,7 +20,7 @@ pub struct OcrLine {
 
 /// Turn OCR blocks into the tap-addressable shape above.
 #[cfg(feature = "vision")]
-pub(super) fn ocr_lines(blocks: Vec<crate::computer::vision::TextBlock>) -> Vec<OcrLine> {
+pub(super) fn ocr_lines(blocks: Vec<crate::vision::TextBlock>) -> Vec<OcrLine> {
     blocks
         .into_iter()
         .map(|block| {
@@ -45,9 +45,9 @@ pub(super) fn ocr_lines(blocks: Vec<crate::computer::vision::TextBlock>) -> Vec<
 /// and the models download on first use.
 #[cfg(feature = "vision")]
 pub async fn ocr_png(png: &[u8]) -> Result<Vec<OcrLine>, String> {
-    use crate::computer::types::Screenshot;
-    use crate::computer::vision::model_download::OcrPreset;
-    use crate::computer::vision::ocr_rapid::RapidOcr;
+    use crate::types::Screenshot;
+    use crate::vision::model_download::OcrPreset;
+    use crate::vision::ocr_rapid::RapidOcr;
     use base64::Engine as _;
 
     // Tagged with the preset, because `new_auto` follows
@@ -61,10 +61,10 @@ pub async fn ocr_png(png: &[u8]) -> Result<Vec<OcrLine>, String> {
     let encoded = base64::engine::general_purpose::STANDARD.encode(png);
     let screenshot = Screenshot::new(encoded, width, height);
 
-    let preset = crate::computer::vision::model_download::configured_preset();
+    let preset = crate::vision::model_download::configured_preset();
 
     let mut guard = ENGINE.lock().await;
-    if !crate::computer::vision::model_download::engine_matches(&*guard, preset) {
+    if !crate::vision::model_download::engine_matches(&*guard, preset) {
         let engine = RapidOcr::new_auto()
             .await
             .map_err(|e| format!("the OCR models could not be loaded ({e})"))?;

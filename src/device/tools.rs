@@ -35,7 +35,7 @@ fn bridge(b: &Option<Arc<dyn DeviceBridge>>) -> crate::Result<Arc<dyn DeviceBrid
 
 /// Run a bridge command, returning the raw response for the caller to shape.
 async fn run(b: &Arc<dyn DeviceBridge>, command: &str, payload: Value) -> crate::Result<Value> {
-    b.call(command, payload).await
+    b.call(command, payload).await.map_err(Into::into)
 }
 
 /// Device camera tool — `device_camera`.

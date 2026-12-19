@@ -45,9 +45,9 @@
 use async_trait::async_trait;
 use serde_json::{json, Value};
 
-use crate::browser::navigation_guard::{assert_navigation_allowed, NavigationPolicy};
 use crate::device::{DeviceBridgeRef, CMD_WEB_VIEW};
-use crate::tools::{create_schema, Tool, ToolContext, ToolExecutionResult};
+use crate::navigation_guard::{assert_navigation_allowed, NavigationPolicy};
+use crate::platform_tools::{create_schema, Tool, ToolContext, ToolExecutionResult};
 
 use super::gate;
 use super::risk;

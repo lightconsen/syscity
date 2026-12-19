@@ -7,6 +7,8 @@
 use std::time::Duration;
 
 use syscity_computer::platform_tools::{
+    attachments::{AttachmentRef, AttachmentStore},
+    media_provider::MediaProvider,
     sdk as crate_sdk, Tool as CrateTool, ToolContext as CrateToolContext,
     ToolExecutionResult as CrateToolExecutionResult,
 };
@@ -32,8 +34,112 @@ fn convert_capabilities(caps: crate_sdk::ToolCapabilities) -> crate::tools::sdk:
     }
 }
 
+#[derive(Debug)]
+struct RootAttachmentStore;
+
+#[async_trait::async_trait]
+impl AttachmentStore for RootAttachmentStore {
+    async fn store_image(&self, bytes: Vec<u8>, mime: &str) -> Result<AttachmentRef, String> {
+        crate::attachments::store_bytes_async(bytes, mime)
+            .await
+            .map_err(|e| e.to_string())
+    }
+}
+
+struct RootMediaProvider(std::sync::Arc<dyn crate::providers::Provider>);
+
+impl std::fmt::Debug for RootMediaProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("RootMediaProvider")
+            .field(&self.0.name())
+            .finish()
+    }
+}
+
+#[async_trait::async_trait]
+impl MediaProvider for RootMediaProvider {
+    async fn complete_vision(
+        &self,
+        system_prompt: &str,
+        prompt: &str,
+        image_base64: &str,
+        mime: &str,
+        max_tokens: u32,
+        temperature: f32,
+    ) -> Result<String, String> {
+        use crate::providers::{CompletionRequest, Message};
+        let request = CompletionRequest {
+            messages: vec![
+                Message::system(system_prompt),
+                Message::user(prompt).with_image(image_base64.to_string(), mime),
+            ],
+            temperature: Some(temperature),
+            max_tokens: Some(max_tokens),
+            stream: false,
+            requires_vision: true,
+            ..Default::default()
+        };
+        self.0
+            .complete(request)
+            .await
+            .map(|response| response.message.content)
+            .map_err(|e| e.to_string())
+    }
+}
+
+struct RootProcessBackend;
+
+#[async_trait::async_trait]
+impl syscity_computer::platform_common::ProcessBackend for RootProcessBackend {
+    async fn run_argv(
+        &self,
+        argv: &[String],
+        timeout: Option<std::time::Duration>,
+    ) -> std::io::Result<syscity_computer::platform_common::ProcessOutput> {
+        use syscity_computer::platform_common::ProcessOutput;
+        let mut request = crate::tools::process_runner::ProcessRequest::argv(
+            &argv.iter().map(String::as_str).collect::<Vec<_>>(),
+        );
+        request.timeout = timeout;
+        let out = crate::tools::process_runner::run_collect(&request)
+            .await
+            .map_err(|e| match e {
+                crate::tools::process_runner::ProcessError::Spawn { source, .. } => source,
+                other => std::io::Error::other(format!("{other}")),
+            })?;
+        Ok(ProcessOutput {
+            status: out.status,
+            stdout: out.stdout,
+            stderr: out.stderr,
+            timed_out: out.timed_out,
+        })
+    }
+}
+
+/// Install syscity's process-runner backend for crate platform helpers.
+pub(crate) fn install_process_backend() -> bool {
+    syscity_computer::platform_common::install_process_backend(std::sync::Arc::new(
+        RootProcessBackend,
+    ))
+}
+
 fn convert_context(context: &crate::tools::ToolContext) -> CrateToolContext {
-    CrateToolContext::default().with_workspace_root(context.workspace_root())
+    let mut out = CrateToolContext::new(
+        context.identity.user_id.clone(),
+        context.identity.conversation_id.clone(),
+    )
+    .with_workspace_root(context.workspace_root())
+    .with_attachment_store(std::sync::Arc::new(RootAttachmentStore))
+    .with_steers(context.steers.clone())
+    .with_delegation(context.delegation.is_some());
+    if let Some(queue) = context.ask_queue.clone() {
+        out = out.with_ask_queue(queue);
+    }
+    out = out.with_mobile_control(context.mobile_control());
+    if let Some(provider) = context.media_provider() {
+        out = out.with_media_provider(std::sync::Arc::new(RootMediaProvider(provider.clone())));
+    }
+    out
 }
 
 fn convert_result(result: CrateToolExecutionResult) -> crate::tools::ToolExecutionResult {
@@ -125,6 +231,30 @@ bridge_platform_tool!(
     syscity_computer::platform_tools::linux::service_manager::ServiceManagerTool,
     syscity_computer::platform_tools::linux::system_inspect::SystemInspectTool,
     syscity_computer::platform_tools::linux::user_manager::UserManagerTool,
+    syscity_computer::platform_tools::android::tools::AdbObserveTool,
+    syscity_computer::platform_tools::android::tools::AdbScreenshotTool,
+    syscity_computer::platform_tools::android::tools::AdbInputTool,
+    syscity_computer::platform_tools::android::tools::AdbAppManagerTool,
+    syscity_computer::platform_tools::android::tools::AdbUiTreeTool,
+    syscity_computer::platform_tools::android::tools::AdbVerifyTool,
+    syscity_computer::platform_tools::android::tools::AdbCollectTool,
+    syscity_computer::platform_tools::android::tools::AdbFindTool,
+    syscity_computer::platform_tools::android::tools::AdbQueryTool,
+    syscity_computer::platform_tools::android::tools::AdbWaitTool,
+    syscity_computer::platform_tools::android::tools::AdbRunTool,
+    syscity_computer::platform_tools::android::tools::AdbExtractTool,
+    syscity_computer::platform_tools::android::tools::AdbEventTool,
+    syscity_computer::platform_tools::android::tools::AdbSetWheelTool,
+    syscity_computer::platform_tools::android::tools::AdbDialogTool,
+    syscity_computer::platform_tools::android::tools::AdbSystemActionTool,
+    syscity_computer::platform_tools::android::tools::AdbOcrTool,
+    syscity_computer::platform_tools::android::tools::AdbDiagnoseTool,
+    syscity_computer::platform_tools::android::tools::AdbDisplayTool,
+    syscity_computer::platform_tools::android::tools::AdbHandToUserTool,
+    syscity_computer::platform_tools::android::tools::AdbPairTool,
+    syscity_computer::platform_tools::android::tools::AdbStatusTool,
+    syscity_computer::platform_tools::android::web::AdbWebTool,
+    syscity_computer::platform_tools::android::visual::AdbFindVisuallyTool,
     syscity_computer::platform_tools::ios::IdeviceIdTool,
     syscity_computer::platform_tools::ios::IdeviceScreenshotTool,
     syscity_computer::platform_tools::ios::IdeviceInstallerTool,

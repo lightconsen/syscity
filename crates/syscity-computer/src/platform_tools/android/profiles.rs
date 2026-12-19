@@ -388,7 +388,7 @@ pub fn describe_choices(choices: &[Choice]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::computer::platform::android::UiElement;
+    use crate::platform_tools::android::UiElement;
 
     fn button(label: &str) -> UiElement {
         let mut element = UiElement::new(

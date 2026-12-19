@@ -1,208 +1,19 @@
 //! Human-in-the-loop clarification — the `ask_user` tool.
-//!
-//! Lets the agent pause a turn and ask the human a question, then resumes
-//! with the answer. Mirrors the approval suspend/resume mechanism
-//! (`src/tools/approval.rs`):
-//!
-//! 1. `AskUserTool::execute` runs inside the tool body (unlike approval,
-//!    which is a registry-level gate *before* the tool body) and needs a
-//!    handle to the queue, so the queue is injected into `ToolContext`.
-//! 2. The tool creates a oneshot channel and calls `AskQueue::submit`, which
-//!    stores the pending question and broadcasts an `AskRequiredEvent`.
-//! 3. A gateway forwarder lifts that broadcast onto the WS event bus as
-//!    `ask.required`; the web UI renders a modal and answers over the
-//!    `ask.respond` WS method.
-//! 4. `AskQueue::resolve` fires the oneshot, waking the blocked tool.
-//!
-//! Background/autonomous contexts (delegated sub-agents, goal runner, cron,
-//! heartbeat, standing orders) have no interactive human — `ask_user`
-//! refuses there with a clear message instead of silently blocking. They all
-//! run as the `"system"` actor and are told apart from an interactive session
-//! by their conversation-id prefix (see [`background_context_reason`]).
-
-use std::collections::HashMap;
-use std::sync::Arc;
-use std::time::Duration;
 
 use async_trait::async_trait;
-use serde::{Deserialize, Serialize};
-use tokio::sync::{broadcast, oneshot, RwLock};
-use tracing::{debug, info, warn};
+use tokio::sync::oneshot;
+
+pub use syscity_computer::platform_tools::ask_user::{
+    AskEvent, AskQueue, AskRequest, AskRequiredEvent, AskResolvedEvent, PendingQuestion,
+};
 
 use super::{Tool, ToolContext, ToolExecutionResult};
 use crate::tools::sdk::ToolCapabilities;
 
-/// A question the agent wants answered.
-#[derive(Debug, Clone)]
-pub struct AskRequest {
-    /// Unique ask ID.
-    pub id: String,
-    /// Session / conversation the question belongs to (for event routing).
-    pub conversation_id: String,
-    /// The question text.
-    pub question: String,
-    /// Optional multiple-choice options; empty means free-text only.
-    pub options: Vec<String>,
-    /// Whether the human must answer (UI hint; `false` allows dismissing).
-    pub required: bool,
-    /// Optional default answer (pre-filled in the UI).
-    pub default: Option<String>,
-}
-
-/// A pending question with the oneshot back-channel to the blocked tool.
-#[derive(Debug)]
-pub struct PendingQuestion {
-    pub request: AskRequest,
-    /// Channel to send the answer back to suspended execution.
-    pub(crate) response_tx: Option<oneshot::Sender<String>>,
-}
-
-/// Broadcast payload when a question is submitted.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AskRequiredEvent {
-    pub ask_id: String,
-    pub session_id: String,
-    pub question: String,
-    pub options: Vec<String>,
-    pub required: bool,
-    pub default: Option<String>,
-}
-
-/// Broadcast payload when a question is answered or cancelled.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AskResolvedEvent {
-    pub ask_id: String,
-    /// Session the question belonged to (for WS routing).
-    pub session_id: String,
-    pub cancelled: bool,
-}
-
-/// Events carried by the `AskQueue` broadcast channel.
-#[derive(Debug, Clone)]
-pub enum AskEvent {
-    Required(AskRequiredEvent),
-    Resolved(AskResolvedEvent),
-}
-
-/// Thread-safe queue of pending questions with broadcast notifications.
-#[derive(Debug, Clone)]
-pub struct AskQueue {
-    pending: Arc<RwLock<HashMap<String, PendingQuestion>>>,
-    /// Broadcast channel for question lifecycle events.
-    pub event_tx: broadcast::Sender<AskEvent>,
-    /// Default timeout while waiting for a human answer.
-    pub default_timeout: Duration,
-}
-
-impl AskQueue {
-    /// Create a new empty queue.
-    pub fn new() -> Self {
-        let (event_tx, _) = broadcast::channel(256);
-        Self {
-            pending: Arc::new(RwLock::new(HashMap::new())),
-            event_tx,
-            default_timeout: Duration::from_secs(300), // 5 minutes
-        }
-    }
-
-    /// Submit a question. Returns the ask ID; the caller awaits the oneshot
-    /// receiver it supplied in `PendingQuestion.response_tx`.
-    pub async fn submit(&self, pending: PendingQuestion) -> String {
-        let id = pending.request.id.clone();
-        let event = AskRequiredEvent {
-            ask_id: id.clone(),
-            session_id: pending.request.conversation_id.clone(),
-            question: pending.request.question.clone(),
-            options: pending.request.options.clone(),
-            required: pending.request.required,
-            default: pending.request.default.clone(),
-        };
-
-        {
-            let mut pending_map = self.pending.write().await;
-            pending_map.insert(id.clone(), pending);
-        }
-
-        info!("Question {} submitted: {}", id, event.question);
-
-        if self.event_tx.send(AskEvent::Required(event)).is_err() {
-            warn!("No active subscribers for ask event");
-        }
-
-        id
-    }
-
-    /// Answer a pending question, waking the blocked tool.
-    ///
-    /// Returns `true` if the question was found and answered, `false` if it
-    /// was already resolved or never existed.
-    pub async fn resolve(&self, ask_id: &str, response: String) -> bool {
-        let pending = {
-            let mut pending_map = self.pending.write().await;
-            pending_map.remove(ask_id)
-        };
-
-        match pending {
-            Some(mut p) => {
-                let session_id = p.request.conversation_id.clone();
-                if let Some(tx) = p.response_tx.take() {
-                    let _ = tx.send(response);
-                    info!("Question {} answered", ask_id);
-                } else {
-                    warn!("Question {} already resolved", ask_id);
-                    return false;
-                }
-                let _ = self.event_tx.send(AskEvent::Resolved(AskResolvedEvent {
-                    ask_id: ask_id.into(),
-                    session_id,
-                    cancelled: false,
-                }));
-                true
-            }
-            None => {
-                warn!("Question {} not found", ask_id);
-                false
-            }
-        }
-    }
-
-    /// Cancel a pending question (e.g. on tool timeout). Returns `true` if a
-    /// pending entry was removed.
-    pub async fn cancel(&self, ask_id: &str) -> bool {
-        let (removed, session_id) = {
-            let mut pending_map = self.pending.write().await;
-            match pending_map.remove(ask_id) {
-                Some(p) => (true, p.request.conversation_id),
-                None => (false, String::new()),
-            }
-        };
-        if removed {
-            let _ = self.event_tx.send(AskEvent::Resolved(AskResolvedEvent {
-                ask_id: ask_id.into(),
-                session_id,
-                cancelled: true,
-            }));
-            debug!("Question {} cancelled", ask_id);
-        }
-        removed
-    }
-
-    /// Number of pending questions.
-    pub async fn len(&self) -> usize {
-        self.pending.read().await.len()
-    }
-
-    /// Whether the queue has no pending questions.
-    pub async fn is_empty(&self) -> bool {
-        self.pending.read().await.is_empty()
-    }
-}
-
-impl Default for AskQueue {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+#[cfg(test)]
+use std::sync::Arc;
+#[cfg(test)]
+use std::time::Duration;
 
 /// Return a reason string when `ctx` has no interactive human to answer a
 /// question, or `None` for a foreground human session.
@@ -529,7 +340,7 @@ mod tests {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                     continue;
                 }
-                let ids = q.pending.read().await.keys().cloned().collect::<Vec<_>>();
+                let ids = q.pending_ids().await;
                 for id in ids {
                     q.resolve(&id, "42".to_string()).await;
                 }

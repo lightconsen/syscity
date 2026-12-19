@@ -87,7 +87,7 @@ pub(super) async fn dump_ui(
         return match super::a11y::fetch(&bridge, Some(id)).await {
             Ok(snapshot) => {
                 let fingerprint = tree_fingerprint(&snapshot.elements);
-                crate::computer::platform::android::diff::remember(
+                crate::platform_tools::android::diff::remember(
                     device.as_deref(),
                     target.display_id(),
                     fingerprint,
@@ -118,7 +118,7 @@ pub(super) async fn dump_ui(
             match super::a11y::fetch(bridge, None).await {
                 Ok(snapshot) if snapshot.is_addressable() => {
                     let fingerprint = tree_fingerprint(&snapshot.elements);
-                    crate::computer::platform::android::diff::remember(
+                    crate::platform_tools::android::diff::remember(
                         device.as_deref(),
                         target.display_id(),
                         fingerprint,
@@ -159,7 +159,7 @@ pub(super) async fn dump_ui(
     })?;
     let fingerprint = tree_fingerprint(&elements);
     let package = parse_package(&xml);
-    crate::computer::platform::android::diff::remember(
+    crate::platform_tools::android::diff::remember(
         device.as_deref(),
         target.display_id(),
         fingerprint,

@@ -27,7 +27,7 @@
 
 use std::time::Duration;
 
-use crate::tools::ToolContext;
+use crate::platform_tools::ToolContext;
 
 use super::risk::{Offer, Risk};
 
@@ -431,7 +431,7 @@ pub async fn approve_plan(
     }
     let config = ctx.mobile_control();
     let asks_any = planned.iter().any(|step| config.asks(step.risk.label()));
-    if !asks_any || !crate::tools::ask_user::can_ask_a_human(ctx) {
+    if !asks_any || !crate::platform_tools::ask_user::can_ask_a_human(ctx) {
         return Ok(Plan { grant: None, planned });
     }
     let Some(queue) = ctx.ask_queue.clone() else {
@@ -460,7 +460,7 @@ pub async fn approve_plan(
     );
 
     let conversation_id = ctx.conversation_id.clone();
-    use crate::tools::ask_user::{AskRequest, PendingQuestion};
+    use crate::platform_tools::ask_user::{AskRequest, PendingQuestion};
     let (tx, rx) = tokio::sync::oneshot::channel();
     let id = queue
         .submit(PendingQuestion {
@@ -552,7 +552,7 @@ pub async fn check(
     // No queue, or a context that exists precisely because no one is there
     // (cron, goals, delegated children). Let it run; the transcript keeps the
     // record of what it was.
-    if !crate::tools::ask_user::can_ask_a_human(ctx) {
+    if !crate::platform_tools::ask_user::can_ask_a_human(ctx) {
         return Ok(Clearance {
             offer: Some(offer),
             asked: false,
@@ -570,7 +570,7 @@ pub async fn check(
     let question = format!("The agent wants to {subject} — {}. Allow it?", offer.describe());
     let conversation_id = ctx.conversation_id.clone();
 
-    use crate::tools::ask_user::{AskRequest, PendingQuestion};
+    use crate::platform_tools::ask_user::{AskRequest, PendingQuestion};
     let (tx, rx) = tokio::sync::oneshot::channel();
     let id = queue
         .submit(PendingQuestion {
@@ -627,8 +627,8 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-    use crate::computer::platform::android::risk::Risk;
-    use crate::tools::ask_user::AskQueue;
+    use crate::platform_tools::android::risk::Risk;
+    use crate::platform_tools::ask_user::AskQueue;
 
     fn offer() -> Offer {
         Offer {
@@ -653,7 +653,7 @@ mod tests {
         let mut events = queue.event_tx.subscribe();
         tokio::spawn(async move {
             while let Ok(event) = events.recv().await {
-                if let crate::tools::ask_user::AskEvent::Required(question) = event {
+                if let crate::platform_tools::ask_user::AskEvent::Required(question) = event {
                     queue.resolve(&question.ask_id, reply.to_string()).await;
                     return;
                 }
@@ -699,7 +699,7 @@ mod tests {
     #[tokio::test]
     async fn configuration_can_turn_the_question_off() {
         let queue = Arc::new(AskQueue::new());
-        let config = crate::config::MobileControlConfig {
+        let config = crate::platform_tools::mobile_config::MobileControlConfig {
             ask_before_irreversible: false,
             ..Default::default()
         };
@@ -731,7 +731,7 @@ mod tests {
         let queue = Arc::new(AskQueue::new());
         let ctx = ToolContext::new("user-1", "conv-1")
             .with_ask_queue(queue)
-            .with_delegation(Some(crate::delegation::DelegationScope::new("root", "task", 2, 3)));
+            .with_delegation(true);
         let clearance = check(Some(offer()), &ctx, "tap 发送", Some("com.example.chat"))
             .await
             .expect("allowed");
@@ -956,7 +956,7 @@ mod tests {
             let mut events = queue.event_tx.subscribe();
             tokio::spawn(async move {
                 while let Ok(event) = events.recv().await {
-                    if let crate::tools::ask_user::AskEvent::Required(question) = event {
+                    if let crate::platform_tools::ask_user::AskEvent::Required(question) = event {
                         queue.cancel(&question.ask_id).await;
                         return;
                     }

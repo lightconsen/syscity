@@ -212,7 +212,7 @@ impl AdbAppManagerTool {
             };
 
             let argv = adb_args(device, &["shell", "am", "start", "-W", "-n", &entry]);
-            let outcome = super::super::common::run_cmd_timeout(
+            let outcome = crate::platform_common::run_cmd_timeout(
                 "adb",
                 &argv.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
                 LAUNCH_TIMEOUT,
@@ -220,7 +220,7 @@ impl AdbAppManagerTool {
             .await;
 
             let (verdict, detail, timed_out) = match outcome {
-                super::super::common::RunOutcome::Finished { status, stdout, stderr } => {
+                crate::platform_common::RunOutcome::Finished { status, stdout, stderr } => {
                     let _ = status;
                     let verdict = parse_am_start_output(&stdout, &stderr);
                     let detail = if stderr.trim().is_empty() {
@@ -230,7 +230,7 @@ impl AdbAppManagerTool {
                     };
                     (verdict, detail, false)
                 }
-                super::super::common::RunOutcome::TimedOut { stdout, stderr } => (
+                crate::platform_common::RunOutcome::TimedOut { stdout, stderr } => (
                     LaunchOutcome::Unknown,
                     format!(
                         "no answer within {} ms (the launch may still complete)\n{}\n{}",
@@ -240,7 +240,7 @@ impl AdbAppManagerTool {
                     ),
                     true,
                 ),
-                super::super::common::RunOutcome::Failed(why) => {
+                crate::platform_common::RunOutcome::Failed(why) => {
                     return Ok(ToolExecutionResult::error(format!("could not run `adb`: {why}")))
                 }
             };
@@ -556,9 +556,8 @@ impl AdbAppManagerTool {
         let (status, stdout, stderr) =
             run_cmd("adb", &argv.iter().map(|s| s.as_str()).collect::<Vec<_>>())
                 .await
-                .map_err(|e| crate::error::SyscityError::ExternalService {
-                    source: "adb app manager failed".to_string(),
-                    cause: Some(Box::new(e)),
+                .map_err(|e| {
+                    crate::platform_tools::context_error("adb app manager failed".to_string(), e)
                 })?;
         if !status.success() {
             return Ok(ToolExecutionResult::error(format!(
@@ -636,8 +635,8 @@ impl AdbAppManagerTool {
                 pkg,
             ],
         );
-        if let super::super::common::RunOutcome::Finished { status, stdout, .. } =
-            super::super::common::run_cmd_timeout(
+        if let crate::platform_common::RunOutcome::Finished { status, stdout, .. } =
+            crate::platform_common::run_cmd_timeout(
                 "adb",
                 &argv.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
                 PROBE_TIMEOUT,
@@ -666,8 +665,8 @@ impl AdbAppManagerTool {
                 "1",
             ],
         );
-        if let super::super::common::RunOutcome::Finished { stdout, .. } =
-            super::super::common::run_cmd_timeout(
+        if let crate::platform_common::RunOutcome::Finished { stdout, .. } =
+            crate::platform_common::run_cmd_timeout(
                 "adb",
                 &argv.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
                 PROBE_TIMEOUT,
@@ -772,9 +771,8 @@ impl Tool for AdbAppManagerTool {
         let (status, stdout, stderr) =
             run_cmd("adb", &argv.iter().map(|s| s.as_str()).collect::<Vec<_>>())
                 .await
-                .map_err(|e| crate::error::SyscityError::ExternalService {
-                    source: "adb app manager failed".to_string(),
-                    cause: Some(Box::new(e)),
+                .map_err(|e| {
+                    crate::platform_tools::context_error("adb app manager failed".to_string(), e)
                 })?;
 
         if !status.success() {

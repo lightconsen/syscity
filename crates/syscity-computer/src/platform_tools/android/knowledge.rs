@@ -38,7 +38,7 @@ use tokio::sync::RwLock;
 use tracing::{debug, warn};
 
 use super::{element_label, UiElement};
-use crate::memory::effectiveness::{EffectivenessConfig, EffectivenessStats};
+use crate::effectiveness::{EffectivenessConfig, EffectivenessStats};
 
 /// The file under the memory directory, when one can be resolved.
 const FILE_NAME: &str = "app_knowledge.json";
@@ -223,8 +223,8 @@ impl std::fmt::Debug for AppKnowledge {
 /// process, it just does not survive a restart.
 pub fn global() -> &'static AppKnowledge {
     static STORE: std::sync::OnceLock<AppKnowledge> = std::sync::OnceLock::new();
-    STORE.get_or_init(|| match crate::dirs::installed_paths() {
-        Some(paths) => AppKnowledge::at(paths.memory_dir().join(FILE_NAME)),
+    STORE.get_or_init(|| match crate::paths::installed_memory_dir() {
+        Some(paths) => AppKnowledge::at(paths.join(FILE_NAME)),
         None => {
             debug!("no installed path root; app knowledge will not persist");
             AppKnowledge::in_memory()

@@ -534,33 +534,24 @@ pub(super) async fn capture_png(device: &Option<String>, target: Target) -> crat
         // The helper owns the display's surface, so the frame comes from it
         // rather than from `screencap` (which would photograph the user's
         // screen). It is a PNG either way.
-        let bridge = display_bridge().map_err(|message| {
-            crate::error::SyscityError::ExternalService { source: message, cause: None }
-        })?;
+        let bridge = display_bridge().map_err(crate::ComputerError::Other)?;
         let display = super::display::VirtualDisplay::attach(bridge, id);
         return display
             .screenshot()
             .await
             .map(|frame| frame.png)
-            .map_err(|e| crate::error::SyscityError::ExternalService {
-                source: e.to_string(),
-                cause: None,
-            });
+            .map_err(|e| crate::ComputerError::Other(e.to_string()));
     }
     let args = adb_args(device, &["exec-out", "screencap", "-p"]);
 
     let (status, stdout, stderr) =
         run_cmd_bytes("adb", &args.iter().map(|s| s.as_str()).collect::<Vec<_>>())
             .await
-            .map_err(|e| crate::error::SyscityError::ExternalService {
-                source: "adb screencap failed".to_string(),
-                cause: Some(Box::new(e)),
+            .map_err(|e| {
+                crate::platform_tools::context_error("adb screencap failed".to_string(), e)
             })?;
     if !status.success() {
-        return Err(crate::error::SyscityError::ExternalService {
-            source: format!("adb screencap failed: {stderr}"),
-            cause: None,
-        });
+        return Err(crate::ComputerError::Other(format!("adb screencap failed: {stderr}")));
     }
     Ok(stdout)
 }

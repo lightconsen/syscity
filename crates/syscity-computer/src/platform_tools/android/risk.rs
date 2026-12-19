@@ -520,7 +520,7 @@ fn classify_element(element: &UiElement) -> Option<Offer> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::computer::platform::android::NodeState;
+    use crate::platform_tools::android::NodeState;
 
     fn element(text: &str, bounds: (i32, i32, i32, i32)) -> UiElement {
         UiElement::new(

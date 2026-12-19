@@ -318,18 +318,188 @@ pub fn has_command(cmd: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Run a command and return (status, stdout, stderr).
+/// Result of running one external command with optional wall-clock timeout.
+#[derive(Debug, Clone)]
+pub struct ProcessOutput {
+    pub status: Option<std::process::ExitStatus>,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub timed_out: bool,
+}
+
+/// Process execution abstraction for mobile ADB/libimobiledevice helpers.
+#[async_trait::async_trait]
+pub trait ProcessBackend: Send + Sync {
+    async fn run_argv(
+        &self,
+        argv: &[String],
+        timeout: Option<std::time::Duration>,
+    ) -> std::io::Result<ProcessOutput>;
+}
+
+static PROCESS_BACKEND: std::sync::OnceLock<std::sync::Arc<dyn ProcessBackend>> =
+    std::sync::OnceLock::new();
+
+/// Install the host process backend (syscity installs one preserving APK/IOS
+/// process-runner behaviour). Returns false if already installed.
+pub fn install_process_backend(backend: std::sync::Arc<dyn ProcessBackend>) -> bool {
+    PROCESS_BACKEND.set(backend).is_ok()
+}
+
+struct TokioProcessBackend;
+
+#[async_trait::async_trait]
+impl ProcessBackend for TokioProcessBackend {
+    async fn run_argv(
+        &self,
+        argv: &[String],
+        timeout: Option<std::time::Duration>,
+    ) -> std::io::Result<ProcessOutput> {
+        use tokio::io::AsyncReadExt as _;
+        use tokio::process::Command;
+
+        let (program, args) = argv
+            .split_first()
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "empty argv"))?;
+        let mut cmd = Command::new(program);
+        cmd.args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        let mut child = cmd.spawn()?;
+        let mut stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| std::io::Error::other("missing stdout pipe"))?;
+        let mut stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| std::io::Error::other("missing stderr pipe"))?;
+        let out_task = tokio::spawn(async move {
+            let mut buf = Vec::new();
+            stdout.read_to_end(&mut buf).await.map(|_| buf)
+        });
+        let err_task = tokio::spawn(async move {
+            let mut buf = Vec::new();
+            stderr.read_to_end(&mut buf).await.map(|_| buf)
+        });
+
+        let (status, timed_out) = if let Some(limit) = timeout {
+            match tokio::time::timeout(limit, child.wait()).await {
+                Ok(result) => (Some(result?), false),
+                Err(_) => {
+                    let _kill = child.kill().await;
+                    let _wait = child.wait().await;
+                    (None, true)
+                }
+            }
+        } else {
+            (Some(child.wait().await?), false)
+        };
+        let stdout = out_task
+            .await
+            .map_err(|e| std::io::Error::other(e.to_string()))??;
+        let stderr = err_task
+            .await
+            .map_err(|e| std::io::Error::other(e.to_string()))??;
+        Ok(ProcessOutput {
+            status,
+            stdout,
+            stderr,
+            timed_out,
+        })
+    }
+}
+
+fn process_backend() -> std::sync::Arc<dyn ProcessBackend> {
+    PROCESS_BACKEND
+        .get()
+        .cloned()
+        .unwrap_or_else(|| std::sync::Arc::new(TokioProcessBackend))
+}
+
+/// Run `cmd` with `args` through the host process backend.
 pub async fn run_cmd(
     cmd: &str,
     args: &[&str],
 ) -> std::io::Result<(std::process::ExitStatus, String, String)> {
-    let out = tokio::process::Command::new(cmd)
-        .args(args)
-        .output()
-        .await?;
+    let mut argv = Vec::with_capacity(args.len() + 1);
+    argv.push(cmd.to_string());
+    argv.extend(args.iter().map(|s| s.to_string()));
+    let out = process_backend().run_argv(&argv, None).await?;
+    let status = out
+        .status
+        .ok_or_else(|| std::io::Error::other("process aborted without a status"))?;
     Ok((
-        out.status,
+        status,
         String::from_utf8_lossy(&out.stdout).into_owned(),
         String::from_utf8_lossy(&out.stderr).into_owned(),
     ))
+}
+
+/// Run `cmd` with `args` and return stdout as raw bytes.
+pub async fn run_cmd_bytes(
+    cmd: &str,
+    args: &[&str],
+) -> std::io::Result<(std::process::ExitStatus, Vec<u8>, String)> {
+    let mut argv = Vec::with_capacity(args.len() + 1);
+    argv.push(cmd.to_string());
+    argv.extend(args.iter().map(|s| s.to_string()));
+    let out = process_backend().run_argv(&argv, None).await?;
+    let status = out
+        .status
+        .ok_or_else(|| std::io::Error::other("process aborted without a status"))?;
+    Ok((status, out.stdout, String::from_utf8_lossy(&out.stderr).into_owned()))
+}
+
+/// Run an argv vector (including argv[0]) with no timeout.
+pub async fn run_cmd_with_argv(
+    argv: &[String],
+) -> std::io::Result<(std::process::ExitStatus, String, String)> {
+    let out = process_backend().run_argv(argv, None).await?;
+    let status = out
+        .status
+        .ok_or_else(|| std::io::Error::other("process aborted without a status"))?;
+    Ok((
+        status,
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    ))
+}
+
+/// What a timeout-bounded command run observed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunOutcome {
+    Finished {
+        status: std::process::ExitStatus,
+        stdout: String,
+        stderr: String,
+    },
+    TimedOut {
+        stdout: String,
+        stderr: String,
+    },
+    Failed(String),
+}
+
+/// Run `cmd` with `args` and a wall-clock timeout.
+pub async fn run_cmd_timeout(cmd: &str, args: &[&str], timeout: std::time::Duration) -> RunOutcome {
+    let mut argv = Vec::with_capacity(args.len() + 1);
+    argv.push(cmd.to_string());
+    argv.extend(args.iter().map(|s| s.to_string()));
+    match process_backend().run_argv(&argv, Some(timeout)).await {
+        Ok(out) => {
+            let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+            let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+            if out.timed_out {
+                RunOutcome::TimedOut { stdout, stderr }
+            } else if let Some(status) = out.status {
+                RunOutcome::Finished { status, stdout, stderr }
+            } else {
+                RunOutcome::TimedOut { stdout, stderr }
+            }
+        }
+        Err(e) => RunOutcome::Failed(e.to_string()),
+    }
 }

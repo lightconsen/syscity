@@ -475,7 +475,7 @@ mod tests {
                 _command: &str,
                 _payload: serde_json::Value,
             ) -> crate::Result<serde_json::Value> {
-                Err(crate::error::SyscityError::Internal("no socket".into()))
+                Err(crate::ComputerError::Other("no socket".into()))
             }
         }
         let bridge: crate::device::DeviceBridgeRef = std::sync::Arc::new(Down);

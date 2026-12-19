@@ -60,8 +60,7 @@ use super::wheel::normalize;
 use super::{
     capture_png, dump_ui, element_label, png_dimensions, resolve_device, resolved_serial, Target,
 };
-use crate::providers::{CompletionRequest, Message};
-use crate::tools::{create_schema, Tool, ToolContext, ToolExecutionResult};
+use crate::platform_tools::{create_schema, Tool, ToolContext, ToolExecutionResult};
 
 // ── Error codes ────────────────────────────────────────────────────────────
 
@@ -433,19 +432,19 @@ async fn ask_vision(
     use base64::Engine as _;
     let encoded = base64::engine::general_purpose::STANDARD.encode(png);
     let question = format!("Locate this control on the screenshot: {}", search.description);
-    let request = CompletionRequest {
-        messages: vec![
-            Message::system(VISION_PROMPT),
-            Message::user(question).with_image(encoded, "image/png"),
-        ],
-        // Same question, same answer: this decides where a finger lands.
-        temperature: Some(0.0),
-        max_tokens: Some(VISION_MAX_TOKENS),
-        stream: false,
-        requires_vision: true,
-        ..Default::default()
-    };
-    let response = match tokio::time::timeout(VISION_TIMEOUT, provider.complete(request)).await {
+    let content = match tokio::time::timeout(
+        VISION_TIMEOUT,
+        provider.complete_vision(
+            VISION_PROMPT,
+            &question,
+            &encoded,
+            "image/png",
+            VISION_MAX_TOKENS,
+            0.0,
+        ),
+    )
+    .await
+    {
         Err(_) => {
             return Err(format!(
                 "{VISUAL_PROVIDER_FAILED}: the vision model did not answer within {} s",
@@ -457,9 +456,9 @@ async fn ask_vision(
                 "{VISUAL_PROVIDER_FAILED}: the vision model could not be asked ({error})"
             ))
         }
-        Ok(Ok(response)) => response,
+        Ok(Ok(content)) => content,
     };
-    parse_vision_answer(&response.message.content)
+    parse_vision_answer(&content)
 }
 
 // ── Screenshots: what one says, and what drawing on it proves ──────────────
@@ -475,7 +474,7 @@ async fn ask_vision(
 ///
 /// What this catches is the case that matters: a list scrolled, a dialog
 /// appeared, an app came to the front. Those move whole cells, not a hairline,
-/// and [`crate::computer::platform::android::display::SIGNATURE_MIN_CELLS`] is
+/// and [`crate::platform_tools::android::display::SIGNATURE_MIN_CELLS`] is
 /// where "a hairline" stops counting as a change.
 ///
 /// It is derived from the decoded pixels and is stable across encoders, so a
@@ -1222,13 +1221,13 @@ impl Tool for AdbFindVisuallyTool {
             at: Instant::now(),
         });
 
-        let attached = match crate::attachments::store_bytes_async(annotated, "image/png").await {
+        let attached = match context.store_attachment(annotated, "image/png").await {
             Ok(reference) => {
                 output.push_str(
                     "The marked screenshot is attached; the box is drawn round the control it \
                      points at.\n",
                 );
-                output.push_str(&crate::attachments::render_ref_line(&reference));
+                output.push_str(&crate::platform_tools::attachments::render_ref_line(&reference));
                 output.push('\n');
                 Some(reference)
             }
@@ -1280,7 +1279,7 @@ impl Tool for AdbFindVisuallyTool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::computer::platform::android::{OcrLine, UiElement};
+    use crate::platform_tools::android::{OcrLine, UiElement};
 
     fn element(label: &str, clickable: bool, bounds: (i32, i32, i32, i32)) -> UiElement {
         UiElement::new(

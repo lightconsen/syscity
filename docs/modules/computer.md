@@ -26,8 +26,8 @@ ToolRegistry ──→ CapabilitySet ──→ xdotool / SendKeys / AXUIElement
   screen-verdict rules, remote SSH and OSWorld HTTP desktop adapters, image
   budget, recording supervisor, run budget/registry, run checkpoint store,
   failure/badcase records, handoff notes, replay preflight, and the
-  optional-`vision` OCR/OmniParser/model-download pipeline, and iOS device
-  tools); re-exported here
+  optional-`vision` OCR/OmniParser/model-download pipeline, iOS device tools,
+  Android ADB toolset implementation and shared mobile seams); re-exported here
   as `syscity::computer::*`. Root-only concerns are injected through seams
   such as `ReadBackOcr`, `VisionConfigLike`, and
   `WorkspacePaths`/`RecordingSession`; root keeps `PlatformToolSet`

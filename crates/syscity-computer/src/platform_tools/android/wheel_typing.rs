@@ -191,7 +191,7 @@ pub(super) async fn perform_scroll(wheel_element: &UiElement, forward: bool, cou
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::computer::platform::android::NodeState;
+    use crate::platform_tools::android::NodeState;
 
     fn element(index: usize, text: &str, bounds: (i32, i32, i32, i32)) -> UiElement {
         let mut element = UiElement::with_state(

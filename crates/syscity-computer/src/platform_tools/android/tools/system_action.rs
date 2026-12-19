@@ -328,9 +328,8 @@ impl Tool for AdbSystemActionTool {
         let (status, stdout, stderr) =
             run_cmd("adb", &argv.iter().map(|s| s.as_str()).collect::<Vec<_>>())
                 .await
-                .map_err(|e| crate::error::SyscityError::ExternalService {
-                    source: "adb am start failed".to_string(),
-                    cause: Some(Box::new(e)),
+                .map_err(|e| {
+                    crate::platform_tools::context_error("adb am start failed".to_string(), e)
                 })?;
         if !status.success() || stdout.contains("Error:") {
             return Ok(ToolExecutionResult::error(format!(

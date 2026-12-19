@@ -31,7 +31,12 @@ use std::time::Duration;
 // Everything the set exposes, and the private helpers it uses, exactly as the
 // tools named them when they lived in `tools.rs` next to the set.
 use super::*;
-use crate::tools::{create_schema, Tool, ToolContext, ToolExecutionResult};
+
+pub use super::{
+    AdbAppManagerTool, AdbInputTool, AdbObserveTool, AdbPairTool, AdbScreenshotTool, AdbStatusTool,
+    AdbUiTreeTool, AdbVerifyTool,
+};
+use crate::platform_tools::{create_schema, Tool, ToolContext, ToolExecutionResult};
 
 mod collect;
 mod diagnose_tool;

@@ -683,7 +683,7 @@ mod tests {
                 _command: &str,
                 _payload: serde_json::Value,
             ) -> crate::Result<serde_json::Value> {
-                Err(crate::error::SyscityError::Internal("no plugin".into()))
+                Err(crate::ComputerError::Other("no plugin".into()))
             }
         }
         let reference: DeviceBridgeRef = std::sync::Arc::new(Broken);

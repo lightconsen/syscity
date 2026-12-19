@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 pub mod compressed_store;
 pub mod db;
 pub mod dreaming;
-pub mod effectiveness;
+pub use syscity_computer::effectiveness;
 pub mod events;
 pub mod flush;
 pub mod hybrid;

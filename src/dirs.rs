@@ -493,9 +493,12 @@ pub fn installed_paths() -> Option<Arc<SyscityPaths>> {
 
 pub fn set_default_paths(paths: Arc<SyscityPaths>) -> Result<(), Arc<SyscityPaths>> {
     let lock_root = paths.data_dir().join("locks");
+    let memory_dir = paths.memory_dir();
     let result = DEFAULT_PATHS.set(paths);
     if result.is_ok() {
-        let _ = syscity_computer::paths::set_lock_root(lock_root);
+        let _installed = syscity_computer::paths::set_lock_root(lock_root);
+        let _memory = syscity_computer::paths::set_installed_memory_dir(memory_dir);
+        let _ = crate::computer::platform_tool_bridge::install_process_backend();
     }
     result
 }

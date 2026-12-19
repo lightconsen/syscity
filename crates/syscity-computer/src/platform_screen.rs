@@ -557,3 +557,13 @@ mod tests {
         assert_eq!(Signal::Tree.as_str(), "tree");
     }
 }
+
+/// Whether a device event is evidence that the screen under an action moved.
+pub fn content_event_matters(event: &crate::device::DeviceEvent, package: Option<&str>) -> bool {
+    match event.kind {
+        crate::device::EventKind::Content => {
+            package.is_none_or(|package| event.package.is_empty() || event.package == package)
+        }
+        crate::device::EventKind::Window | crate::device::EventKind::Notification => false,
+    }
+}

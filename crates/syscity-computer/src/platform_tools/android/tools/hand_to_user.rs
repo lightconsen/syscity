@@ -6,7 +6,7 @@ use super::*;
 ///
 /// `select!` needs a future in every arm; outside an agent turn there is no
 /// controller, and "nothing will ever arrive" is the honest shape of that.
-async fn wait_for_steer(controller: Option<&crate::acp::ExecutionController>) {
+async fn wait_for_steer(controller: Option<&crate::control::ExecutionController>) {
     match controller {
         Some(controller) => controller.steer_notified().await,
         None => std::future::pending().await,
@@ -127,8 +127,8 @@ impl Tool for AdbHandToUserTool {
         let notices_context = context.clone();
         let ask = Box::new(move || {
             Box::pin(async move {
-                use crate::tools::ask_user::AskRequest;
-                use crate::tools::ask_user::PendingQuestion;
+                use crate::platform_tools::ask_user::AskRequest;
+                use crate::platform_tools::ask_user::PendingQuestion;
                 let (tx, rx) = tokio::sync::oneshot::channel();
                 let id = format!("takeover-{}", uuid::Uuid::new_v4());
                 queue

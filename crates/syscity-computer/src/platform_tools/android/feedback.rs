@@ -437,12 +437,12 @@ pub fn tree_fingerprint(elements: &[UiElement]) -> u64 {
 // ── Write readback ─────────────────────────────────────────────────────────
 //
 // The verdicts and the rules that produce them are the shared ones in
-// [`crate::computer::platform::screen`]: an iOS set driving WebDriverAgent has
+// [`crate::platform_screen`]: an iOS set driving WebDriverAgent has
 // the same write-and-verify problem and should reach the same answer. What is
 // Android's is the *locating* — finding the field that was written to in an
 // accessibility tree — and that stays below.
 
-pub use crate::computer::platform::screen::{
+pub use crate::platform_screen::{
     readback_matches, readback_verdict, ReadbackVerdict, READBACK_MATCH, READBACK_MISMATCH,
     READBACK_UNKNOWN,
 };
@@ -536,21 +536,21 @@ pub(super) fn screen_echoed(before: &[UiElement], after: &[UiElement], written: 
 // ── Action effect ──────────────────────────────────────────────────────────
 //
 // The five effect words and the rules that produce them live in
-// [`crate::computer::platform::screen`], because none of them are Android's:
+// [`crate::platform_screen`], because none of them are Android's:
 // an iOS set driving WebDriverAgent asks the same questions and should get
 // the same answers. What is Android's is the *evidence* — the tree fingerprint,
 // the element identity, the screenshots — and that stays here.
 
-pub use crate::computer::platform::screen::{
+pub use crate::platform_screen::{
     EFFECT_CHANGED, EFFECT_PLACE_CHANGED, EFFECT_SMALL_CHANGE, EFFECT_UNCHANGED, EFFECT_UNKNOWN,
 };
 
 /// How the element list changed between two reads.
 ///
 /// The counting rules and the wording are the shared ones in
-/// [`crate::computer::platform::screen`]; what is Android's is the identity
+/// [`crate::platform_screen`]; what is Android's is the identity
 /// used to pair rows — see [`tree_diff`].
-pub use crate::computer::platform::screen::TreeDelta as TreeDiff;
+pub use crate::platform_screen::TreeDelta as TreeDiff;
 
 /// Compare two reads of the screen by element identity.
 ///
@@ -612,10 +612,10 @@ pub fn tree_diff(before: &[UiElement], after: &[UiElement]) -> TreeDiff {
 /// The effect verdict, from what was observed after the action.
 ///
 /// The judgment itself is the shared one — see
-/// [`crate::computer::platform::screen::classify`] — and this wrapper exists
+/// [`crate::platform_screen::classify`] — and this wrapper exists
 /// only so the Android code keeps its `&'static str` result, which is what the
 /// result payload has always carried. Anything new should use
-/// [`crate::computer::platform::screen::Effect`] directly.
+/// [`crate::platform_screen::Effect`] directly.
 pub fn classify_effect(
     before_package: Option<&str>,
     after_package: Option<&str>,
@@ -625,7 +625,7 @@ pub fn classify_effect(
     before_fingerprint: Option<u64>,
     after_fingerprint: Option<u64>,
 ) -> &'static str {
-    crate::computer::platform::screen::classify(
+    crate::platform_screen::classify(
         before_package,
         after_package,
         diff,
@@ -665,12 +665,12 @@ pub struct Settle {
     /// The app on screen when the screen settled.
     pub package: Option<String>,
     /// Who said the screen changed, when the event stream answered first:
-    /// [`Signal::Events`](crate::computer::platform::screen::Signal::Events)
+    /// [`Signal::Events`](crate::platform_screen::Signal::Events)
     /// (a content event, then silence) or
-    /// [`Signal::Tree`](crate::computer::platform::screen::Signal::Tree) (the
+    /// [`Signal::Tree`](crate::platform_screen::Signal::Tree) (the
     /// poll). `None` when no stream was available and nothing was claimed
     /// about it.
-    pub first_signal: Option<crate::computer::platform::screen::Signal>,
+    pub first_signal: Option<crate::platform_screen::Signal>,
 }
 
 impl Settle {
@@ -788,7 +788,7 @@ pub async fn settle_after_action_and_events_from(
     // events is silent on a screen that moved, too. So the stream is only
     // allowed to end the wait once it has *spoken* — `announced_at` stays
     // `None` otherwise, and the two-identical-reads rule answers as before.
-    let mut first_signal: Option<crate::computer::platform::screen::Signal> = None;
+    let mut first_signal: Option<crate::platform_screen::Signal> = None;
     let mut read_taken = false;
     let mut events = events;
     let mut announced_at: Option<std::time::Instant> = events.as_mut().and_then(|receiver| {
@@ -856,11 +856,11 @@ pub async fn settle_after_action_and_events_from(
                 after_package = dump.package;
                 last = Some(dump.elements);
                 if quiet {
-                    first_signal = Some(crate::computer::platform::screen::Signal::Events);
+                    first_signal = Some(crate::platform_screen::Signal::Events);
                     break;
                 }
                 if stable && started.elapsed().as_millis() as u64 >= SETTLE_MIN_MS {
-                    first_signal = Some(crate::computer::platform::screen::Signal::Tree);
+                    first_signal = Some(crate::platform_screen::Signal::Tree);
                     break;
                 }
                 read_taken = true;
@@ -931,7 +931,7 @@ pub(super) fn settle_event_matters(
 ) -> bool {
     // The rule is shared — see `platform::screen::content_event_matters` — so
     // an iOS set with an event stream reaches the same answer.
-    crate::computer::platform::screen::content_event_matters(event, package)
+    crate::platform_screen::content_event_matters(event, package)
 }
 
 /// The event stream a settle may consult, if this device has a usable one.

@@ -74,14 +74,11 @@ fn hostname_matches(pattern: &str, host: &str) -> bool {
 /// to private IPs are also caught (basic DNS rebinding mitigation).
 pub async fn assert_navigation_allowed(url: &str, policy: &NavigationPolicy) -> crate::Result<()> {
     let parsed = url::Url::parse(url)
-        .map_err(|e| crate::error::SyscityError::Validation(format!("Invalid URL: {}", e)))?;
+        .map_err(|e| crate::ComputerError::Other(format!("Invalid URL: {}", e)))?;
 
     let scheme = parsed.scheme();
     if !matches!(scheme, "http" | "https" | "about") {
-        return Err(crate::error::SyscityError::Validation(format!(
-            "URL scheme '{}' is not allowed",
-            scheme
-        )));
+        return Err(crate::ComputerError::Other(format!("URL scheme '{}' is not allowed", scheme)));
     }
 
     let host_raw = parsed.host_str().unwrap_or("");
@@ -98,16 +95,13 @@ pub async fn assert_navigation_allowed(url: &str, policy: &NavigationPolicy) -> 
         .iter()
         .any(|h| hostname_matches(h, host))
     {
-        return Err(crate::error::SyscityError::Validation(format!(
-            "Hostname '{}' is blocked",
-            host
-        )));
+        return Err(crate::ComputerError::Other(format!("Hostname '{}' is blocked", host)));
     }
 
     // Check IP literal or resolve hostname and check resolved IPs.
     if let Ok(ip) = host.parse::<IpAddr>() {
         if !policy.allow_private && is_private_ip(ip) {
-            return Err(crate::error::SyscityError::Validation(format!(
+            return Err(crate::ComputerError::Other(format!(
                 "Navigation to private IP '{}' is not allowed",
                 ip
             )));
@@ -119,7 +113,7 @@ pub async fn assert_navigation_allowed(url: &str, policy: &NavigationPolicy) -> 
         if let Ok(addrs) = lookup_host(format!("{}:80", host)).await {
             for addr in addrs {
                 if is_private_ip(addr.ip()) {
-                    return Err(crate::error::SyscityError::Validation(format!(
+                    return Err(crate::ComputerError::Other(format!(
                         "Hostname '{}' resolves to private IP '{}'",
                         host,
                         addr.ip()
@@ -139,7 +133,7 @@ pub async fn assert_navigation_allowed(url: &str, policy: &NavigationPolicy) -> 
             .iter()
             .any(|h| hostname_matches(h, host))
     {
-        return Err(crate::error::SyscityError::Validation(format!(
+        return Err(crate::ComputerError::Other(format!(
             "Hostname '{}' is not in the allowed list",
             host
         )));
@@ -153,7 +147,7 @@ pub async fn assert_navigation_allowed(url: &str, policy: &NavigationPolicy) -> 
 /// `pub(crate)` so other outbound-fetch paths (e.g. skill install from a URL)
 /// share one definition of "not a public address" instead of growing a second,
 /// subtly different one.
-pub(crate) fn is_private_ip(ip: IpAddr) -> bool {
+pub fn is_private_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
             v4.is_loopback()

@@ -29,7 +29,7 @@ pub mod run_executor;
 // `use_loop` and the computer/screen_state tools) is pure data structures.
 pub mod vision;
 
-mod platform_tool_bridge;
+pub(crate) mod platform_tool_bridge;
 
 pub mod platform;
 

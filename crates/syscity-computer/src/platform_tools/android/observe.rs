@@ -221,16 +221,14 @@ pub(super) fn subject_for(
 /// One change to the screen, as the post-action check saw it.
 ///
 /// The effect vocabulary is the shared one in
-/// [`crate::computer::platform::screen`]; this maps it onto the ladder's
+/// [`crate::platform_screen`]; this maps it onto the ladder's
 /// coarser three. A word the shared layer does not know is not a verdict, so it
-/// counts as [`crate::computer::platform::screen::Effect::Unknown`] rather than
+/// counts as [`crate::platform_screen::Effect::Unknown`] rather than
 /// as progress.
 pub(super) fn guard_outcome(effect: &str) -> super::guard::Outcome {
-    match crate::computer::platform::screen::Effect::parse(effect) {
-        Some(crate::computer::platform::screen::Effect::Changed) => super::guard::Outcome::Changed,
-        Some(crate::computer::platform::screen::Effect::Unchanged) => {
-            super::guard::Outcome::Unchanged
-        }
+    match crate::platform_screen::Effect::parse(effect) {
+        Some(crate::platform_screen::Effect::Changed) => super::guard::Outcome::Changed,
+        Some(crate::platform_screen::Effect::Unchanged) => super::guard::Outcome::Unchanged,
         _ => super::guard::Outcome::Unknown,
     }
 }
@@ -638,9 +636,9 @@ pub(super) fn since_fallback(reason: super::diff::FullReason) -> serde_json::Val
     serde_json::json!({
         "baseline": false,
         "fallback": match reason {
-            crate::computer::platform::android::diff::FullReason::NoBaseline => "no_baseline",
-            crate::computer::platform::android::diff::FullReason::AppChanged => "app_changed",
-            crate::computer::platform::android::diff::FullReason::MostlyChanged => "mostly_changed",
+            crate::platform_tools::android::diff::FullReason::NoBaseline => "no_baseline",
+            crate::platform_tools::android::diff::FullReason::AppChanged => "app_changed",
+            crate::platform_tools::android::diff::FullReason::MostlyChanged => "mostly_changed",
         },
     })
 }

@@ -72,27 +72,7 @@ const REF_MARKER_PREFIX: &str = "{\"type\":\"image_ref\"";
 /// cannot stuff unbounded image parts into one LLM call.
 const MAX_MATERIALIZED_IMAGES: usize = 8;
 
-/// A compact reference to a payload in the attachment store.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct AttachmentRef {
-    /// Content digest, e.g. `sha256:ab12cd…` (64 hex chars).
-    pub digest: String,
-    /// MIME type of the stored payload, e.g. `image/png`.
-    pub mime: String,
-    /// Payload size in bytes.
-    pub size: u64,
-}
-
-impl AttachmentRef {
-    /// Structured JSON form for tool-result `data` payloads.
-    pub fn to_json(&self) -> serde_json::Value {
-        serde_json::json!({
-            "digest": self.digest,
-            "mime": self.mime,
-            "size": self.size,
-        })
-    }
-}
+pub use syscity_computer::platform_tools::attachments::{render_ref_line, AttachmentRef};
 
 /// Root directory of the attachment store (`~/.syscity/attachments`).
 pub fn attachments_dir() -> PathBuf {
@@ -242,15 +222,6 @@ pub fn open_ref(aref: &AttachmentRef) -> io::Result<Vec<u8>> {
 fn open_ref_in(root: &Path, aref: &AttachmentRef) -> io::Result<Vec<u8>> {
     let hex_digest = validate_digest(&aref.digest)?;
     std::fs::read(object_path(root, hex_digest))
-}
-
-/// Serialize a reference as the single-line machine-readable marker embedded
-/// in tool output text.
-pub fn render_ref_line(aref: &AttachmentRef) -> String {
-    format!(
-        "{{\"type\":\"image_ref\",\"digest\":\"{}\",\"mime\":\"{}\",\"size\":{}}}",
-        aref.digest, aref.mime, aref.size
-    )
 }
 
 /// Serde view of a marker line.

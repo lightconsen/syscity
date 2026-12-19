@@ -946,19 +946,16 @@ pub async fn ensure_helper(
     // handed over as separate argv entries it would be split locally. `adb` as
     // argv[0] because `adb_args` returns only the arguments — `run_cmd`
     // prepends the program name, but this builds the request by hand.
-    let mut argv: Vec<String> = vec!["adb".into()];
-    argv.extend(super::adb_args(&device, &["shell", &command]));
-    let request = crate::tools::process_runner::ProcessRequest::argv(
-        &argv.iter().map(String::as_str).collect::<Vec<_>>(),
-    );
-    let (status, _, stderr) = super::super::common::run_cmd_with(&request)
-        .await
-        .map_err(|e| {
-            DisplayError::new(
-                DISPLAY_UNAVAILABLE,
-                format!("could not reach adb to start the display helper ({e})"),
-            )
-        })?;
+    let args = super::adb_args(&device, &["shell", &command]);
+    let (status, _, stderr) =
+        super::run_cmd("adb", &args.iter().map(String::as_str).collect::<Vec<_>>())
+            .await
+            .map_err(|e| {
+                DisplayError::new(
+                    DISPLAY_UNAVAILABLE,
+                    format!("could not reach adb to start the display helper ({e})"),
+                )
+            })?;
     if !status.success() {
         return Err(DisplayError::new(
             DISPLAY_UNAVAILABLE,
@@ -1317,7 +1314,7 @@ mod tests {
         #[async_trait::async_trait]
         impl crate::device::DeviceBridge for Down {
             async fn call(&self, _command: &str, _payload: Value) -> crate::Result<Value> {
-                Err(crate::error::SyscityError::Internal("no socket".into()))
+                Err(crate::ComputerError::Other("no socket".into()))
             }
         }
         let bridge: DeviceBridgeRef = Arc::new(Down);

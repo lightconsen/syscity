@@ -133,7 +133,7 @@ fn pinch_on_column(
 /// The column a wheel occupies: the items of one picker, and its bounds.
 #[derive(Debug, Clone, PartialEq)]
 struct WheelColumn {
-    items: Vec<crate::computer::platform::android::wheel::Item>,
+    items: Vec<crate::platform_tools::android::wheel::Item>,
     left: i32,
     right: i32,
     /// The middle of the selected item, which is the line the wheel reads by.
@@ -156,7 +156,7 @@ impl WheelColumn {
         // centres as the extent would make it zero-wide — and a zero-wide run
         // is not a wheel to `looks_like_wheel`, whose centring tolerance is a
         // fraction of the width.
-        let rows: Vec<(crate::computer::platform::android::wheel::Item, (i32, i32, i32, i32))> =
+        let rows: Vec<(crate::platform_tools::android::wheel::Item, (i32, i32, i32, i32))> =
             elements
                 .iter()
                 .filter(|element| {
@@ -174,7 +174,7 @@ impl WheelColumn {
                 })
                 .map(|element| {
                     let label = element_label(element).unwrap_or("").to_string();
-                    let mut item = crate::computer::platform::android::wheel::Item::new(
+                    let mut item = crate::platform_tools::android::wheel::Item::new(
                         label,
                         element.center.0,
                         element.center.1,
@@ -184,18 +184,18 @@ impl WheelColumn {
                     (item, element.bounds)
                 })
                 .collect();
-        let items: Vec<crate::computer::platform::android::wheel::Item> =
+        let items: Vec<crate::platform_tools::android::wheel::Item> =
             rows.iter().map(|(item, _)| item.clone()).collect();
         let centers: Vec<i32> = items.iter().map(|item| item.center_y).collect();
-        let item_height = crate::computer::platform::android::wheel::item_height(&centers);
+        let item_height = crate::platform_tools::android::wheel::item_height(&centers);
         let mid = anchor.center.1;
         let selected =
-            crate::computer::platform::android::wheel::selected_index(&items, mid, item_height);
+            crate::platform_tools::android::wheel::selected_index(&items, mid, item_height);
         // The column is the run around the selected row, so the heading above
         // it and the buttons beside it are not part of the wheel. The rows and
         // their bounds are parallel, so one index range slices both.
         let (start, end) = match selected {
-            Some(anchor_index) => crate::computer::platform::android::wheel::column_range(
+            Some(anchor_index) => crate::platform_tools::android::wheel::column_range(
                 items.len(),
                 &centers,
                 anchor_index,
@@ -219,19 +219,16 @@ impl WheelColumn {
 
     /// The value the column reads right now, cleaned for the model.
     fn current(&self) -> Option<String> {
-        let height = crate::computer::platform::android::wheel::item_height(
+        let height = crate::platform_tools::android::wheel::item_height(
             &self
                 .items
                 .iter()
                 .map(|item| item.center_y)
                 .collect::<Vec<_>>(),
         );
-        let selected = crate::computer::platform::android::wheel::selected_index(
-            &self.items,
-            self.mid,
-            height,
-        )?;
-        crate::computer::platform::android::wheel::clean(
+        let selected =
+            crate::platform_tools::android::wheel::selected_index(&self.items, self.mid, height)?;
+        crate::platform_tools::android::wheel::clean(
             self.items.get(selected).map(|item| item.text.as_str()),
         )
     }
@@ -243,11 +240,7 @@ impl WheelColumn {
 
     /// Whether the run is a wheel at all.
     fn looks_like_wheel(&self) -> bool {
-        crate::computer::platform::android::wheel::looks_like_wheel(
-            &self.items,
-            self.left,
-            self.right,
-        )
+        crate::platform_tools::android::wheel::looks_like_wheel(&self.items, self.left, self.right)
     }
 }
 
@@ -373,7 +366,7 @@ impl WheelOutcome {
         self
     }
 
-    fn stopped(stop: crate::computer::platform::android::wheel::WheelStop) -> &'static str {
+    fn stopped(stop: crate::platform_tools::android::wheel::WheelStop) -> &'static str {
         stop.code()
     }
 }
@@ -506,7 +499,7 @@ impl Tool for AdbSetWheelTool {
 
         let mut outcome = match column.current() {
             Some(current) => {
-                if crate::computer::platform::android::wheel::matches(Some(&current), &value) {
+                if crate::platform_tools::android::wheel::matches(Some(&current), &value) {
                     return Ok(ToolExecutionResult::success(format!(
                         "The wheel already shows {value}."
                     ))
@@ -546,7 +539,7 @@ impl Tool for AdbSetWheelTool {
                     // outcome still reports what was attempted.
                     Err(refusal) => return Ok(ToolExecutionResult::error(refusal)),
                 };
-                if crate::computer::platform::android::wheel::matches(
+                if crate::platform_tools::android::wheel::matches(
                     settled.1.current().as_deref(),
                     &value,
                 ) {
@@ -569,12 +562,12 @@ impl Tool for AdbSetWheelTool {
             .cloned();
         if let Some(wheel_element) = anchor_wheel {
             let mut planner =
-                crate::computer::platform::android::wheel::WheelSteps::new(&value, WHEEL_MAX_STEPS);
+                crate::platform_tools::android::wheel::WheelSteps::new(&value, WHEEL_MAX_STEPS);
             let mut reading = column;
             let mut attempts = 0_u32;
             loop {
                 match planner.next(reading.current().as_deref(), &reading.values()) {
-                    crate::computer::platform::android::wheel::WheelStep::Done => {
+                    crate::platform_tools::android::wheel::WheelStep::Done => {
                         // The wheel may still be turning; confirm with one
                         // settled read before claiming the value.
                         let (dump, settled) =
@@ -582,7 +575,7 @@ impl Tool for AdbSetWheelTool {
                                 Ok(read) => read,
                                 Err(refusal) => return Ok(ToolExecutionResult::error(refusal)),
                             };
-                        if crate::computer::platform::android::wheel::matches(
+                        if crate::platform_tools::android::wheel::matches(
                             settled.current().as_deref(),
                             &value,
                         ) {
@@ -600,17 +593,14 @@ impl Tool for AdbSetWheelTool {
                         reading = settled;
                         continue;
                     }
-                    crate::computer::platform::android::wheel::WheelStep::Stop(stop) => {
+                    crate::platform_tools::android::wheel::WheelStep::Stop(stop) => {
                         outcome.error = Some(WheelOutcome::stopped(stop));
                         outcome.value = reading.current();
                         outcome.method = "actions";
                         outcome.attempts = attempts;
                         break;
                     }
-                    crate::computer::platform::android::wheel::WheelStep::Act {
-                        forward,
-                        count,
-                    } => {
+                    crate::platform_tools::android::wheel::WheelStep::Act { forward, count } => {
                         let sent =
                             super::wheel_typing::perform_scroll(&wheel_element, forward, count)
                                 .await;
@@ -665,9 +655,9 @@ async fn drag_wheel(
         Err(refusal) => return Ok(ToolExecutionResult::error(refusal)),
     };
     let from = outcome.from.clone().or(column.current());
-    let mut planner = crate::computer::platform::android::wheel::WheelDrags::new(
+    let mut planner = crate::platform_tools::android::wheel::WheelDrags::new(
         value,
-        crate::computer::platform::android::wheel::item_height(
+        crate::platform_tools::android::wheel::item_height(
             &column
                 .items
                 .iter()
@@ -683,18 +673,18 @@ async fn drag_wheel(
     loop {
         let height = planner.item_height();
         let heights: Vec<i32> = reading.items.iter().map(|item| item.center_y).collect();
-        let selected = crate::computer::platform::android::wheel::selected_index(
+        let selected = crate::platform_tools::android::wheel::selected_index(
             &reading.items,
             reading.mid,
             Some(height),
         );
         match planner.next(&reading.values(), selected, &heights, dragged) {
-            crate::computer::platform::android::wheel::WheelDrag::Done => {
+            crate::platform_tools::android::wheel::WheelDrag::Done => {
                 let (dump, settled) = match settle_wheel_column(device, target, args).await {
                     Ok(read) => read,
                     Err(refusal) => return Ok(ToolExecutionResult::error(refusal)),
                 };
-                if crate::computer::platform::android::wheel::matches(
+                if crate::platform_tools::android::wheel::matches(
                     settled.current().as_deref(),
                     value,
                 ) {
@@ -706,7 +696,7 @@ async fn drag_wheel(
                 reading = settled;
                 continue;
             }
-            crate::computer::platform::android::wheel::WheelDrag::Stop(stop) => {
+            crate::platform_tools::android::wheel::WheelDrag::Stop(stop) => {
                 outcome.error = Some(WheelOutcome::stopped(stop));
                 outcome.value = reading.current();
                 outcome.method = "drag";
@@ -714,7 +704,7 @@ async fn drag_wheel(
                 outcome.attempts = attempts;
                 break;
             }
-            crate::computer::platform::android::wheel::WheelDrag::Drag { steps, boost, slow } => {
+            crate::platform_tools::android::wheel::WheelDrag::Drag { steps, boost, slow } => {
                 rounds += 1;
                 let Some(pinch) = pinch_on_column(&reading, steps, height, boost, slow) else {
                     outcome.error = Some("wheel_not_moving");
@@ -749,7 +739,7 @@ async fn drag_wheel(
                     Err(refusal) => return Ok(ToolExecutionResult::error(refusal)),
                 }
                 if rounds >= WHEEL_MAX_DRAGS {
-                    if crate::computer::platform::android::wheel::matches(
+                    if crate::platform_tools::android::wheel::matches(
                         reading.current().as_deref(),
                         value,
                     ) {
@@ -998,7 +988,7 @@ mod tests {
     }
     #[test]
     fn every_way_to_stop_names_a_code_the_schema_can_explain() {
-        use crate::computer::platform::android::wheel::WheelStop;
+        use crate::platform_tools::android::wheel::WheelStop;
         let tool = AdbSetWheelTool::new();
         let description = tool.description();
         let fail = |code: &'static str| {

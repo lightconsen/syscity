@@ -7,7 +7,7 @@
 //! screen — locating it, asking it what it is attached to, and registering this
 //! app's key with wireless debugging.
 
-use super::super::common::run_cmd;
+use crate::platform_common::run_cmd;
 
 /// The directory holding bundled native binaries on mobile, when set.
 ///
@@ -29,7 +29,7 @@ pub fn has_adb() -> bool {
         // device. `adb` is still checked for trees built before that.
         .map(|dir| dir.join("adb").is_file() || dir.join("libadb.so").is_file())
         .unwrap_or(false)
-        || super::super::common::has_command("adb")
+        || crate::platform_common::has_command("adb")
 }
 
 /// List devices as seen by the local adb client (§4.5).
@@ -38,17 +38,11 @@ pub fn has_adb() -> bool {
 /// `offline`, `unauthorized`, … (`adb devices -l`). After loopback pairing
 /// the phone appears as `localhost:<port>`.
 pub async fn adb_devices() -> crate::Result<Vec<serde_json::Value>> {
-    let (status, stdout, stderr) = run_cmd("adb", &["devices", "-l"]).await.map_err(|e| {
-        crate::error::SyscityError::ExternalService {
-            source: "adb devices failed".to_string(),
-            cause: Some(Box::new(e)),
-        }
-    })?;
+    let (status, stdout, stderr) = run_cmd("adb", &["devices", "-l"])
+        .await
+        .map_err(|e| crate::platform_tools::context_error("adb devices failed".to_string(), e))?;
     if !status.success() {
-        return Err(crate::error::SyscityError::ExternalService {
-            source: format!("adb devices failed: {stderr}"),
-            cause: None,
-        });
+        return Err(crate::ComputerError::Other(format!("adb devices failed: {stderr}")));
     }
     let devices = stdout
         .lines()
@@ -88,17 +82,13 @@ pub async fn adb_pair(
     let (pair_status, _pair_out, pair_err) =
         run_cmd("adb", &["pair", format!("localhost:{port}").as_str(), code])
             .await
-            .map_err(|e| crate::error::SyscityError::ExternalService {
-                source: "adb pair failed".to_string(),
-                cause: Some(Box::new(e)),
-            })?;
+            .map_err(|e| crate::platform_tools::context_error("adb pair failed".to_string(), e))?;
 
     let (connect_status, _connect_out, connect_err) =
         run_cmd("adb", &["connect", format!("localhost:{connect}").as_str()])
             .await
-            .map_err(|e| crate::error::SyscityError::ExternalService {
-                source: "adb connect failed".to_string(),
-                cause: Some(Box::new(e)),
+            .map_err(|e| {
+                crate::platform_tools::context_error("adb connect failed".to_string(), e)
             })?;
 
     let devices = adb_devices().await?;

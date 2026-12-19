@@ -118,3 +118,15 @@ static LOCK_ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 pub fn set_lock_root(dir: PathBuf) -> bool {
     LOCK_ROOT.set(dir).is_ok()
 }
+
+static MEMORY_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Remember the embedding app's memory directory for mobile app knowledge.
+pub fn set_installed_memory_dir(dir: PathBuf) -> bool {
+    MEMORY_DIR.set(dir).is_ok()
+}
+
+/// Installed memory directory, when the embedding host supplied one.
+pub fn installed_memory_dir() -> Option<PathBuf> {
+    MEMORY_DIR.get().cloned()
+}

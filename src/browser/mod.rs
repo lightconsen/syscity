@@ -52,7 +52,7 @@ pub mod bridge;
 pub mod bridge_client;
 // The SSRF guard is pure std/tokio logic — exported unconditionally so
 // non-browser consumers (the web tool) can reuse it on every platform.
-pub mod navigation_guard;
+pub use syscity_computer::navigation_guard;
 
 #[cfg(feature = "browser")]
 pub use bridge::BrowserBridge;

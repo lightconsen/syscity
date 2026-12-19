@@ -42,10 +42,12 @@ if no section matches, the release falls back to auto-generated notes.
   helpers), shared platform screen-verdict rules, the AT-SPI2 reader, remote SSH control adapter, OSWorld HTTP
   remote desktop adapter, image budget, recording supervisor, run budget,
   run registry, run checkpoints/`RunStore`, failure/badcase records,
-  handoff notes, replay preflight, and the optional-vision model downloader,
+  handoff notes, replay preflight, the optional-vision model downloader,
   OCR (`RapidOcr`/`ocr_file`), OmniParser detector and preprocessing modules,
-  and all macOS/Windows/X11/Wayland/Linux platform tool implementations plus
-  file/target locking primitives now live in an independent crate;
+  all macOS/Windows/X11/Wayland/Linux platform tool implementations plus
+  file/target locking primitives, the Android ADB toolset implementation,
+  device-bridge core, ask-to-human queue, mobile-control config, memory
+  effectiveness and browser navigation guard now live in an independent crate;
   `syscity::computer::*`, `computer::platform::*` and `tools::target_lock`/
   `file_lock` re-export them unchanged. Vision model settings accept the
   `VisionConfigLike` trait (`model_dir`/`mode`/`ocr`), and the

@@ -308,7 +308,7 @@ pub fn describe(delta: &UiDelta) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::computer::platform::android::NodeState;
+    use crate::platform_tools::android::NodeState;
 
     fn row(index: usize, text: &str, y: i32) -> UiElement {
         let mut element = UiElement::with_state(
