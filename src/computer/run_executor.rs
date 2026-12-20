@@ -962,13 +962,23 @@ async fn announce_new_steps(
                     .result
                     .evidence
                     .as_ref()
-                    .and_then(|e| e.native_backend.clone()),
+                    .and_then(|e| e.backend.clone()),
                 observation: record
                     .result
                     .evidence
                     .as_ref()
                     .and_then(|e| e.observation.clone()),
                 cleanup: record.result.evidence.as_ref().and_then(|e| e.cleanup),
+                held_input: record
+                    .result
+                    .evidence
+                    .as_ref()
+                    .and_then(|e| e.held_input.clone()),
+                rollback_snapshot_id: record
+                    .result
+                    .evidence
+                    .as_ref()
+                    .and_then(|e| e.rollback_snapshot_id.clone()),
                 evidence: record.result.evidence.clone(),
             };
             let spent = { budget.lock().await.clone() };
@@ -1410,6 +1420,7 @@ mod tests {
                 children: Vec::new(),
                 children_count: None,
                 truncated: self.tree_incomplete,
+                protected: false,
             }])
         }
 

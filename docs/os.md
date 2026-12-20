@@ -26,7 +26,7 @@ ToolRegistry ──▶ PlatformToolSet ──▶ platform tools
         │                              │
         │                              ├──▶ macOS: AXUIElement, AppleScript
         │                              ├──▶ Windows: UI Automation, PowerShell
-        │                              ├──▶ Linux: at-spi2, xdotool, systemd
+        │                              ├──▶ Linux: native X11 (x11rb), persistent AT-SPI worker, systemd
         │                              └──▶ Mobile: ADB, libimobiledevice
         │
         └──▶ SandboxInterceptor, ApprovalQueue, AuditLogger
@@ -64,16 +64,24 @@ For systems with a display server, the agent uses a **hybrid perception** approa
 
 | Capability | Linux X11 | Linux Wayland | macOS | Windows |
 |------------|-----------|---------------|-------|---------|
-| UI tree | `at-spi2` | `at-spi2` (same bus) | `AXUIElement` | `UI Automation` |
-| Screenshot | `scrot`/`grim` | `grim`/`xdg-desktop-portal` | `screencapture` | `BitBlt` |
-| Click/type | `xdotool` | `ydotool`/`portal` | `AXUIElement` | `UIA InvokePattern` |
-| Window mgmt | `wmctrl`/`swaymsg` | compositor-specific | AppleScript/AX | `FindWindow` |
+| UI tree / AX | Persistent AT-SPI worker (PyGObject); semantic actions/readback/protected redaction | Same AT-SPI worker where the session bus/accessibility bus is available | `AXUIElement` | `UI Automation` |
+| Geometry / hit test | Native RandR primary-relative geometry; EWMH bounds, stacking, hit-test, active app | `unavailable` (no cross-app bounds/stacking protocol) | `AXUIElement` | `UI Automation` |
+| Screenshot | Native full-root capture, crop, XFixes cursor; legacy CLI labelled `legacy_cli` | Optional external CLI (`grim` with `wlr-screencopy`, `spectacle`, `gnome-screenshot`), per-capability probe | `screencapture` | `BitBlt` |
+| Click/type | Native XTest with held-input ledger, keymap validation, bounded wheel/interpolation; legacy CLI fallback labelled | Optional `ydotool` (daemon/uinput) or `wtype` (virtual-keyboard protocol); otherwise unavailable with reason | `AXUIElement` | `UIA InvokePattern` |
+| Window observation | Native EWMH window identity (XID/PID/process generation), state, active window, focus | `unavailable`; no fake empty tree or Alt+Tab cycling | AppleScript/AX | `FindWindow` |
+| Window management | Legacy `xdotool`/`wmctrl` requests labelled `legacy_cli` | `unavailable` | AppleScript/AX | `FindWindow` |
 
 AT-SPI2 is a D-Bus accessibility bus, not an X11 protocol: GNOME and KDE
-publish it under Wayland exactly as under X11, so both Linux tools read the
-tree with the same script (`computer/platform/atspi.rs`). What Wayland genuinely
-lacks is the X11-only `xdotool`/`xwininfo` fallback and any way to drive
-another application's windows.
+publish it under Wayland exactly as under X11. On Linux, syscity keeps one
+persistent Python/PyGObject AT-SPI worker alive instead of starting Python per
+read (`crates/syscity-computer/src/platform_linux/atspi_worker.rs` and
+`atspi.rs`). What Wayland genuinely lacks is any cross-application window
+bounds, stacking, focus, window-management or generic input-injection protocol;
+its adapter reports each capability separately with an explicit reason and
+fails closed rather than pretending. See
+[Linux Computer Use](linux-computer-use.md) for the full Linux support matrix,
+environment switches, AT-SPI dependencies/permissions, held-input cleanup and
+the NOCA sidecar fallback criteria.
 
 A read that cannot produce a tree is reported as a failure with its reason, not
 as a successful empty tree. The difference is load-bearing: an empty list is
@@ -121,7 +129,9 @@ pub struct UiElement {
 - Screenshot capture with region selection and encoding optimization
 - Accessibility UI tree reading
 - Desktop actions: click, type, key press, scroll, drag, launch app, activate window
-- Headless mode with virtual display support (`HeadlessComputerAdapter`, Xvfb on Linux)
+- Linux native X11 geometry/capture/XTest input with preflight, hit testing, held-input cleanup and observation bindings; legacy CLI fallback retained behind environment switches
+- Persistent AT-SPI semantic worker (looks, action capabilities, protected redaction, readback) with legacy reader fallback
+- Headless mode with virtual display support (`HeadlessComputerAdapter`, Xvfb on Linux through the shared native X11 path)
 - Coordinate abstraction with DPI scaling (`Point`, `Rect`, `DpiScale`)
 - Verification engine with UI-tree, screenshot-diff, process, and window criteria
 - Rollback manager with file backups and system-level snapshots (APFS/Btrfs/System Restore)

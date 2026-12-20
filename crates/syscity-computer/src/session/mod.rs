@@ -128,6 +128,9 @@ struct SessionState {
     notes: Vec<PinnedNote>,
     sensitive: Vec<SensitiveUiFinding>,
     snapshot_counts: Vec<usize>,
+    /// Identifier of the latest filesystem snapshot taken before a step.
+    /// Cleared at each step when no snapshot was taken. Filesystem only.
+    last_rollback_snapshot_id: Option<String>,
     /// Pixel → point mapping of the most recent screenshot the session took.
     coordinate_space: Option<CoordinateSpace>,
     /// Where a `hover` probe left the pointer, when it is still there.

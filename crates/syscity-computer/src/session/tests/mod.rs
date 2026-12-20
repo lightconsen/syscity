@@ -8,6 +8,7 @@ use crate::ActionEvidence;
 mod delivery;
 mod fixtures;
 mod ladder;
+mod linux_preflight;
 mod perception;
 mod preflight;
 mod safety;

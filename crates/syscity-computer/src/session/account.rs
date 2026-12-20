@@ -59,6 +59,83 @@ impl ComputerSession {
             sensitive_target: false,
             reflection,
             snapshots_taken,
+            rollback_snapshot_id: None,
+            rolled_back,
+            settle_ms: None,
+            budget: Some(budget.summary()),
+            timing: StepTiming::default(),
+        }
+    }
+
+    /// A structured refusal that carries a stable refusal code, optional
+    /// occluder and the app that would have received the action.
+    ///
+    /// Nothing was delivered, so the retry disposition is `Safe` and the step
+    /// is accounted as `Refused`: it does not count toward auto-rollback.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn coded_refusal_outcome(
+        &self,
+        action: DesktopAction,
+        code: &str,
+        reason: &str,
+        recovery: &str,
+        rung: Rung,
+        tried: Vec<Rung>,
+        occluder: Option<crate::types::Occluder>,
+        current_app: Option<String>,
+        snapshots_taken: usize,
+        budget: &StepBudget,
+    ) -> StepOutcome {
+        let mut evidence = crate::ActionEvidence::new(rung, ActionEffect::Refused)
+            .with_delivery(crate::DeliveryDisposition::NotDelivered)
+            .with_recovery(recovery.to_string())
+            .with_tried(tried);
+        if let Some(occluder) = occluder.clone() {
+            evidence = evidence.with_occluder(occluder);
+        }
+        evidence.escalation = None;
+        let mut data = serde_json::json!({
+            "refusal_code": code,
+            "reason": reason,
+            "recovery": recovery,
+        });
+        if let Some(obj) = data.as_object_mut() {
+            if let Some(occluder) = occluder.as_ref() {
+                obj.insert(
+                    "occluder".to_string(),
+                    serde_json::to_value(occluder).unwrap_or_default(),
+                );
+            }
+            if let Some(app) = current_app.as_ref() {
+                obj.insert("current_app".to_string(), serde_json::json!(app));
+            }
+        }
+        let mut result = ActionResult::error(format!("refused: {reason} — {recovery}"))
+            .with_data(data)
+            .with_evidence(evidence.clone());
+        // The refusal is visible to a caller that only reads `result.data`;
+        // `with_evidence` does not overwrite the fields inserted above.
+        if let Some(obj) = result.data.as_mut().and_then(|d| d.as_object_mut()) {
+            obj.insert("refusal_code".to_string(), serde_json::json!(code));
+        }
+        let verification = StepVerification::Unverifiable;
+        let (rolled_back, reflection) = self
+            .account(&action, &result, verification, ActionEffect::Refused)
+            .await;
+        StepOutcome {
+            action,
+            result,
+            verification,
+            evidence: Some(evidence),
+            state_after: None,
+            screenshot_before: None,
+            diff: None,
+            sensitive_before: Vec::new(),
+            sensitive_after: self.sensitive_findings().await,
+            sensitive_target: false,
+            reflection,
+            snapshots_taken,
+            rollback_snapshot_id: None,
             rolled_back,
             settle_ms: None,
             budget: Some(budget.summary()),
@@ -99,7 +176,13 @@ impl ComputerSession {
         if let Some(occluder) = refusal.occluder {
             evidence.occluder = Some(occluder);
         }
-        let mut result = ActionResult::error(format!("refused: {reason} — {recovery}"));
+        let mut result = ActionResult::error(format!("refused: {reason} — {recovery}")).with_data(
+            serde_json::json!({
+                "refusal_code": reason.clone(),
+                "reason": reason,
+                "recovery": recovery,
+            }),
+        );
         result.evidence = Some(evidence.clone());
         let verification = StepVerification::Unverifiable;
         let (rolled_back, reflection) = self
@@ -118,6 +201,7 @@ impl ComputerSession {
             sensitive_target: false,
             reflection,
             snapshots_taken,
+            rollback_snapshot_id: self.last_rollback_snapshot_id().await,
             rolled_back,
             settle_ms: None,
             budget: Some(budget.summary()),
@@ -175,6 +259,7 @@ impl ComputerSession {
             sensitive_target: false,
             reflection,
             snapshots_taken,
+            rollback_snapshot_id: self.last_rollback_snapshot_id().await,
             rolled_back,
             settle_ms: None,
             budget: Some(budget.summary()),
@@ -360,10 +445,12 @@ pub fn score_evidence(
         dispatched: driver.and_then(|d| d.dispatched),
         mutation_may_have_occurred: driver.and_then(|d| d.mutation_may_have_occurred),
         accepted_prefix: driver.and_then(|d| d.accepted_prefix.clone()),
-        native_backend: driver.and_then(|d| d.native_backend.clone()),
+        backend: driver.and_then(|d| d.backend.clone()),
         preflight_refusal: driver.and_then(|d| d.preflight_refusal.clone()),
         observation: driver.and_then(|d| d.observation.clone()),
         mutation_epoch: driver.and_then(|d| d.mutation_epoch),
+        held_input: driver.and_then(|d| d.held_input.clone()),
+        rollback_snapshot_id: driver.and_then(|d| d.rollback_snapshot_id.clone()),
     };
     // An adapter that admitted the delivery outcome is uncertain is never
     // upgraded to a confirmed delivery by a missing observation, never

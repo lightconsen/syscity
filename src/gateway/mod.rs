@@ -555,6 +555,7 @@ impl Gateway {
                 computer_recording_video: Arc::new(RwLock::new(None)),
                 computer_watches: Arc::new(crate::computer::watch_registry::WatchRegistry::new()),
                 computer_allow_apps: tools_init.computer_allow_apps.clone(),
+                computer_authority: tools_init.computer_authority.clone(),
                 planner_handle: tools_init.planner_handle.clone(),
             },
             pipelines: PipelineState {

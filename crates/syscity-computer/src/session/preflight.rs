@@ -148,7 +148,13 @@ impl ComputerSession {
         &self,
     ) -> (Option<crate::ObservationBinding>, u64, u64) {
         let published = self.adapter.observation_binding();
+        let adapter_epoch = self.adapter.mutation_epoch();
         let mut state = self.state.lock().await;
+        // An adapter that tracks its own mutation epoch (the native X11
+        // backend, restored tracker snapshots) participates in the same
+        // monotonic epoch sequence: never let the session's count lag behind
+        // what the backend observed.
+        state.mutation_epoch = state.mutation_epoch.max(adapter_epoch);
         state.observation = published.clone();
         let mutation_epoch = state.mutation_epoch;
         let observation_epoch = match &published {
@@ -167,31 +173,6 @@ impl ComputerSession {
             }
         };
         (published, observation_epoch, mutation_epoch)
-    }
-
-    /// The target an action names, resolved best-effort for the preflight.
-    ///
-    /// Failure to resolve is not turned into a refusal here: the platform
-    /// preflight receives the action and may itself refuse a missing target;
-    /// an adapter without a preflight lets dispatch report the resolve error
-    /// exactly as before.
-    pub(super) async fn preflight_target(&self, action: &DesktopAction) -> Option<ActionTarget> {
-        let target = match action {
-            DesktopAction::Click { target, .. }
-            | DesktopAction::DoubleClick { target, .. }
-            | DesktopAction::Hover { target }
-            | DesktopAction::Scroll { target, .. } => target,
-            DesktopAction::Type { target: Some(target), .. } => target,
-            DesktopAction::Drag { from, .. } => from,
-            _ => return None,
-        };
-        match self.adapter.resolve_target(target).await {
-            Ok(resolved) => Some(resolved),
-            Err(e) => {
-                tracing::debug!("preflight target could not be resolved: {e}");
-                None
-            }
-        }
     }
 
     /// Run the adapter's preflight for one rung under the step budget.
@@ -227,9 +208,12 @@ impl ComputerSession {
             rung: Some(rung),
         };
 
-        let adapter_result =
+        let adapter_result = if self.adapter.native_preflight_supported() {
             crate::budget::within(budget, "the action preflight", self.adapter.preflight(&req))
-                .await;
+                .await
+        } else {
+            Ok(Ok(PreflightVerdict::Proceed))
+        };
 
         let elapsed_ms = start.elapsed().as_millis() as u64;
         let mut check = match adapter_result {
@@ -342,8 +326,18 @@ impl ComputerSession {
         evidence: &crate::ActionEvidence,
     ) -> ActionResult {
         let message = format!("refused: {} — {}", refusal.code, refusal.recovery);
-        let data = serde_json::json!({ "preflight": check.data_json() });
-        let result = ActionResult::error(message).with_data(data);
+        let mut data = serde_json::Map::new();
+        data.insert("refusal_code".to_string(), serde_json::json!(refusal.code));
+        data.insert("reason".to_string(), serde_json::json!(refusal.code));
+        data.insert("recovery".to_string(), serde_json::json!(refusal.recovery));
+        if let Some(app) = &refusal.current_app {
+            data.insert("current_app".to_string(), serde_json::json!(app));
+        }
+        if let Some(occluder) = &refusal.occluder {
+            data.insert("occluder".to_string(), serde_json::to_value(occluder).unwrap_or_default());
+        }
+        data.insert("preflight".to_string(), check.data_json());
+        let result = ActionResult::error(message).with_data(serde_json::Value::Object(data));
         result.with_evidence(evidence.clone())
     }
 }

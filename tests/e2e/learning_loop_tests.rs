@@ -79,6 +79,7 @@ impl ComputerAdapter for BlindDesktop {
             children: Vec::new(),
             children_count: None,
             truncated: true,
+            protected: false,
         }])
     }
 

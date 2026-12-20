@@ -750,6 +750,7 @@ mod tests {
                 path: vec![0, 1],
                 actions: None,
                 enabled: Tri::Known(true),
+                protected: false,
             }),
             app: Some("Notes".to_string()),
             snapshot: Some(7),

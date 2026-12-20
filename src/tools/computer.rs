@@ -52,6 +52,9 @@ pub struct ComputerTool {
     /// snapshot_paths`). Empty means no snapshots; a session created with a
     /// non-empty list gets its own rollback manager for `undo`/auto-rollback.
     snapshot_paths: Vec<String>,
+    /// Desktop authority shared by this tool's sessions. `None` uses the
+    /// process-wide boundary; tests and embedded callers can supply their own.
+    desktop_authority: Option<crate::computer::DesktopAuthority>,
 }
 
 impl ComputerTool {
@@ -64,7 +67,14 @@ impl ComputerTool {
             allow_apps: Arc::new(crate::computer::app_scope::AppAllowlist::default()),
             read_back: ReadBack::default(),
             snapshot_paths: Vec::new(),
+            desktop_authority: None,
         }
+    }
+
+    /// Use an explicit desktop authority instead of the process-wide one.
+    pub fn with_desktop_authority(mut self, authority: crate::computer::DesktopAuthority) -> Self {
+        self.desktop_authority = Some(authority);
+        self
     }
 
     /// Set the filesystem paths snapshotted before mutating steps and attach
@@ -147,8 +157,12 @@ impl ComputerTool {
                     // across calls, and a ceiling set here would belong to
                     // whichever call happened to create it. The per-call
                     // budget is passed to `execute_with_budget` instead.
+                    let authority = self
+                        .desktop_authority
+                        .clone()
+                        .unwrap_or_else(|| crate::computer::DesktopAuthority::global().clone());
                     let mut session = ComputerSession::new(adapter)
-                        .with_desktop_authority(crate::computer::DesktopAuthority::global().clone())
+                        .with_desktop_authority(authority)
                         .with_config(crate::computer::session::SessionConfig {
                             delivery,
                             allow_apps: self.allow_apps.as_ref().clone(),
@@ -1333,6 +1347,7 @@ mod tests {
             delay: std::time::Duration::ZERO,
             dispatch_delay: std::time::Duration::ZERO,
         })))
+        .with_desktop_authority(crate::computer::DesktopAuthority::new())
     }
 
     fn slow_tool(delay_ms: u64) -> ComputerTool {
@@ -1341,6 +1356,7 @@ mod tests {
             delay: std::time::Duration::ZERO,
             dispatch_delay: std::time::Duration::from_millis(delay_ms),
         })))
+        .with_desktop_authority(crate::computer::DesktopAuthority::new())
     }
 
     /// The step ceiling comes from the tool call's own timeout, with a margin

@@ -18,6 +18,8 @@ pub use ocr::{OcrText, ReadBackOcr};
 pub use page::{PageAction, PageActor, PageTarget};
 pub use perception::{PerceptionConfig, PerceptionHub};
 pub use platform_common::{has_display_server, has_wayland, has_x11};
+pub use platform_linux::preflight::{ObservationTracker, PreflightFacts, TrackerSnapshot};
+pub use platform_linux::x11_input::CleanupReport;
 pub use remote_control::{RemoteControlAdapter, RemoteControlConfig, RemoteProtocol};
 pub use rollback::{RollbackManager, Snapshot};
 pub use screen_recorder::{
@@ -56,7 +58,6 @@ pub mod page;
 pub mod paths;
 pub mod perception;
 pub mod platform_common;
-#[cfg(target_os = "linux")]
 pub mod platform_linux;
 #[cfg(target_os = "macos")]
 pub mod platform_macos;
@@ -247,6 +248,27 @@ pub trait ComputerAdapter: Send + Sync {
         Ok(CleanupState::NotNeeded)
     }
 
+    /// Current mutation epoch of the adapter's observation tracker.
+    ///
+    /// Preflight requests carry this as `expected_epoch`: a dispatch that may
+    /// have changed the desktop increments the epoch, so an action planned
+    /// before it is refused as stale. Adapters without a tracker return 0.
+    fn mutation_epoch(&self) -> u64 {
+        0
+    }
+
+    /// Whether the session should consult [`preflight`](Self::preflight)
+    /// before dispatching input.
+    ///
+    /// True by default so native desktop adapters gate input. Remote adapters
+    /// that drive another machine have no native observation model unless a
+    /// remote helper supplies [`ObservationBinding`]s; they override this to
+    /// false and report `provider_unavailable` from `preflight`, keeping the
+    /// remote command path rather than consulting a local desktop's geometry.
+    fn native_preflight_supported(&self) -> bool {
+        true
+    }
+
     /// Wait until a condition becomes true or timeout expires.
     async fn wait_for(&self, condition: WaitCondition, timeout: Duration) -> Result<bool>;
 
@@ -326,6 +348,16 @@ pub trait ComputerAdapter: Send + Sync {
     /// The default is `None` — "cannot say", which a caller deciding an
     /// allow-list must not read as clearance.
     async fn application_at(&self, _point: Point) -> Option<String> {
+        None
+    }
+
+    /// The application that owns the top-level window matching `title_pattern`.
+    ///
+    /// Used by the per-app allowlist so a window action's title is checked
+    /// against the window's actual owning app from native observation rather
+    /// than being treated as an unresolved claim. `None` means the platform
+    /// could not establish an owning app and the boundary must fail closed.
+    async fn window_app(&self, _title_pattern: &str) -> Option<String> {
         None
     }
 

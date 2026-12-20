@@ -62,6 +62,8 @@ pub struct UiElement {
     pub children_count: Option<u32>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub truncated: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub protected: bool,
     pub children: Vec<UiElement>,
 }
 
@@ -73,6 +75,18 @@ pub struct AccessibilityResult {
     pub elements: Vec<UiElement>,
     pub raw_output: Option<String>,
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<u64>,
+    #[serde(default)]
+    pub protected_count: usize,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default)]
+    pub tree_complete: bool,
+    #[serde(default)]
+    pub legacy_fallback: bool,
 }
 
 /// Wayland accessibility, via the same AT-SPI2 bus the X11 tool reads.
@@ -133,7 +147,42 @@ impl WaylandAccessibilityTool {
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false),
             children,
+            protected: obj
+                .get("protected")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
         })
+    }
+
+    fn tree_truncated(nodes: &[UiElement]) -> bool {
+        nodes.iter().any(|n| {
+            n.truncated
+                || n.children_count
+                    .is_some_and(|count| count as usize > n.children.len())
+                || Self::tree_truncated(&n.children)
+        })
+    }
+
+    fn from_semantic(element: &crate::UiElement) -> UiElement {
+        let (x, y, width, height) = match element.bounds {
+            Some(bounds) => (bounds.x, bounds.y, bounds.width as i32, bounds.height as i32),
+            None => (0, 0, 0, 0),
+        };
+        UiElement {
+            role: element.role.clone(),
+            name: element.label.clone().unwrap_or_default(),
+            value: element.value.clone(),
+            enabled: element.enabled.known(),
+            x,
+            y,
+            width,
+            height,
+            focused: element.focused.known(),
+            children_count: element.children_count,
+            truncated: element.truncated,
+            protected: element.protected,
+            children: element.children.iter().map(Self::from_semantic).collect(),
+        }
     }
 }
 
@@ -186,17 +235,118 @@ impl Tool for WaylandAccessibilityTool {
             .get("app")
             .and_then(|v| v.as_str())
             .filter(|a| !a.trim().is_empty());
+
+        if crate::platform_linux::atspi_worker::native_atspi_enabled() {
+            let selector = match app {
+                Some(app) if app.parse::<i32>().is_ok() => {
+                    crate::platform_linux::atspi_worker::RootSelector::by_pid(
+                        app.parse::<i32>().unwrap_or_default(),
+                    )
+                }
+                Some(app) => crate::platform_linux::atspi_worker::RootSelector {
+                    app_name: Some(app.to_string()),
+                    ..Default::default()
+                },
+                // Wayland has no safe cross-client active-window query; do
+                // not infer a root from focus/title. Ask for the exact app.
+                None => {
+                    let explanation = "Wayland AT-SPI needs an exact app selector: this session \
+                         cannot safely prove which client is active, and will not guess from focus \
+                         or title. Pass `app` (exact application name or PID), or read \
+                         capabilities to see what the compositor exposes."
+                        .to_string();
+                    let result = AccessibilityResult {
+                        success: false,
+                        app: None,
+                        elements: Vec::new(),
+                        raw_output: None,
+                        error: Some(explanation.clone()),
+                        backend: Some("atspi_worker".to_string()),
+                        generation: None,
+                        protected_count: 0,
+                        truncated: false,
+                        tree_complete: false,
+                        legacy_fallback: false,
+                    };
+                    return Ok(ToolExecutionResult::error(explanation)
+                        .with_data(serde_json::to_value(result)?));
+                }
+            };
+            let limits = crate::platform_linux::atspi::TreeLimits {
+                max_depth: max_depth as usize,
+                ..Default::default()
+            };
+            let outcome = {
+                let mut service = crate::platform_linux::atspi::shared_service();
+                service.read_tree(&selector, &limits)
+            };
+            match outcome {
+                Ok(tree) => {
+                    let result = AccessibilityResult {
+                        success: true,
+                        app: app
+                            .map(String::from)
+                            .or_else(|| tree.roots.first().and_then(|r| r.label.clone())),
+                        elements: tree.roots.iter().map(Self::from_semantic).collect(),
+                        raw_output: None,
+                        error: None,
+                        backend: Some(tree.backend.clone()),
+                        generation: Some(tree.generation),
+                        protected_count: tree.protected_count,
+                        truncated: !tree.is_complete(),
+                        tree_complete: tree.is_complete(),
+                        legacy_fallback: false,
+                    };
+                    let json_str = serde_json::to_string_pretty(&result)
+                        .map_err(crate::ComputerError::from)?;
+                    return Ok(ToolExecutionResult::success(json_str)
+                        .with_data(serde_json::to_value(result)?));
+                }
+                Err(error) => {
+                    let explanation = format!(
+                        "native AT-SPI worker could not read Wayland app selector {selector:?}: \
+                         {error}. No geometry-only fallback exists on Wayland; an empty tree is \
+                         never reported as success."
+                    );
+                    warn!("{explanation}");
+                    let result = AccessibilityResult {
+                        success: false,
+                        app: app.map(String::from),
+                        elements: Vec::new(),
+                        raw_output: None,
+                        error: Some(explanation.clone()),
+                        backend: Some("atspi_worker".to_string()),
+                        generation: None,
+                        protected_count: 0,
+                        truncated: false,
+                        tree_complete: false,
+                        legacy_fallback: false,
+                    };
+                    return Ok(ToolExecutionResult::error(explanation)
+                        .with_data(serde_json::to_value(result)?));
+                }
+            }
+        }
+
+        // Legacy pyatspi reader under SYSCITY_LINUX_NATIVE_ATSPI=0.
         let read = atspi::read_app(max_depth, app).await;
 
         if read.ok {
             let json = read.tree.unwrap_or(Value::Null);
             let elements = Self::parse_json_tree(&json);
+            let truncated = Self::tree_truncated(&elements);
             let result = AccessibilityResult {
                 success: true,
                 app: read.app.clone(),
                 elements,
                 raw_output: read.raw.clone(),
                 error: None,
+                backend: Some("wayland_legacy_pyatspi".to_string()),
+                generation: None,
+                protected_count: 0,
+                truncated,
+                tree_complete: !truncated,
+                legacy_fallback: false,
             };
             let json_str =
                 serde_json::to_string_pretty(&result).map_err(crate::ComputerError::from)?;
@@ -222,6 +372,12 @@ impl Tool for WaylandAccessibilityTool {
             elements: Vec::new(),
             raw_output: None,
             error: Some(explanation.clone()),
+            backend: Some("wayland_legacy_pyatspi".to_string()),
+            generation: None,
+            protected_count: 0,
+            truncated: false,
+            tree_complete: false,
+            legacy_fallback: false,
         };
         Ok(ToolExecutionResult::error(explanation).with_data(serde_json::to_value(result)?))
     }

@@ -960,6 +960,8 @@ mod tests {
                 backend: None,
                 observation: None,
                 cleanup: None,
+                held_input: None,
+                rollback_snapshot_id: None,
                 evidence: None,
             });
         }
@@ -1071,6 +1073,8 @@ mod tests {
                 backend: None,
                 observation: None,
                 cleanup: None,
+                held_input: None,
+                rollback_snapshot_id: None,
                 evidence: None,
             });
         RunStoreForTest::for_paths(&state.paths)

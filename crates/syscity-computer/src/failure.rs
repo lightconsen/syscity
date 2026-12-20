@@ -237,6 +237,8 @@ mod tests {
             mutation_epoch: None,
             backend: None,
             observation: None,
+            held_input: None,
+            rollback_snapshot_id: None,
             cleanup: None,
             evidence: None,
         }
@@ -378,6 +380,8 @@ mod tests {
                 mutation_epoch: None,
                 backend: None,
                 observation: None,
+                held_input: None,
+                rollback_snapshot_id: None,
                 cleanup: None,
                 evidence: None,
             })

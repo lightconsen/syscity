@@ -48,6 +48,7 @@ impl ComputerAdapter for BlindDesktop {
             children: Vec::new(),
             children_count: None,
             truncated: true,
+            protected: false,
         }])
     }
 
@@ -371,6 +372,7 @@ impl ComputerAdapter for ChangingDesktop {
             children: Vec::new(),
             children_count: None,
             truncated: false,
+            protected: false,
         }])
     }
 

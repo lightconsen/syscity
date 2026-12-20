@@ -662,6 +662,7 @@ fn element_from_node(node: roxmltree::Node<'_, '_>) -> UiElement {
             .collect(),
         children_count: None,
         truncated: false,
+        protected: false,
     }
 }
 

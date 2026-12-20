@@ -399,6 +399,13 @@ pub struct UiElement {
     /// this; for trees read through a budget the walker stamps it itself.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub truncated: bool,
+    /// Whether the platform marks this control as protected/sensitive (for
+    /// example an AT-SPI password text field with the `PROTECTED` state).
+    ///
+    /// This is a platform fact, not a heuristic: callers must refuse to read
+    /// or mutate a protected control regardless of its label.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub protected: bool,
 }
 
 /// Parse a UI element from accessibility tool JSON output.
@@ -463,6 +470,11 @@ pub fn ui_element_from_accessibility_json(value: &serde_json::Value) -> Option<U
         .get("truncated")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    let protected = obj
+        .get("protected")
+        .or_else(|| obj.get("protected_control"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
 
     Some(UiElement {
         // `AutomationId` when the application publishes one; snapshot-path
@@ -486,6 +498,7 @@ pub fn ui_element_from_accessibility_json(value: &serde_json::Value) -> Option<U
         children,
         children_count,
         truncated,
+        protected,
     })
 }
 
@@ -1321,7 +1334,7 @@ pub enum DeliveryMode {
 /// platform plans landed keep deserializing. `coordinate_space_known` is
 /// deliberately fail-closed: an old JSON payload where it is absent reads as
 /// `false` and is treated as unknown rather than as a valid mapping.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ObservationBinding {
     /// Snapshot id the observation came from, when the adapter indexes one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1351,7 +1364,7 @@ pub struct ObservationBinding {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_bounds: Option<Rect>,
     /// Scale factor between captured pixels and screen points.
-    #[serde(default)]
+    #[serde(default = "default_display_scale")]
     pub display_scale: f64,
     /// Window the observation was taken from, as opaque platform text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1389,6 +1402,42 @@ pub struct ObservationBinding {
     /// Capture timestamp in Unix milliseconds, when the backend has one.
     #[serde(default)]
     pub captured_at_ms: u64,
+    /// Bounds of the element the action targets, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_bounds: Option<Rect>,
+}
+
+fn default_display_scale() -> f64 {
+    1.0
+}
+
+impl Default for ObservationBinding {
+    fn default() -> Self {
+        Self {
+            snapshot_id: None,
+            observation_seq: 0,
+            backend: None,
+            session_generation: None,
+            display_id: None,
+            display_pixel_width: None,
+            display_pixel_height: None,
+            display_bounds: None,
+            display_scale: 1.0,
+            window_id: None,
+            window_number: None,
+            window_hwnd_token: None,
+            window_generation: None,
+            window_bounds: None,
+            app_pid: None,
+            process_generation: None,
+            app_name: None,
+            active_window: None,
+            focus_window: None,
+            coordinate_space_known: false,
+            captured_at_ms: 0,
+            target_bounds: None,
+        }
+    }
 }
 
 impl ObservationBinding {
@@ -1405,10 +1454,76 @@ impl ObservationBinding {
             || self.window_number.is_some()
             || self.window_hwnd_token.is_some()
     }
+
+    /// Current wall-clock time in milliseconds since the Unix epoch.
+    pub fn now_ms() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
+
+    /// A binding with the minimum identity fields for a backend.
+    pub fn new(backend: impl Into<String>) -> Self {
+        Self {
+            backend: Some(backend.into()),
+            captured_at_ms: Self::now_ms(),
+            ..Self::default()
+        }
+    }
+
+    /// Record the display geometry the observation was taken from.
+    pub fn with_display(mut self, display_id: impl Into<String>, bounds: Rect, scale: f64) -> Self {
+        self.display_id = Some(display_id.into());
+        self.display_bounds = Some(bounds);
+        self.display_scale = if scale > 0.0 { scale } else { 1.0 };
+        self.coordinate_space_known = true;
+        self
+    }
+
+    /// Record the window the observation was bound to.
+    pub fn with_window(
+        mut self,
+        window_id: impl Into<String>,
+        bounds: Option<Rect>,
+        app_name: Option<String>,
+        app_pid: Option<i32>,
+        process_generation: Option<u64>,
+    ) -> Self {
+        self.window_id = Some(window_id.into());
+        self.window_bounds = bounds;
+        self.app_name = app_name;
+        self.app_pid = app_pid;
+        self.process_generation = process_generation;
+        self
+    }
+
+    /// Record the observing session generation.
+    pub fn with_generation(mut self, session_generation: u64) -> Self {
+        self.session_generation = Some(session_generation);
+        self
+    }
+
+    /// Record the active/focused window identities.
+    pub fn with_active_focus(
+        mut self,
+        active_window: Option<String>,
+        focus_window: Option<String>,
+    ) -> Self {
+        self.active_window = active_window;
+        self.focus_window = focus_window;
+        self
+    }
+
+    /// Record the bounds of the element the action targets.
+    pub fn with_target_bounds(mut self, bounds: Option<Rect>) -> Self {
+        self.target_bounds = bounds;
+        self
+    }
 }
 
 /// What an adapter is asked to validate immediately before dispatch.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PreflightRequest {
     /// The action about to be dispatched.
     pub action: DesktopAction,
@@ -1433,6 +1548,33 @@ pub struct PreflightRequest {
     pub rung: Option<Rung>,
 }
 
+impl PreflightRequest {
+    /// Build a preflight request for an action at the expected mutation epoch.
+    pub fn new(action: DesktopAction, expected_epoch: u64) -> Self {
+        Self {
+            action,
+            target: None,
+            binding: None,
+            expected_epoch,
+            current_epoch: None,
+            delivery: DeliveryMode::Foreground,
+            rung: None,
+        }
+    }
+
+    /// Attach the resolved target.
+    pub fn with_target(mut self, target: Option<ActionTarget>) -> Self {
+        self.target = target;
+        self
+    }
+
+    /// Attach the observation the action was chosen against.
+    pub fn with_binding(mut self, binding: Option<ObservationBinding>) -> Self {
+        self.binding = binding;
+        self
+    }
+}
+
 /// The adapter's answer to a preflight check.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "verdict", rename_all = "snake_case")]
@@ -1444,6 +1586,11 @@ pub enum PreflightVerdict {
 }
 
 impl PreflightVerdict {
+    /// Whether the action may be dispatched.
+    pub fn is_proceed(&self) -> bool {
+        matches!(self, Self::Proceed)
+    }
+
     /// The refusal, when the adapter refused.
     pub fn refusal(&self) -> Option<&PreflightRefusal> {
         match self {
@@ -1487,9 +1634,60 @@ impl PreflightRefusal {
     }
 
     /// Attach the application the platform currently sees.
-    pub fn with_current_app(mut self, app: impl Into<String>) -> Self {
-        self.current_app = Some(app.into());
+    pub fn with_current_app(mut self, app: impl Into<Option<String>>) -> Self {
+        self.current_app = app.into();
         self
+    }
+
+    /// Default recovery guidance for a refusal code.
+    pub fn recovery_for(code: &str) -> &'static str {
+        match code {
+            "stale_observation" => {
+                "re-observe the screen and resolve the target again before acting"
+            }
+            "display_changed" => {
+                "the display layout changed since the observation; re-observe and re-plan"
+            }
+            "session_reconnected" => {
+                "the desktop session reconnected; re-observe the new session before acting"
+            }
+            "window_missing" => {
+                "the window the observation was bound to is gone or belongs to a new process; \
+                 re-observe and target the current window"
+            }
+            "minimized" => "the target window is minimized; restore it or choose a visible window",
+            "occluded" => {
+                "another window is in the way; dismiss or move it, re-observe and target again"
+            }
+            "focus_changed" => {
+                "focus changed since the observation; re-observe before sending keys or text"
+            }
+            "geometry_changed" => {
+                "the target moved or resized since the observation; re-observe and re-plan"
+            }
+            "provider_unavailable" => {
+                "the native desktop provider is unavailable; restore the session or use the \
+                 documented legacy fallback"
+            }
+            "text_unmappable" => {
+                "the text contains characters the current keyboard map cannot produce; \
+                 change the layout or paste instead"
+            }
+            "protected_control" => {
+                "the target is a protected password/credential control; it cannot be written \
+                 or read through automation"
+            }
+            "allowlist_unresolved" => {
+                "the receiving application could not be established for the allowlist; make the \
+                 target explicit or resolve the allowlist failure first"
+            }
+            _ => "re-observe the screen and re-plan the action",
+        }
+    }
+
+    /// Build a refusal using the default recovery guidance for its code.
+    pub fn for_code(code: &str) -> Self {
+        Self::new(code, Self::recovery_for(code))
     }
 
     /// A one-line explanation suitable for an `ActionResult` message.
@@ -1556,6 +1754,9 @@ pub struct HeldInputState {
     /// Observation current when the held input was pressed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observation: Option<ObservationBinding>,
+    /// Human-readable cleanup reason carried by legacy checkpoints.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 impl HeldInputState {
@@ -1625,6 +1826,24 @@ impl HeldInputState {
     pub fn permits_input(&self) -> bool {
         !self.blocks_input()
     }
+
+    /// One-line summary of the held input and cleanup state.
+    pub fn summary(&self) -> String {
+        if let Some(reason) = &self.reason {
+            return reason.clone();
+        }
+        let held = self
+            .keys
+            .iter()
+            .chain(self.buttons.iter())
+            .cloned()
+            .collect::<Vec<_>>();
+        if held.is_empty() {
+            format!("held input cleanup: {:?}", self.cleanup)
+        } else {
+            format!("held input ({}) cleanup: {:?}", held.join(", "), self.cleanup)
+        }
+    }
 }
 
 /// Evidence attached to an action result: which rung ran and what it
@@ -1676,7 +1895,7 @@ pub struct ActionEvidence {
     pub accepted_prefix: Option<String>,
     /// Native backend that handled the action (`x11`, `wgc`, `uia`, ...).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub native_backend: Option<String>,
+    pub backend: Option<String>,
     /// Preflight refusal that stopped the action before dispatch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preflight_refusal: Option<PreflightRefusal>,
@@ -1686,6 +1905,14 @@ pub struct ActionEvidence {
     /// Session mutation epoch when the action was considered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mutation_epoch: Option<u64>,
+    /// Pending held-input cleanup that blocks further input, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_input: Option<String>,
+    /// Identifier of the filesystem rollback snapshot taken before this step,
+    /// when one exists. This is only a file/directory snapshot — never a UI
+    /// undo claim.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollback_snapshot_id: Option<String>,
 }
 
 /// Something other than the target that receives events at the action point.
@@ -1774,10 +2001,12 @@ impl ActionEvidence {
             dispatched: None,
             mutation_may_have_occurred: None,
             accepted_prefix: None,
-            native_backend: None,
+            backend: None,
             preflight_refusal: None,
             observation: None,
             mutation_epoch: None,
+            held_input: None,
+            rollback_snapshot_id: None,
         }
     }
 
@@ -1821,7 +2050,13 @@ impl ActionEvidence {
 
     /// Attach the native backend name.
     pub fn with_native_backend(mut self, backend: impl Into<String>) -> Self {
-        self.native_backend = Some(backend.into());
+        self.backend = Some(backend.into());
+        self
+    }
+
+    /// Attach the backend label that produced the observation/action.
+    pub fn with_backend(mut self, backend: impl Into<String>) -> Self {
+        self.backend = Some(backend.into());
         self
     }
 
@@ -1855,6 +2090,23 @@ impl ActionEvidence {
 
     pub fn with_tried(mut self, tried: Vec<Rung>) -> Self {
         self.tried = tried;
+        self
+    }
+
+    /// Attach the observation/epoch/cleanup facts a checkpoint needs.
+    pub fn with_checkpoint_state(
+        mut self,
+        observation: Option<crate::ObservationBinding>,
+        mutation_epoch: Option<u64>,
+        backend: Option<String>,
+        held_input: Option<String>,
+        rollback_snapshot_id: Option<String>,
+    ) -> Self {
+        self.observation = observation;
+        self.mutation_epoch = mutation_epoch;
+        self.backend = backend;
+        self.held_input = held_input;
+        self.rollback_snapshot_id = rollback_snapshot_id;
         self
     }
 

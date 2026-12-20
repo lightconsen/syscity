@@ -165,6 +165,7 @@ impl ContractAdapter {
                         children: vec![],
                         children_count: None,
                         truncated: false,
+                        protected: false,
                     },
                     UiElement {
                         id: "save_as".to_string(),
@@ -178,6 +179,7 @@ impl ContractAdapter {
                         children: vec![],
                         children_count: None,
                         truncated: false,
+                        protected: false,
                     },
                     UiElement {
                         id: String::new(),
@@ -191,6 +193,7 @@ impl ContractAdapter {
                         children: vec![],
                         children_count: None,
                         truncated: false,
+                        protected: false,
                     },
                     UiElement {
                         id: String::new(),
@@ -204,10 +207,12 @@ impl ContractAdapter {
                         children: vec![],
                         children_count: None,
                         truncated: false,
+                        protected: false,
                     },
                 ],
                 children_count: None,
                 truncated: false,
+                protected: false,
             }],
         }
     }
@@ -405,6 +410,7 @@ impl ContractAdapter {
                 path: vec![0, 0],
                 actions: element.actions.clone(),
                 enabled: element.enabled,
+                protected: false,
             }),
             app: Some("Contract".to_string()),
             snapshot: None,

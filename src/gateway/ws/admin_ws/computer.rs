@@ -134,7 +134,8 @@ pub(crate) async fn handle_computer_runs(req: &WsRequest, state: &Arc<GatewaySta
 
 /// `computer.resume` — continue an interrupted run from step N+1.
 ///
-/// Params: `{ "run_id": "...", "confirm_sensitive": false, "max_steps": 60? }`.
+/// Params: `{ "run_id": "...", "confirm_sensitive": false, "max_steps": 60?,
+/// "confirm_pending_cleanup": false? }`.
 ///
 /// Resuming is a decision, not a repair: the file says what the run had done,
 /// and this method starts a *new* loop that carries that history, continues the
@@ -143,6 +144,11 @@ pub(crate) async fn handle_computer_runs(req: &WsRequest, state: &Arc<GatewaySta
 /// requires `confirm_sensitive: true` — the person approving the resume is
 /// approving the goal, not the password field a previous model call happened to
 /// aim at.
+///
+/// The checkpoint's old observation binding is compared with a fresh probe and
+/// marked stale rather than reused; a pending held-input cleanup must succeed
+/// before continuing, or the caller must pass `confirm_pending_cleanup: true`
+/// (and input still refuses while `input_ready` is false).
 pub(crate) async fn handle_computer_resume(
     req: &WsRequest,
     state: &Arc<GatewayState>,
@@ -254,6 +260,86 @@ pub(crate) async fn handle_computer_resume(
         }
     }
 
+    // Resume validation: the old observation is never treated as live, and
+    // pending held input blocks continuation until cleanup is confirmed.
+    let mut stale_observation: Option<String> = None;
+    let mut resume_changed = false;
+    let resume_adapter = state.tools.computer_adapter.read().await.clone();
+    if let Some(adapter) = resume_adapter.as_ref() {
+        let current_binding = adapter.observation_binding();
+        if let Some(reason) = checkpoint.resume_stale_reason(current_binding.as_ref()) {
+            tracing::warn!(
+                run_id = %run_id,
+                reason = %reason,
+                "resumed run's observation binding is stale; requiring a fresh observation"
+            );
+            stale_observation = Some(reason.clone());
+            checkpoint.stale_observation = Some(reason);
+            // Never carry the old binding forward as though it were live.
+            checkpoint.observation = None;
+            resume_changed = true;
+        }
+        if let Some(pending) = checkpoint.pending_held_input() {
+            if params.confirm_pending_cleanup {
+                tracing::warn!(
+                    run_id = %run_id,
+                    pending = %pending,
+                    "resume confirmed with pending held input; input stays blocked while input_ready is false"
+                );
+            } else {
+                match adapter.cleanup_input(current_binding.as_ref()).await {
+                    Ok(state)
+                        if matches!(
+                            state,
+                            crate::computer::CleanupState::Completed
+                                | crate::computer::CleanupState::NotNeeded
+                        ) && adapter.input_ready() =>
+                    {
+                        checkpoint.held_input = None;
+                        if let Some(step) = checkpoint
+                            .completed
+                            .iter_mut()
+                            .rev()
+                            .find(|s| s.held_input.is_some())
+                        {
+                            step.held_input = None;
+                        }
+                        resume_changed = true;
+                        tracing::info!(run_id = %run_id, "held input cleanup confirmed before resume");
+                    }
+                    Ok(state) => {
+                        return WsResponse::err(
+                            &req.id,
+                            "PENDING_INPUT_CLEANUP",
+                            format!(
+                                "Run {run_id} has pending held input ({pending}); cleanup did not \
+                                 confirm (state={state:?}, input_ready={}). Clean up held input \
+                                 or resend with `confirm_pending_cleanup: true`",
+                                adapter.input_ready()
+                            ),
+                        );
+                    }
+                    Err(e) => {
+                        return WsResponse::err(
+                            &req.id,
+                            "PENDING_INPUT_CLEANUP",
+                            format!(
+                                "Run {run_id} has pending held input ({pending}); cleanup failed: \
+                                 {e}. Clean up held input or resend with \
+                                 `confirm_pending_cleanup: true`"
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+    }
+    if resume_changed {
+        if let Err(e) = store.save(&checkpoint).await {
+            tracing::warn!(run_id = %run_id, "could not persist resume validation state: {e}");
+        }
+    }
+
     let started_from = checkpoint.next_step();
     let run = state
         .tools
@@ -284,6 +370,7 @@ pub(crate) async fn handle_computer_resume(
             "max_steps": started.max_steps,
             "resumed_from_step": started_from,
             "sensitive_steps": sensitive,
+            "stale_observation": stale_observation,
         }),
     )
 }
@@ -487,8 +574,9 @@ async fn launch(
         } else {
             None
         },
-        // Gateway runs share the process-wide admission boundary.
-        desktop_authority: None,
+        // Every run, replay and tool session in this gateway shares one
+        // admission boundary.
+        desktop_authority: Some(state.tools.computer_authority.clone()),
     };
 
     let task_state = state.clone();
@@ -1336,6 +1424,7 @@ async fn spawn_play(
     // every event it broadcasts must name.
     let goal = run.goal.clone();
     let allow_apps = state.tools.computer_allow_apps.as_ref().clone();
+    let desktop_authority = state.tools.computer_authority.clone();
     let conversation_id = plan.session_id.clone().unwrap_or_default();
 
     // Before the first step moves anything: would any step have to guess?
@@ -1388,7 +1477,7 @@ async fn spawn_play(
         // One session for the whole replay, so the ladder's step history and
         // the verification engine see the task, not N unrelated actions.
         let session = crate::computer::session::ComputerSession::new(adapter)
-            .with_desktop_authority(crate::computer::DesktopAuthority::global().clone())
+            .with_desktop_authority(desktop_authority)
             .with_config(crate::computer::session::SessionConfig {
                 allow_apps,
                 // The replay was asked for by a `computer.play` request that
@@ -1822,6 +1911,11 @@ struct ResumeParams {
     /// `[computer] max_steps` is used if it is higher.
     #[serde(default)]
     max_steps: Option<usize>,
+    /// Explicit human confirmation to resume when the checkpoint may have
+    /// pending held input and cleanup cannot be confirmed first. Input still
+    /// stays refused by the adapter while `input_ready` is false.
+    #[serde(default)]
+    confirm_pending_cleanup: bool,
 }
 
 #[derive(serde::Deserialize)]
@@ -2026,6 +2120,8 @@ mod tests {
             backend: None,
             observation: None,
             cleanup: None,
+            held_input: None,
+            rollback_snapshot_id: None,
             evidence: None,
         });
         cp.model_calls = 1;

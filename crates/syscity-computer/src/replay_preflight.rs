@@ -181,6 +181,7 @@ mod tests {
             children: vec![],
             children_count: None,
             truncated: false,
+            protected: false,
         }
     }
 

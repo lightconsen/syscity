@@ -26,9 +26,11 @@ fn password_tree() -> Vec<UiElement> {
             children: vec![],
             children_count: Some(0),
             truncated: false,
+            protected: false,
         }],
         children_count: Some(1),
         truncated: false,
+        protected: false,
     }]
 }
 
@@ -44,6 +46,7 @@ fn password_target() -> ActionTarget {
             path: vec![0, 0],
             actions: None,
             enabled: Tri::Known(true),
+            protected: false,
         }),
         app: Some("Test".to_string()),
         snapshot: None,

@@ -213,6 +213,7 @@ async fn make_test_state(config: GatewayConfig) -> GatewayState {
             computer_recording_video: Arc::new(tokio::sync::RwLock::new(None)),
             computer_watches: Arc::new(syscity::computer::watch_registry::WatchRegistry::default()),
             computer_allow_apps: Arc::new(syscity::computer::app_scope::AppAllowlist::default()),
+            computer_authority: syscity::computer::DesktopAuthority::new(),
             planner_handle: Arc::new(std::sync::RwLock::new(None)),
         },
         pipelines: syscity::gateway::state::PipelineState {

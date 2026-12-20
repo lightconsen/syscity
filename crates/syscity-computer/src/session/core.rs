@@ -130,6 +130,15 @@ impl ComputerSession {
         &self.snapshots
     }
 
+    /// Identifier of the last filesystem snapshot taken before a step, if any.
+    pub async fn last_rollback_snapshot_id(&self) -> Option<String> {
+        self.state.lock().await.last_rollback_snapshot_id.clone()
+    }
+
+    pub(super) async fn set_last_rollback_snapshot_id(&self, id: Option<String>) {
+        self.state.lock().await.last_rollback_snapshot_id = id;
+    }
+
     /// Current step counter.
     pub async fn step(&self) -> usize {
         self.state.lock().await.step

@@ -159,6 +159,7 @@ impl ComputerAdapter for SafetyAdapter {
                     path: vec![0],
                     actions: None,
                     enabled: Tri::Known(true),
+                    protected: false,
                 }),
                 app: Some("Test".to_string()),
                 snapshot: None,

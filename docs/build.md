@@ -19,6 +19,11 @@ A full `--all-features` build (what release CI runs) additionally needs:
 sudo apt-get install -y protobuf-compiler libasound2-dev libdbus-1-dev
 # protobuf-compiler: prost builds; libasound2-dev: cpal audio; libdbus-1-dev: libdbus-sys
 ```
+Linux desktop control's X11 backend is pure Rust (`x11rb`), so no X11 development
+headers are required to build. Runtime prerequisites for AT-SPI semantic actions
+(`python3`, PyGObject, `Atspi-2.0` typelib, accessibility bus) and optional Xvfb
+for headless/live qualification are listed in
+[Linux Computer Use](linux-computer-use.md).
 
 **macOS:**
 ```bash

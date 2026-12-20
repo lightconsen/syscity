@@ -124,6 +124,55 @@ impl Tool for ScreenshotTool {
         args: Value,
         _context: &ToolContext,
     ) -> crate::Result<ToolExecutionResult> {
+        // Native XCB/XFixes capture is the default: no subprocess, no temp
+        // file, primary-relative RandR crop and optional cursor composition.
+        // Legacy CLI tools stay reachable with `SYSCITY_LINUX_NATIVE_X11=0` or
+        // when the native connection is unavailable, with the backend named in
+        // the payload rather than silently conflated.
+        let region = crate::platform_common::screenshot_region(&args)
+            .map(|(x, y, w, h)| crate::Rect::new(x as i32, y as i32, w as u32, h as u32));
+        let include_cursor = args
+            .get("include_cursor")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let fallback_reason: String = if crate::platform_linux::x11_capture::native_x11_enabled() {
+            let native = crate::platform_linux::x11_native::LinuxNativeBackend::connect();
+            if native.is_available() {
+                match native.capture_screen(region, include_cursor) {
+                    Ok(shot) => {
+                        let b64 = shot.base64.clone();
+                        let data_url = format!("data:image/png;base64,{}", b64);
+                        return Ok(ToolExecutionResult::success(format!(
+                            "Screenshot captured ({} bytes, base64: {}...)",
+                            b64.len(),
+                            &data_url[..data_url.len().min(80)]
+                        ))
+                        .with_data(serde_json::json!({
+                            "image_base64": b64,
+                            "data_url": data_url,
+                            "format": "png",
+                            "size": b64.len(),
+                            "width": shot.width,
+                            "height": shot.height,
+                            "backend": crate::platform_linux::x11_native::BACKEND_X11_NATIVE,
+                            "capture_backend": crate::platform_linux::x11_native::BACKEND_X11_NATIVE,
+                            "cursor": include_cursor,
+                        })));
+                    }
+                    Err(error) => {
+                        warn!("native X11 capture failed, trying legacy CLI: {}", error);
+                        format!("native capture failed: {error}")
+                    }
+                }
+            } else {
+                native
+                    .unavailable_reason()
+                    .unwrap_or_else(|| "native X11 capture unavailable".to_string())
+            }
+        } else {
+            "SYSCITY_LINUX_NATIVE_X11=0".to_string()
+        };
+
         let tool = match Self::find_capture_tool().await {
             Some(t) => t,
             None => {
@@ -220,18 +269,23 @@ impl Tool for ScreenshotTool {
 
         let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
         let data_url = format!("data:image/{};base64,{}", format, b64);
+        let payload = serde_json::json!({
+            "image_base64": b64,
+            "data_url": data_url,
+            "format": format,
+            "size": bytes.len(),
+            "backend": "legacy_cli",
+            "capture_backend": "legacy_cli",
+            "tool": tool,
+            "fallback_reason": fallback_reason,
+        });
 
         Ok(ToolExecutionResult::success(format!(
             "Screenshot captured ({} bytes, base64: {}...)",
             bytes.len(),
             &data_url[..data_url.len().min(80)]
         ))
-        .with_data(serde_json::json!({
-            "image_base64": b64,
-            "data_url": data_url,
-            "format": format,
-            "size": bytes.len()
-        })))
+        .with_data(payload))
     }
 
     fn is_available(&self, _context: &ToolContext) -> bool {

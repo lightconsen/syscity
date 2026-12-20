@@ -1142,6 +1142,7 @@ public class SCMouse {{
                         children: vec![],
                         children_count: None,
                         truncated: false,
+                        protected: false,
                     });
                 }
             }
@@ -1236,6 +1237,7 @@ Dump-Tree $desktop 0
                                 children: vec![],
                                 children_count: None,
                                 truncated: false,
+                                protected: false,
                             });
                         }
                     }
@@ -2101,6 +2103,7 @@ mod tests {
             children: vec![],
             children_count: None,
             truncated: false,
+            protected: false,
         }
     }
 
@@ -2201,17 +2204,34 @@ mod tests {
 
         assert_eq!(adapter.isolation_target(), IsolationTarget::SshRemote);
         assert!(adapter.observation_binding().is_none());
-        let request = PreflightRequest {
-            action: DesktopAction::Hover {
+        let request = PreflightRequest::new(
+            DesktopAction::Hover {
                 target: ClickTarget::Coordinate(crate::Point::new(5, 5)),
             },
-            target: None,
-            binding: None,
-            expected_epoch: 0,
-            current_epoch: None,
-            delivery: crate::DeliveryMode::Foreground,
-            rung: None,
-        };
+            0,
+        );
+        let verdict = adapter.preflight(&request).await.unwrap();
+        assert_eq!(verdict.refusal().expect("refusal").code, "isolated_observation_required");
+        assert_eq!(adapter.cleanup_input(None).await.unwrap(), CleanupState::Unknown);
+    }
+
+    /// SSH drives another machine: it still requires a remote observation
+    /// binding before an action may be preflighted, and cleanup reports
+    /// `Unknown` because no remote ledger can confirm release.
+    #[tokio::test]
+    async fn remote_ssh_requires_its_own_observation_binding() {
+        let adapter = adapter();
+        assert!(adapter.native_preflight_supported());
+        assert!(adapter.observation_binding().is_none());
+        assert_eq!(adapter.mutation_epoch(), 0);
+
+        let request = PreflightRequest::new(
+            DesktopAction::Click {
+                target: ClickTarget::Coordinate(Point::new(10, 20)),
+                button: MouseButton::Left,
+            },
+            0,
+        );
         let verdict = adapter.preflight(&request).await.unwrap();
         assert_eq!(verdict.refusal().expect("refusal").code, "isolated_observation_required");
         assert_eq!(adapter.cleanup_input(None).await.unwrap(), CleanupState::Unknown);

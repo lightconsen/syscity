@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use crate::authority::DesktopAuthority;
 use crate::perception::{PerceptionConfig, PerceptionHub};
-use crate::session::{ComputerSession, SessionConfig};
+use crate::session::{ComputerSession, SessionConfig, StepOutcome};
 use crate::{ActionResult, ComputerAdapter, DesktopAction, Result, Screenshot, VerificationConfig};
 
 /// Configuration for the Computer Use loop.
@@ -342,6 +342,43 @@ impl ComputerUseLoop {
             session = session.with_posture_sink(sink);
         }
         self.session = Arc::new(session);
+    }
+
+    /// Stamp a step outcome with the adapter's observational checkpoint facts.
+    ///
+    /// Only adapters that implement the optional observation API contribute
+    /// data here; all other platforms leave the optional fields `None`, which
+    /// keeps old checkpoints and replay files compatible.
+    async fn attach_checkpoint_metadata(&self, outcome: &mut StepOutcome) {
+        let observation = self.adapter.observation_binding();
+        let epoch = self.adapter.mutation_epoch();
+        let backend = observation
+            .as_ref()
+            .and_then(|binding| binding.backend.clone())
+            .filter(|backend| !backend.is_empty());
+        let held_input = if self.adapter.input_ready() {
+            None
+        } else {
+            Some("pending input cleanup (input_ready=false)".to_string())
+        };
+        let rollback_snapshot_id = match outcome.rollback_snapshot_id.clone() {
+            Some(id) => Some(id),
+            None => self.session.last_rollback_snapshot_id().await,
+        };
+        if let Some(evidence) = outcome.result.evidence.as_mut() {
+            evidence.observation = observation.clone();
+            evidence.mutation_epoch = Some(epoch);
+            evidence.backend = backend.clone();
+            evidence.held_input = held_input.clone();
+            evidence.rollback_snapshot_id = rollback_snapshot_id.clone();
+        }
+        if let Some(evidence) = outcome.evidence.as_mut() {
+            evidence.observation = observation;
+            evidence.mutation_epoch = Some(epoch);
+            evidence.backend = backend;
+            evidence.held_input = held_input;
+            evidence.rollback_snapshot_id = rollback_snapshot_id;
+        }
     }
 
     /// Attach a perception hub this loop settles against.
@@ -928,6 +965,11 @@ impl ComputerUseLoop {
                 .await
             {
                 Ok(mut outcome) => {
+                    // Attach observation/epoch/backend/held-input metadata to
+                    // the evidence before it is recorded. The checkpoint reads
+                    // these optional fields to invalidate stale bindings and
+                    // block resume on pending input cleanup.
+                    self.attach_checkpoint_metadata(&mut outcome).await;
                     // The session already computed root-cause reflection for a
                     // failed step; keep it on the recorded result so the run
                     // trace, checkpoint and handoff do not drop it (the tool

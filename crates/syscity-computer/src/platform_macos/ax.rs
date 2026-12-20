@@ -953,6 +953,7 @@ impl WalkState<'_> {
             children: Vec::new(),
             children_count: None,
             truncated: false,
+            protected: false,
         };
 
         let depth_cut = depth > self.limits.max_depth;

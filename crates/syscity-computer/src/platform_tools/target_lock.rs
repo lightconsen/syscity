@@ -67,17 +67,17 @@ pub fn android_app(serial: &str, package: &str) -> String {
     format!("android-app:{serial}:{package}")
 }
 
-/// Who holds a target lease and what they are doing with it.
+/// Who holds a target lock, recorded for diagnostics and refusal evidence.
 ///
-/// Kept optional and opaque so the existing `lock_across_processes(key)` API
-/// stays source-compatible for the platform tools.
+/// `owner`, `session_generation` and `mutation_epoch` are the canonical
+/// holder fields. The optional `session`/`epoch` aliases keep callers that
+/// only know a free-form session or epoch source-compatible.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TargetLeaseMeta {
-    /// Session / task owner holding the target.
-    pub owner: Option<String>,
-    /// Session identity, when different from the owner.
+    pub owner: String,
+    pub session_generation: u64,
+    pub mutation_epoch: u64,
     pub session: Option<String>,
-    /// Mutation epoch this lease was taken for.
     pub epoch: Option<u64>,
 }
 
@@ -98,8 +98,9 @@ pub struct TargetLease {
     _file: Option<crate::platform_tools::file_lock::FileLock>,
     /// The key, for diagnostics.
     key: String,
-    /// Holder metadata, for diagnostics and cleanup ownership.
-    meta: TargetLeaseMeta,
+    /// Holder identity for diagnostics; `None` for callers that have no
+    /// session/observation context.
+    meta: Option<TargetLeaseMeta>,
 }
 
 impl TargetLease {
@@ -108,24 +109,41 @@ impl TargetLease {
         &self.key
     }
 
-    /// Holder metadata, when the lease was taken with any.
-    pub fn meta(&self) -> &TargetLeaseMeta {
-        &self.meta
+    /// Record who holds the lock and under which generation/epoch.
+    pub fn with_meta(
+        mut self,
+        owner: impl Into<String>,
+        session_generation: u64,
+        mutation_epoch: u64,
+    ) -> Self {
+        self.meta = Some(TargetLeaseMeta {
+            owner: owner.into(),
+            session_generation,
+            mutation_epoch,
+            session: None,
+            epoch: Some(mutation_epoch),
+        });
+        self
+    }
+
+    /// The recorded holder, when the caller supplied one.
+    pub fn meta(&self) -> Option<&TargetLeaseMeta> {
+        self.meta.as_ref()
     }
 
     /// Owner that took the lease, when known.
     pub fn owner(&self) -> Option<&str> {
-        self.meta.owner.as_deref()
+        self.meta.as_ref().map(|meta| meta.owner.as_str())
     }
 
     /// Session that took the lease, when known.
     pub fn session(&self) -> Option<&str> {
-        self.meta.session.as_deref()
+        self.meta.as_ref().and_then(|meta| meta.session.as_deref())
     }
 
     /// Mutation epoch this lease was taken for, when known.
     pub fn epoch(&self) -> Option<u64> {
-        self.meta.epoch
+        self.meta.as_ref().and_then(|meta| meta.epoch)
     }
 
     /// Whether the cross-process half was taken.
@@ -235,6 +253,14 @@ impl AppGates {
 #[derive(Default)]
 pub struct TargetLocks {
     locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
+    /// Leases that must stay held past the call that took them because
+    /// cleanup failed and input is still unavailable.
+    ///
+    /// Shared process-wide so any cleanup path — the adapter's
+    /// `cleanup_input`, the desktop-control tool — can take the retained
+    /// lease while cleaning up, instead of a second path blocking on the lock
+    /// it needs to release.
+    retained: Mutex<HashMap<String, TargetLease>>,
 }
 
 impl TargetLocks {
@@ -320,8 +346,41 @@ impl TargetLocks {
             _local: Some(local),
             _file: file,
             key: key.to_string(),
-            meta,
+            meta: Some(meta),
         }
+    }
+
+    /// Keep `lease` held for `key` after the current call returns because
+    /// input cleanup failed.
+    ///
+    /// Returns any lease already retained for the key; the new one wins so a
+    /// later failure replaces an older lease rather than silently dropping
+    /// either guard while the lock state is uncertain.
+    pub fn retain_lease(&self, lease: TargetLease) -> Option<TargetLease> {
+        let key = lease.key().to_string();
+        self.retained
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(key, lease)
+    }
+
+    /// Take back a retained lease so the caller can release it after a
+    /// verified cleanup, or keep working under it while clearing the held
+    /// input.
+    pub fn take_retained_lease(&self, key: &str) -> Option<TargetLease> {
+        self.retained
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(key)
+    }
+
+    /// Whether a lease for `key` is still retained because cleanup has not
+    /// been verified.
+    pub fn has_retained_lease(&self, key: &str) -> bool {
+        self.retained
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains_key(key)
     }
 }
 
@@ -528,5 +587,33 @@ mod tests {
         drop(lease);
         let after = crate::platform_tools::file_lock::FileLock::try_acquire(&path);
         assert!(after.is_ok(), "the file lock outlived the lease: {after:?}");
+    }
+
+    /// A lease retained after a failed cleanup keeps the lock held, can be
+    /// taken back by the cleanup path, and releases the lock once dropped
+    /// after verified cleanup.
+    #[tokio::test]
+    async fn a_retained_lease_keeps_the_lock_until_cleanup_takes_it() {
+        let locks = TargetLocks::default();
+        let key = "test-retained-desktop-leases";
+        let lease = locks.lock_across_processes(key).await;
+        let replaced = locks.retain_lease(lease);
+        assert!(replaced.is_none(), "an unexpected previous retained lease");
+        assert!(locks.has_retained_lease(key));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), locks.lock_named(key))
+                .await
+                .is_err(),
+            "a retained lease did not keep the local lock held"
+        );
+
+        let taken = locks.take_retained_lease(key);
+        assert!(taken.is_some(), "the retained lease could not be taken back");
+        assert!(!locks.has_retained_lease(key));
+        drop(taken);
+        let reacquired = tokio::time::timeout(Duration::from_millis(500), locks.lock_named(key))
+            .await
+            .expect("the lock stayed held after the retained lease was dropped");
+        drop(reacquired);
     }
 }

@@ -227,6 +227,10 @@ pub struct ToolState {
     /// and a chat turn each build their own session, and one list has to reach
     /// all of them — including the ones already running when it changes.
     pub computer_allow_apps: Arc<crate::computer::app_scope::AppAllowlist>,
+    /// Admission boundary shared by every desktop session this gateway starts:
+    /// the chat tool, `computer.run`, resumes and replays. Independent gateway
+    /// instances stay isolated; a production gateway holds one instance.
+    pub computer_authority: crate::computer::DesktopAuthority,
     /// Shared handle for the PlannerTool — set during agent spawn.
     pub planner_handle: Arc<std::sync::RwLock<Option<Arc<crate::planner::GoalPlanner>>>>,
 }

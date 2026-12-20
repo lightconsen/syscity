@@ -39,6 +39,7 @@ mod sensitive_ui_tests {
             children,
             children_count: None,
             truncated: false,
+            protected: false,
         }
     }
 
@@ -233,6 +234,7 @@ mod sensitive_ui_tests {
             children: vec![],
             children_count: None,
             truncated: false,
+            protected: false,
         };
         let findings = detector.scan_tree(&tree);
         assert!(
@@ -259,6 +261,7 @@ mod sensitive_ui_tests {
             children: vec![],
             children_count: None,
             truncated: false,
+            protected: false,
         };
         let findings = detector.scan_tree(&tree);
         assert!(

@@ -104,6 +104,7 @@ impl ComputerAdapter for PreflightAdapter {
                     path: vec![0, 0],
                     actions: None,
                     enabled: Tri::Known(true),
+                    protected: false,
                 }),
                 app: Some("Test".to_string()),
                 snapshot: None,
@@ -485,6 +486,8 @@ async fn a_resumed_run_starts_after_completed_steps_and_preflights_only_new_acti
             backend: None,
             observation: None,
             cleanup: None,
+            held_input: None,
+            rollback_snapshot_id: None,
             evidence: None,
         });
     }

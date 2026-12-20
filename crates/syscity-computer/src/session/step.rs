@@ -117,13 +117,19 @@ impl ComputerSession {
                     .await)
             }
         };
-        if let Some(reason) = app_refusal {
+        if let Some(refusal) = app_refusal {
+            let recovery = "act only on the apps on the [computer] allow_apps list, or ask the \
+                            operator to add this one — the action was not sent";
             return Ok(self
-                .refused_outcome(
+                .coded_refusal_outcome(
                     action,
-                    &reason,
-                    "act only on the apps on the [computer] allow_apps list, or ask the operator \
-                     to add this one — the action was not sent",
+                    refusal.code,
+                    &refusal.reason,
+                    recovery,
+                    Rung::AxAction,
+                    Vec::new(),
+                    None,
+                    None,
                     0,
                     &budget,
                 )
@@ -163,15 +169,42 @@ impl ComputerSession {
         // until cleanup is confirmed. Try cleanup once; if it still is not
         // confirmed, refuse before snapshots or dispatch.
         if guarded && !self.input_ready().await {
-            self.cleanup_held_input().await;
+            let ledger_blocked = self.pending_cleanup().await.is_some()
+                || self
+                    .authority
+                    .held_for(&self.owner)
+                    .is_some_and(|held| held.blocks_input());
+            if ledger_blocked {
+                self.cleanup_held_input().await;
+            } else {
+                // The adapter itself reports input not ready (for example a
+                // native backend with a retained gesture) even though this
+                // session's ledger is clear. Ask the adapter to release it
+                // once before refusing the action.
+                if let Err(error) = self.adapter.cleanup_input(None).await {
+                    tracing::warn!(
+                        "adapter held-input cleanup before dispatch failed for {}: {}",
+                        self.owner,
+                        error
+                    );
+                }
+            }
             if !self.input_ready().await {
                 let binding = self.observation_binding().await;
                 let epoch = self.mutation_epoch().await;
-                let refusal = PreflightRefusal::new(
-                    "held_input_pending",
-                    "held input from an earlier interrupted gesture has not been confirmed \
-                     released; confirm cleanup before acting",
-                );
+                let refusal = if ledger_blocked {
+                    PreflightRefusal::new(
+                        "held_input_pending",
+                        "held input from an earlier interrupted gesture has not been confirmed \
+                         released; confirm cleanup before acting",
+                    )
+                } else {
+                    PreflightRefusal::new(
+                        crate::platform_linux::preflight::STALE_OBSERVATION,
+                        "held input from an earlier action is still pending; cleanup did not \
+                         confirm input_ready before dispatch — the action was not sent",
+                    )
+                };
                 return Ok(self
                     .preflight_refused_outcome(
                         action,
@@ -188,7 +221,7 @@ impl ComputerSession {
         }
 
         // Filesystem snapshots, so a step that wrecks something can be undone.
-        let snapshots_taken = match crate::budget::within(
+        let (snapshots_taken, rollback_snapshot_id) = match crate::budget::within(
             &budget,
             "the pre-action filesystem snapshot",
             self.snapshot_before(),
@@ -212,6 +245,8 @@ impl ComputerSession {
         if snapshots_taken > 0 {
             self.push_snapshot_count(snapshots_taken).await;
         }
+        self.set_last_rollback_snapshot_id(rollback_snapshot_id.clone())
+            .await;
 
         let ladder = match crate::budget::within(
             &budget,
@@ -416,6 +451,7 @@ impl ComputerSession {
                     sensitive_target: true,
                     reflection,
                     snapshots_taken,
+                    rollback_snapshot_id: rollback_snapshot_id.clone(),
                     rolled_back,
                     settle_ms: None,
                     budget: Some(budget.summary()),
@@ -473,6 +509,7 @@ impl ComputerSession {
                         sensitive_target: false,
                         reflection,
                         snapshots_taken,
+                        rollback_snapshot_id: rollback_snapshot_id.clone(),
                         rolled_back,
                         settle_ms: None,
                         budget: Some(budget.summary()),
@@ -514,40 +551,21 @@ impl ComputerSession {
                         .await)
                 }
             };
-            if let Some(reason) = border_refusal {
-                let mut evidence = crate::ActionEvidence::new(rung, ActionEffect::Refused)
-                    .with_delivery(crate::DeliveryDisposition::NotDelivered)
-                    .with_recovery(reason.clone())
-                    .with_tried(tried.clone());
-                evidence.escalation = None;
-                let mut result = ActionResult::error(format!("refused: {reason}"));
-                result.evidence = Some(evidence.clone());
-                let (rolled_back, reflection) = self
-                    .account(
-                        &action,
-                        &result,
-                        StepVerification::Unverifiable,
-                        ActionEffect::Refused,
+            if let Some(refusal) = border_refusal {
+                return Ok(self
+                    .coded_refusal_outcome(
+                        action,
+                        refusal.code,
+                        &refusal.reason,
+                        &refusal.reason,
+                        rung,
+                        tried.clone(),
+                        None,
+                        None,
+                        snapshots_taken,
+                        &budget,
                     )
-                    .await;
-                return Ok(StepOutcome {
-                    action,
-                    result,
-                    verification: StepVerification::Unverifiable,
-                    evidence: Some(evidence),
-                    state_after: None,
-                    screenshot_before: None,
-                    diff: None,
-                    sensitive_before: Vec::new(),
-                    sensitive_after: self.sensitive_findings().await,
-                    sensitive_target: false,
-                    reflection,
-                    snapshots_taken,
-                    rolled_back,
-                    settle_ms: None,
-                    budget: Some(budget.summary()),
-                    timing: StepTiming::default(),
-                });
+                    .await);
             }
 
             // Safety gate, seq-bound: with a perception hub attached, a frame
@@ -628,6 +646,36 @@ impl ComputerSession {
             }
             safety_ms = Some(safety_start.elapsed().as_millis() as u64);
 
+            // Provider-declared protected controls are refused before any
+            // observation or preflight work, regardless of the heuristic
+            // sensitive-UI opt-in.
+            if action.needs_input_lock() {
+                if let Some(element) = self.protected_target(&action).await {
+                    let refusal = PreflightRefusal::for_code(
+                        crate::platform_linux::preflight::PROTECTED_CONTROL,
+                    );
+                    let what = match element.label.as_deref().filter(|l| !l.is_empty()) {
+                        Some(label) => format!("{} {:?}", element.role, label),
+                        None => element.role.clone(),
+                    };
+                    let reason = format!("the target {what} is a protected control");
+                    return Ok(self
+                        .coded_refusal_outcome(
+                            action,
+                            &refusal.code,
+                            &reason,
+                            &refusal.recovery,
+                            rung,
+                            tried.clone(),
+                            None,
+                            None,
+                            snapshots_taken,
+                            &budget,
+                        )
+                        .await);
+                }
+            }
+
             // Preflight: check, without dispatching, that the observation the
             // action was planned against still holds. A refusal never reaches
             // dispatch, and a proceed is the only path to `dispatch`.
@@ -686,6 +734,7 @@ impl ComputerSession {
                     sensitive_target,
                     reflection,
                     snapshots_taken,
+                    rollback_snapshot_id: rollback_snapshot_id.clone(),
                     rolled_back,
                     settle_ms: None,
                     budget: Some(budget.summary()),
@@ -881,6 +930,7 @@ impl ComputerSession {
                             sensitive_target,
                             reflection,
                             snapshots_taken,
+                            rollback_snapshot_id: rollback_snapshot_id.clone(),
                             rolled_back,
                             settle_ms: None,
                             budget: Some(budget.summary()),
@@ -959,8 +1009,8 @@ impl ComputerSession {
                 if driver_evidence.mutation_epoch.is_none() {
                     driver_evidence.mutation_epoch = dispatch_epoch;
                 }
-                if driver_evidence.native_backend.is_none() {
-                    driver_evidence.native_backend = dispatch_backend.clone();
+                if driver_evidence.backend.is_none() {
+                    driver_evidence.backend = dispatch_backend.clone();
                 }
                 if driver_evidence.dispatched.is_none() {
                     driver_evidence.dispatched = Some(true);
@@ -1099,6 +1149,7 @@ impl ComputerSession {
                 sensitive_target,
                 reflection,
                 snapshots_taken,
+                rollback_snapshot_id: rollback_snapshot_id.clone(),
                 rolled_back,
                 settle_ms,
                 budget: Some(budget.summary()),
@@ -1144,6 +1195,7 @@ impl ComputerSession {
                 sensitive_target: false,
                 reflection,
                 snapshots_taken,
+                rollback_snapshot_id: rollback_snapshot_id.clone(),
                 rolled_back,
                 settle_ms: None,
                 budget: Some(budget.summary()),
