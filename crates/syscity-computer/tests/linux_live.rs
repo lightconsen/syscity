@@ -187,10 +187,11 @@ async fn live_xvfb_native_adapter_captures_and_exposes_geometry() {
         }
     };
     let display = format!(":{number}");
-    let native = LinuxNativeBackend::connect_fixed_display(&display, 640, 480);
     let deadline = Instant::now() + Duration::from_secs(5);
+    let mut native = LinuxNativeBackend::connect_fixed_display(&display, 640, 480);
     while !native.is_available() && Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(50)).await;
+        native = LinuxNativeBackend::connect_fixed_display(&display, 640, 480);
     }
     if !native.is_available() {
         skip_live(

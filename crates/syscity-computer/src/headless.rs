@@ -361,13 +361,22 @@ impl HeadlessComputerAdapter {
                     let width = display.width();
                     let height = display.height();
                     let depth = display.depth();
-                    let native =
-                        LinuxNativeBackend::connect_fixed_display(&display_name, width, height);
-                    let shared = X11ComputerAdapter::with_native(
+                    let connect_deadline = std::time::Instant::now() + Duration::from_secs(2);
+                    let mut shared = X11ComputerAdapter::with_native(
                         Arc::new(HeadlessPlatformBackend),
-                        native,
+                        LinuxNativeBackend::connect_fixed_display(&display_name, width, height),
                         SharedObservationTracker::default(),
                     );
+                    while !shared.native_is_available()
+                        && std::time::Instant::now() < connect_deadline
+                    {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        shared = X11ComputerAdapter::with_native(
+                            Arc::new(HeadlessPlatformBackend),
+                            LinuxNativeBackend::connect_fixed_display(&display_name, width, height),
+                            SharedObservationTracker::default(),
+                        );
+                    }
                     let unavailable_reason = if shared.native_is_available() {
                         None
                     } else {
