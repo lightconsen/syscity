@@ -1555,9 +1555,9 @@ function post(kind) {{
 }}
 post($.kCGEventMouseMoved);
 for (var click = 1; click <= {clicks}; click++) {{
-    post($.${down});
+    post($.{down});
     $.NSThread.sleepForTimeInterval(0.02);
-    post($.${up});
+    post($.{up});
     if (click < {clicks}) $.NSThread.sleepForTimeInterval(0.05);
 }}
 "clicked {clicks} time(s) at {x},{y}";"#
@@ -1724,10 +1724,21 @@ mod tests {
         assert!(right.contains("kCGEventRightMouseDown"), "{right}");
         assert!(right.contains("kCGMouseButtonRight"), "{right}");
         assert!(right.contains("clicks = 1") || right.contains("click <= 1"), "{right}");
+        assert!(right.contains("post($.kCGEventRightMouseDown);"), "{right}");
+        assert!(right.contains("post($.kCGEventRightMouseUp);"), "{right}");
+        assert!(!right.contains("$.$"), "double dollar makes the event kind undefined: {right}");
         let middle = mouse_click_script(10, 20, crate::MouseButton::Middle, 1);
         assert!(middle.contains("kCGEventOtherMouseDown"), "{middle}");
+        assert!(middle.contains("post($.kCGEventOtherMouseDown);"), "{middle}");
+        assert!(middle.contains("post($.kCGEventOtherMouseUp);"), "{middle}");
         let double = mouse_click_script(10, 20, crate::MouseButton::Left, 2);
         assert!(double.contains("click <= 2"), "{double}");
+        assert!(double.contains("post($.kCGEventLeftMouseDown);"), "{double}");
+        assert!(double.contains("post($.kCGEventLeftMouseUp);"), "{double}");
+        assert!(
+            !double.contains("$.$"),
+            "double dollar makes the event kind undefined: {double}"
+        );
     }
 
     #[test]
