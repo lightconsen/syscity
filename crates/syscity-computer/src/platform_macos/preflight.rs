@@ -19,11 +19,10 @@
 
 #![allow(unsafe_code)]
 
-use std::ffi::{c_char, c_void, CStr};
 use std::time::Duration;
 
 use crate::element_index::{ActionTarget, ResolvedElement};
-use crate::platform_macos::{ax, capture};
+use crate::platform_macos::{ax, capture, window_list};
 use crate::{
     ComputerError, DeliveryMode, DesktopAction, MacosPermissionKind, Occluder, Point,
     PreflightRefusal, PreflightRequest, PreflightVerdict, Rect, Result, Rung,
@@ -673,193 +672,25 @@ fn permission_refusal(kind: MacosPermissionKind) -> PreflightVerdict {
 
 // ── CGWindowListCopyWindowInfo (z-order + window bounds) ────────────────
 
-type CFTypeRef = *const c_void;
-type CFArrayRef = *const c_void;
-type CFDictionaryRef = *const c_void;
-type CFStringRef = *const c_void;
-
-const CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
-const K_CG_WINDOW_LIST_ON_SCREEN_ONLY: u32 = 1 << 0;
-const K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS: u32 = 1 << 4;
-const K_CG_NULL_WINDOW_ID: u32 = 0;
-const CF_NUMBER_SINT64: i32 = 4;
-const CF_NUMBER_DOUBLE: i32 = 13;
-
-#[link(name = "CoreGraphics", kind = "framework")]
-extern "C" {
-    fn CGWindowListCopyWindowInfo(option: u32, relative_to_window: u32) -> CFArrayRef;
-}
-
-#[link(name = "CoreFoundation", kind = "framework")]
-extern "C" {
-    fn CFRelease(value: CFTypeRef);
-    fn CFGetTypeID(value: CFTypeRef) -> usize;
-    fn CFStringGetTypeID() -> usize;
-    fn CFNumberGetTypeID() -> usize;
-    fn CFStringCreateWithCString(
-        allocator: *const c_void,
-        string: *const c_char,
-        encoding: u32,
-    ) -> CFStringRef;
-    fn CFStringGetLength(string: CFStringRef) -> isize;
-    fn CFStringGetCString(
-        string: CFStringRef,
-        buffer: *mut c_char,
-        buffer_size: isize,
-        encoding: u32,
-    ) -> u8;
-    fn CFArrayGetCount(array: CFArrayRef) -> isize;
-    fn CFArrayGetValueAtIndex(array: CFArrayRef, index: isize) -> CFTypeRef;
-    fn CFDictionaryGetValue(dictionary: CFDictionaryRef, key: *const c_void) -> CFTypeRef;
-    fn CFNumberGetValue(number: CFTypeRef, kind: i32, value: *mut c_void) -> u8;
-}
-
 fn windows_at_point(point: Point) -> Result<Vec<WindowAtPoint>> {
-    // SAFETY: the window list is a +1 CFArray copied here and released before
-    // returning; every dictionary/array/value pointer is used only while the
-    // owned array is alive, and string keys are created and released inside
-    // `dict_value`.
-    unsafe {
-        let array = CGWindowListCopyWindowInfo(
-            K_CG_WINDOW_LIST_ON_SCREEN_ONLY | K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS,
-            K_CG_NULL_WINDOW_ID,
-        );
-        if array.is_null() {
-            return Err(ComputerError::Other(
-                "CGWindowListCopyWindowInfo returned no window list".to_string(),
-            ));
-        }
-        let result: std::result::Result<Vec<WindowAtPoint>, ComputerError> = {
-            let count = CFArrayGetCount(array);
-            let mut windows = Vec::new();
-            for index in 0..count {
-                let dictionary = CFArrayGetValueAtIndex(array, index);
-                if dictionary.is_null() {
-                    continue;
-                }
-                let Some(window_number) = dict_i64(dictionary, "kCGWindowNumber") else {
-                    continue;
-                };
-                if window_number < 0 {
-                    continue;
-                }
-                let layer = dict_i64(dictionary, "kCGWindowLayer").unwrap_or(0) as i32;
-                let alpha = dict_double(dictionary, "kCGWindowAlpha").unwrap_or(1.0);
-                if alpha <= 0.0 {
-                    continue;
-                }
-                let bounds = dict_rect(dictionary, "kCGWindowBounds");
-                if let Some(bounds) = bounds {
-                    if !rect_contains(bounds, point) {
-                        continue;
-                    }
-                }
-                let owner_pid = dict_i64(dictionary, "kCGWindowOwnerPID")
-                    .and_then(|pid| i32::try_from(pid).ok());
-                let owner_name = dict_string(dictionary, "kCGWindowOwnerName");
-                windows.push(WindowAtPoint {
-                    window_number: window_number as u64,
-                    owner_pid,
-                    owner_name,
-                    bounds,
-                    layer,
-                });
+    let records = window_list::on_screen_windows().map_err(ComputerError::Other)?;
+    let mut windows = Vec::new();
+    for record in records {
+        let bounds = record.rounded_bounds();
+        if let Some(bounds) = bounds {
+            if !rect_contains(bounds, point) {
+                continue;
             }
-            Ok(windows)
-        };
-        CFRelease(array);
-        result
+        }
+        windows.push(WindowAtPoint {
+            window_number: record.window_number,
+            owner_pid: record.owner_pid,
+            owner_name: record.owner_name,
+            bounds,
+            layer: record.layer,
+        });
     }
-}
-
-/// Create a temporary CFString key for one dictionary lookup.
-unsafe fn cf_string(text: &str) -> CFStringRef {
-    CFStringCreateWithCString(
-        std::ptr::null(),
-        text.as_ptr() as *const c_char,
-        CF_STRING_ENCODING_UTF8,
-    )
-}
-
-unsafe fn dict_value(dictionary: CFDictionaryRef, key: &str) -> CFTypeRef {
-    let key_ref = cf_string(key);
-    if key_ref.is_null() {
-        return std::ptr::null();
-    }
-    let value = CFDictionaryGetValue(dictionary, key_ref);
-    CFRelease(key_ref);
-    value
-}
-
-unsafe fn dict_i64(dictionary: CFDictionaryRef, key: &str) -> Option<i64> {
-    let value = dict_value(dictionary, key);
-    if value.is_null() || CFGetTypeID(value) != CFNumberGetTypeID() {
-        return None;
-    }
-    let mut out: i64 = 0;
-    if CFNumberGetValue(value, CF_NUMBER_SINT64, &mut out as *mut i64 as *mut c_void) == 0 {
-        return None;
-    }
-    Some(out)
-}
-
-unsafe fn dict_double(dictionary: CFDictionaryRef, key: &str) -> Option<f64> {
-    let value = dict_value(dictionary, key);
-    if value.is_null() || CFGetTypeID(value) != CFNumberGetTypeID() {
-        return None;
-    }
-    let mut out: f64 = 0.0;
-    if CFNumberGetValue(value, CF_NUMBER_DOUBLE, &mut out as *mut f64 as *mut c_void) == 0 {
-        return None;
-    }
-    Some(out)
-}
-
-unsafe fn dict_string(dictionary: CFDictionaryRef, key: &str) -> Option<String> {
-    let value = dict_value(dictionary, key);
-    if value.is_null() || CFGetTypeID(value) != CFStringGetTypeID() {
-        return None;
-    }
-    let length = CFStringGetLength(value);
-    if length <= 0 {
-        return Some(String::new());
-    }
-    let size = (length as usize).saturating_mul(4).saturating_add(1);
-    let mut buffer = vec![0i8; size];
-    if CFStringGetCString(
-        value,
-        buffer.as_mut_ptr() as *mut c_char,
-        buffer.len() as isize,
-        CF_STRING_ENCODING_UTF8,
-    ) == 0
-    {
-        return None;
-    }
-    Some(
-        CStr::from_ptr(buffer.as_ptr() as *const c_char)
-            .to_string_lossy()
-            .into_owned(),
-    )
-}
-
-unsafe fn dict_rect(dictionary: CFDictionaryRef, key: &str) -> Option<Rect> {
-    let bounds = dict_value(dictionary, key);
-    if bounds.is_null() {
-        return None;
-    }
-    let x = dict_double(bounds, "X")?;
-    let y = dict_double(bounds, "Y")?;
-    let width = dict_double(bounds, "Width")?;
-    let height = dict_double(bounds, "Height")?;
-    if width <= 0.0 || height <= 0.0 {
-        return None;
-    }
-    Some(Rect::new(
-        x.round() as i32,
-        y.round() as i32,
-        width.round().max(1.0) as u32,
-        height.round().max(1.0) as u32,
-    ))
+    Ok(windows)
 }
 
 #[cfg(test)]
@@ -932,12 +763,14 @@ mod tests {
         }
     }
 
+    type ValidatedLookCall = (Option<String>, Option<i32>, Vec<usize>, ax::NativeLook);
+
     struct FakeProbe {
         focused: Mutex<Option<FocusedApp>>,
         hit: Mutex<Option<ax::AxPointElement>>,
         windows: Mutex<Vec<WindowAtPoint>>,
         geometry: Mutex<Option<DisplaySnapshot>>,
-        validated: Mutex<Vec<(Option<String>, Option<i32>, Vec<usize>, ax::NativeLook)>>,
+        validated: Mutex<Vec<ValidatedLookCall>>,
         validation_error: Mutex<Option<ax::AxError>>,
         focused_error: Mutex<Option<String>>,
     }

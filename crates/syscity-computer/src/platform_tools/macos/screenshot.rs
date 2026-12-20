@@ -34,49 +34,29 @@ impl ScreenshotTool {
         crate::platform_common::image_dimensions(data)
     }
 
-    /// The argv `screencapture` is given for a whole tool invocation.
+    /// The legacy argv `screencapture` receives if a native capture is
+    /// unsupported and the capture service falls back.
     ///
-    /// This is the composition `execute` runs — parse the caller's arguments,
-    /// then build the command — kept as one function so a test can assert the
-    /// *join* rather than its two halves. Testing the parser and the flag
-    /// builder separately would have passed while `execute` ignored the region
-    /// entirely, which is exactly the defect this replaces.
+    /// This joins the tool's argument parser with the shared legacy argument
+    /// builder so a test can assert the whole path rather than two halves.
+    /// Window titles are resolved against the live window list elsewhere; this
+    /// test helper accepts numeric IDs.
     #[cfg(test)]
     fn invocation_arguments(args: &Value, destination: &std::path::Path) -> Vec<String> {
-        let region = Self::region_argument(args);
-        let display = args
-            .get("display")
-            .and_then(|v| {
-                v.as_str()
-                    .map(str::to_string)
-                    .or_else(|| v.as_u64().map(|n| n.to_string()))
-            })
-            .filter(|d| !d.trim().is_empty());
-        Self::capture_arguments_with_display(region.as_deref(), display.as_deref(), destination)
-    }
-
-    #[cfg(test)]
-    fn capture_arguments_with_display(
-        region: Option<&str>,
-        display: Option<&str>,
-        destination: &std::path::Path,
-    ) -> Vec<String> {
-        let mut args = vec!["-x".to_string(), "-C".to_string()];
-        if let Some(display) = display {
-            args.push("-D".to_string());
-            args.push(display.to_string());
-        }
-        if let Some(region) = region {
-            // `-R` crops in the display's own coordinate space, which is the
-            // space `Rect` is in. Cropping here rather than resizing the full
-            // capture afterwards is what makes a close-up a close-up: the
-            // pixels are the screen's resolution, not a zoom of a picture that
-            // already lost the small controls to the detector's 640-wide pass.
-            args.push("-R".to_string());
-            args.push(region.to_string());
-        }
-        args.push(destination.display().to_string());
-        args
+        let request = Self::capture_request(args).expect("valid screenshot tool args");
+        let window_number = request.window.as_deref().map(|selector| {
+            selector
+                .trim()
+                .strip_prefix('#')
+                .unwrap_or(selector.trim())
+                .parse::<u64>()
+                .expect("test helper expects a numeric window ID")
+        });
+        crate::platform_macos::capture::legacy_capture_arguments(
+            &request,
+            window_number,
+            destination,
+        )
     }
 
     /// The region to crop to, in `screencapture -R`'s `x,y,width,height` form.
@@ -141,6 +121,59 @@ impl ScreenshotTool {
         }
         Ok(Some(parsed))
     }
+
+    /// Parse the optional window selector: a `CGWindowID` (`"123"` or `"#123"`)
+    /// or a unique on-screen window title. An empty string means no window
+    /// target (kept for callers that send the field as an empty placeholder).
+    fn capture_window(args: &Value) -> Result<Option<String>, String> {
+        let Some(value) = args.get("window").filter(|v| !v.is_null()) else {
+            return Ok(None);
+        };
+        let selector = match value {
+            Value::String(text) => {
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
+                    return Ok(None);
+                }
+                trimmed.to_string()
+            }
+            Value::Number(number) => {
+                let id = number
+                    .as_u64()
+                    .filter(|id| *id > 0)
+                    .ok_or_else(|| "`window` ID must be a positive integer".to_string())?;
+                id.to_string()
+            }
+            other => {
+                return Err(format!(
+                    "`window` must be a CGWindowID or window title string, got {other}"
+                ));
+            }
+        };
+        Ok(Some(selector))
+    }
+
+    /// Parse the whole tool invocation into one validated capture request.
+    /// Window targets are mutually exclusive with `display` and `region`.
+    fn capture_request(args: &Value) -> Result<CaptureRequest, String> {
+        let region = Self::capture_region(args)?;
+        let display = Self::capture_display(args)?;
+        let window = Self::capture_window(args)?;
+        if window.is_some() && (display.is_some() || region.is_some()) {
+            return Err(
+                "`window` cannot be combined with `display` or `region`; pass only the window \
+                 selector"
+                    .to_string(),
+            );
+        }
+        Ok(CaptureRequest {
+            display,
+            window,
+            region,
+            include_cursor: true,
+            format: CaptureFormat::Png,
+        })
+    }
 }
 
 #[async_trait]
@@ -168,6 +201,14 @@ impl Tool for ScreenshotTool {
                     "description": "Display number to capture (default: main display)",
                     "default": 1
                 },
+                "window": {
+                    "type": "string",
+                    "description": "Optional window target: a CGWindowID (for example \
+                                    \"123\" or \"#123\") or a unique on-screen window title. \
+                                    Captures the window's own bounds at the display scale and \
+                                    refuses completely occluded or ambiguous/off-screen \
+                                    windows. Mutually exclusive with `display` and `region`."
+                },
                 "region": {
                     "type": "object",
                     "description": "Optional region to capture, as {\"x\", \"y\", \"width\", \
@@ -193,23 +234,8 @@ impl Tool for ScreenshotTool {
         args: Value,
         context: &ToolContext,
     ) -> crate::Result<ToolExecutionResult> {
-        if args
-            .get("window")
-            .and_then(|v| v.as_str())
-            .is_some_and(|w| !w.trim().is_empty())
-        {
-            return Ok(ToolExecutionResult::error(
-                "macos_screenshot cannot capture a window by title; omit `window` and pass a \
-                 `region` (or capture the whole screen)"
-                    .to_string(),
-            ));
-        }
-        let region = match Self::capture_region(&args) {
-            Ok(region) => region,
-            Err(message) => return Ok(ToolExecutionResult::error(message)),
-        };
-        let display_number = match Self::capture_display(&args) {
-            Ok(display_number) => display_number,
+        let request = match Self::capture_request(&args) {
+            Ok(request) => request,
             Err(message) => return Ok(ToolExecutionResult::error(message)),
         };
         let _t0 = std::time::Instant::now();
@@ -230,19 +256,13 @@ impl Tool for ScreenshotTool {
             screenshot_dir.join(format!("screenshot_{}.png", crate::paths::ms_timestamp()));
 
         info!(
-            display_number = ?display_number,
-            capture_region = ?region,
+            display_number = ?request.display,
+            capture_region = ?request.region,
+            capture_window = ?request.window,
             "Taking screenshot via macOS capture service"
         );
 
-        let frame = match capture(CaptureRequest {
-            display: display_number,
-            region,
-            include_cursor: true,
-            format: CaptureFormat::Png,
-        })
-        .await
-        {
+        let frame = match capture(request).await {
             Ok(frame) => frame,
             Err(error) => {
                 warn!(error = %error, "macOS screenshot capture failed");
@@ -330,6 +350,7 @@ impl Tool for ScreenshotTool {
             "display_bounds": frame.display_bounds,
             "scale": frame.scale,
             "duration_ms": frame.duration_ms,
+            "window": frame.window,
             "macos_permissions": permissions::permission_status()
         })))
     }
@@ -391,6 +412,7 @@ mod tests {
             "format",
             "size",
             "backend",
+            "window",
             "macos_permissions",
         ] {
             assert!(keys.iter().any(|k| k == expected), "missing result key {expected}: {keys:?}");
@@ -438,6 +460,118 @@ mod tests {
         assert!(ScreenshotTool::capture_display(&serde_json::json!({"display": 0})).is_err());
         assert!(ScreenshotTool::capture_display(&serde_json::json!({"display": -1})).is_err());
         assert!(ScreenshotTool::capture_display(&serde_json::json!({"display": "main"})).is_err());
+    }
+
+    #[test]
+    fn window_selector_parses_ids_titles_and_blank_placeholders() {
+        let none = serde_json::json!({});
+        let null = serde_json::json!({"window": null});
+        let empty = serde_json::json!({"window": ""});
+        let spaces = serde_json::json!({"window": "   "});
+        for args in [none, null, empty, spaces] {
+            assert_eq!(ScreenshotTool::capture_window(&args), Ok(None), "{args}");
+        }
+        assert_eq!(
+            ScreenshotTool::capture_window(&serde_json::json!({"window": "  #123 "})),
+            Ok(Some("#123".to_string()))
+        );
+        assert_eq!(
+            ScreenshotTool::capture_window(&serde_json::json!({"window": " Project Notes "})),
+            Ok(Some("Project Notes".to_string()))
+        );
+        assert_eq!(
+            ScreenshotTool::capture_window(&serde_json::json!({"window": 456})),
+            Ok(Some("456".to_string()))
+        );
+        for bad in [
+            serde_json::json!({"window": 0}),
+            serde_json::json!({"window": -1}),
+            serde_json::json!({"window": 1.5}),
+            serde_json::json!({"window": false}),
+            serde_json::json!({"window": {}}),
+            serde_json::json!({"window": []}),
+        ] {
+            assert!(ScreenshotTool::capture_window(&bad).is_err(), "must refuse {bad}");
+        }
+    }
+
+    #[test]
+    fn window_target_is_mutually_exclusive_with_display_and_region() {
+        let window = ScreenshotTool::capture_request(&serde_json::json!({"window": " #123 "}))
+            .expect("window request");
+        assert_eq!(window.window.as_deref(), Some("#123"));
+        assert_eq!(window.display, None);
+        assert_eq!(window.region, None);
+        assert!(window.include_cursor);
+        assert_eq!(window.format, CaptureFormat::Png);
+
+        let display_and_region = ScreenshotTool::capture_request(&serde_json::json!({
+            "display": 2,
+            "region": { "x": 10, "y": 20, "width": 30, "height": 40 }
+        }))
+        .expect("display and region still work together");
+        assert_eq!(display_and_region.display, Some(2));
+        assert_eq!(display_and_region.region, Some(crate::types::Rect::new(10, 20, 30, 40)));
+        assert_eq!(display_and_region.window, None);
+
+        for bad in [
+            serde_json::json!({"window": "20", "display": 1}),
+            serde_json::json!({"window": "20", "region": "0,0,10,10"}),
+            serde_json::json!({
+                "window": "Project Notes",
+                "region": {"x": 0, "y": 0, "width": 10, "height": 10}
+            }),
+        ] {
+            assert!(
+                ScreenshotTool::capture_request(&bad).is_err(),
+                "must refuse combined target {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn schema_keeps_display_region_and_adds_optional_window() {
+        let schema = ScreenshotTool::new().parameters_schema();
+        assert_eq!(schema["type"], "object");
+        assert_eq!(schema["required"], serde_json::json!([]));
+        let properties = schema["properties"].as_object().expect("properties");
+        assert_eq!(properties["display"]["type"], "integer");
+        assert_eq!(properties["window"]["type"], "string");
+        assert_eq!(properties["region"]["type"], "object");
+        assert_eq!(
+            properties["region"]["required"],
+            serde_json::json!(["x", "y", "width", "height"])
+        );
+        assert_eq!(properties.len(), 3);
+    }
+
+    #[test]
+    fn legacy_display_and_region_join_still_matches_existing_flags() {
+        let args = serde_json::json!({
+            "display": 2,
+            "region": { "x": 100, "y": 50, "width": 300, "height": 200 }
+        });
+        assert_eq!(
+            ScreenshotTool::invocation_arguments(&args, std::path::Path::new("/tmp/out.png")),
+            vec![
+                "-x",
+                "-C",
+                "-D",
+                "2",
+                "-R",
+                "100,50,300,200",
+                "/tmp/out.png"
+            ]
+        );
+    }
+
+    #[test]
+    fn window_target_joins_to_legacy_window_id_without_crop_or_display_flags() {
+        let args = serde_json::json!({"window": "#123"});
+        assert_eq!(
+            ScreenshotTool::invocation_arguments(&args, std::path::Path::new("/tmp/out.png")),
+            vec!["-x", "-C", "-l", "123", "-o", "/tmp/out.png"]
+        );
     }
 
     /// The adapter's structured region becomes `screencapture -R`'s argument.

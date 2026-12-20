@@ -6,6 +6,7 @@ pub mod config;
 pub mod hit_test;
 pub mod permissions;
 pub mod preflight;
+pub mod window_list;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
