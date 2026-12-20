@@ -95,12 +95,12 @@ mod mobile_device {
             &self,
             command: &str,
             payload: serde_json::Value,
-        ) -> syscity::Result<serde_json::Value> {
+        ) -> syscity::computer::Result<serde_json::Value> {
             self.plugin
                 .run_mobile_plugin_async::<serde_json::Value>(command, payload)
                 .await
                 .map_err(|e| {
-                    syscity::error::SyscityError::Internal(format!(
+                    syscity::computer::ComputerError::ToolFailed(format!(
                         "Device command '{}' failed: {}",
                         command, e
                     ))

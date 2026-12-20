@@ -616,7 +616,9 @@ mod tests {
     #[tokio::test]
     async fn test_shell_tool_execute() {
         let tool = ShellTool::new();
-        let context = ToolContext::new("user", "conv1");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let context =
+            ToolContext::new("user", "conv1").with_workspace_root(dir.path().to_path_buf());
 
         let args = serde_json::json!({
             "command": "echo hello"
@@ -630,8 +632,11 @@ mod tests {
     #[tokio::test]
     async fn test_shell_tool_timeout() {
         let tool = ShellTool::new();
+        let dir = tempfile::tempdir().expect("tempdir");
         // Use a 1s timeout to avoid flakiness on oversubscribed CI runners.
-        let context = ToolContext::new("user", "conv1").with_timeout(Duration::from_secs(1));
+        let context = ToolContext::new("user", "conv1")
+            .with_workspace_root(dir.path().to_path_buf())
+            .with_timeout(Duration::from_secs(1));
 
         let args = serde_json::json!({
             "command": "sleep 100"
@@ -657,7 +662,10 @@ mod tests {
     #[tokio::test]
     async fn test_shell_tool_timeout_keeps_partial_output() {
         let tool = ShellTool::new();
-        let context = ToolContext::new("user", "conv1").with_timeout(Duration::from_secs(1));
+        let dir = tempfile::tempdir().expect("tempdir");
+        let context = ToolContext::new("user", "conv1")
+            .with_workspace_root(dir.path().to_path_buf())
+            .with_timeout(Duration::from_secs(1));
 
         let args = serde_json::json!({
             "command": "echo partial-out; sleep 100"
@@ -683,7 +691,9 @@ mod tests {
     #[tokio::test]
     async fn test_shell_tool_result_data_fields() {
         let tool = ShellTool::new();
-        let context = ToolContext::new("user", "conv1");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let context =
+            ToolContext::new("user", "conv1").with_workspace_root(dir.path().to_path_buf());
 
         let ok = tool
             .execute(serde_json::json!({"command": "echo hi"}), &context)
@@ -706,7 +716,9 @@ mod tests {
     #[tokio::test]
     async fn test_shell_tool_reports_terminating_signal() {
         let tool = ShellTool::new();
-        let context = ToolContext::new("user", "conv1");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let context =
+            ToolContext::new("user", "conv1").with_workspace_root(dir.path().to_path_buf());
 
         let result = tool
             .execute(serde_json::json!({"command": "kill -TERM $$"}), &context)
@@ -795,7 +807,10 @@ mod tests {
     #[tokio::test]
     async fn test_shell_tool_allowed_command_executes() {
         let tool = ShellTool::new();
-        let context = ToolContext::new("user", "conv1").allow_command("echo");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let context = ToolContext::new("user", "conv1")
+            .with_workspace_root(dir.path().to_path_buf())
+            .allow_command("echo");
 
         let args = serde_json::json!({
             "command": "echo hello"
