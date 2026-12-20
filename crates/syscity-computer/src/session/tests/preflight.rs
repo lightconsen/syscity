@@ -23,6 +23,7 @@ struct PreflightAdapter {
     epoch: u64,
     app_at: Option<String>,
     active_app: Option<String>,
+    window_app: Option<String>,
     hit: HitTestResult,
     requests: tokio::sync::Mutex<Vec<PreflightRequest>>,
     executes: tokio::sync::Mutex<Vec<DesktopAction>>,
@@ -42,6 +43,7 @@ impl PreflightAdapter {
             epoch: 0,
             app_at: Some("Test".to_string()),
             active_app: Some("Test".to_string()),
+            window_app: None,
             hit: HitTestResult::Unknown,
             requests: tokio::sync::Mutex::new(Vec::new()),
             executes: tokio::sync::Mutex::new(Vec::new()),
@@ -83,6 +85,11 @@ impl PreflightAdapter {
 
     fn with_hit(mut self, hit: HitTestResult) -> Self {
         self.hit = hit;
+        self
+    }
+
+    fn with_window_app(mut self, app: Option<&str>) -> Self {
+        self.window_app = app.map(str::to_string);
         self
     }
 
@@ -161,6 +168,10 @@ impl ComputerAdapter for PreflightAdapter {
 
     async fn application_at(&self, _point: crate::Point) -> Option<String> {
         self.app_at.clone()
+    }
+
+    async fn window_app(&self, _title_pattern: &str) -> Option<String> {
+        self.window_app.clone()
     }
 
     async fn display_geometry(&self) -> crate::Result<crate::DisplayGeometry> {
@@ -438,6 +449,50 @@ async fn allowlist_admits_a_coordinate_click_when_the_receiver_is_listed() {
 
     assert!(outcome.result.success);
     assert_eq!(adapter.executes().await.len(), 1);
+}
+
+#[tokio::test]
+async fn allowlist_checks_window_actions_against_the_windows_owning_app() {
+    let adapter = Arc::new(PreflightAdapter::new().with_window_app(Some("Finder")));
+    let session = session_for(&adapter, vec!["Safari"]);
+
+    let outcome = session
+        .execute(DesktopAction::ActivateWindow {
+            title_pattern: "Safari".to_string(),
+        })
+        .await
+        .expect("allowlist refusal is an outcome");
+
+    assert!(!outcome.result.success);
+    assert!(adapter.executes().await.is_empty(), "the window action was not sent");
+    let data = outcome.result.data.expect("refusal data");
+    assert_eq!(data["refusal_code"], crate::app_scope::ALLOWLIST_DENIED);
+    let evidence = outcome.evidence.expect("evidence");
+    assert_eq!(evidence.effect, ActionEffect::Refused);
+    assert_eq!(evidence.delivery, DeliveryDisposition::NotDelivered);
+    assert_eq!(evidence.retry, RetryDisposition::Safe);
+}
+
+#[tokio::test]
+async fn allowlist_refuses_window_actions_without_an_owning_app_fail_closed() {
+    let adapter = Arc::new(PreflightAdapter::new().with_window_app(None));
+    let session = session_for(&adapter, vec!["Safari"]);
+
+    let outcome = session
+        .execute(DesktopAction::CloseWindow {
+            title_pattern: "Safari".to_string(),
+        })
+        .await
+        .expect("allowlist refusal is an outcome");
+
+    assert!(!outcome.result.success);
+    assert!(adapter.executes().await.is_empty());
+    let data = outcome.result.data.expect("refusal data");
+    assert_eq!(data["refusal_code"], crate::app_scope::ALLOWLIST_UNRESOLVED);
+    let evidence = outcome.evidence.expect("evidence");
+    assert_eq!(evidence.effect, ActionEffect::Refused);
+    assert_eq!(evidence.delivery, DeliveryDisposition::NotDelivered);
+    assert_eq!(evidence.retry, RetryDisposition::Safe);
 }
 
 #[tokio::test]

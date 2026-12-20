@@ -306,27 +306,30 @@ impl ComputerSession {
 
     /// The application an action is aimed at, as well as this session can tell.
     ///
-    /// Two sources: the action names one (`launch_app`, or a window action's
-    /// title pattern), or the resolved target says which app the snapshot came
-    /// from. A resolved app is evidence rather than a claim; a name the caller
-    /// supplied is a claim, and is used because the alternative is refusing
-    /// every launch and every window move.
+    /// Two sources: the action names one (`launch_app`), or the resolved
+    /// target says which app the snapshot came from. A resolved app is
+    /// evidence rather than a claim; a name the caller supplied is a claim,
+    /// and is used because the alternative is refusing every launch. Window
+    /// actions instead ask the adapter which app owns the matched window.
     pub(super) async fn action_app(&self, action: &DesktopAction) -> Option<String> {
         match action {
             DesktopAction::LaunchApp { name, .. } => Some(name.clone()),
             // A window action names its window, not its app. `title_pattern`
             // is a glob over titles, not an application name: treating it as
             // the claimed app let `title_pattern: "Safari"` admit a different
-            // app's window whose title merely contains that text. Until an
-            // adapter can report the window's owning app, the claim is
-            // unresolved and the boundary refuses it rather than guessing.
-            DesktopAction::ActivateWindow { .. }
-            | DesktopAction::CloseWindow { .. }
-            | DesktopAction::GetWindowGeometry { .. }
-            | DesktopAction::MoveWindow { .. }
-            | DesktopAction::ResizeWindow { .. }
-            | DesktopAction::MinimizeWindow { .. }
-            | DesktopAction::MaximizeWindow { .. } => None,
+            // app's window whose title merely contains that text. Ask the
+            // adapter's native observation for the matched window's owning
+            // app; when that cannot be established the claim stays unresolved
+            // and the boundary refuses it rather than guessing.
+            DesktopAction::ActivateWindow { title_pattern }
+            | DesktopAction::CloseWindow { title_pattern }
+            | DesktopAction::GetWindowGeometry { title_pattern }
+            | DesktopAction::MoveWindow { title_pattern, .. }
+            | DesktopAction::ResizeWindow { title_pattern, .. }
+            | DesktopAction::MinimizeWindow { title_pattern }
+            | DesktopAction::MaximizeWindow { title_pattern } => {
+                self.adapter.window_app(title_pattern).await
+            }
             // A process action names its target when the caller gave a
             // process name; a pid identifies a process, not an app, so
             // `action_app` returns `None` and the boundary refuses rather

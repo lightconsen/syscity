@@ -12,7 +12,10 @@ use tracing::info;
 use crate::platform_linux::x11_input::{
     CleanupReport, InputError, InputOutcome, NativeInputBackend,
 };
-use crate::platform_linux::x11_native::{LinuxNativeBackend, BACKEND_X11_NATIVE};
+use crate::platform_linux::x11_native::{
+    resolve_window, LinuxNativeBackend, WindowActionError, WindowManagementCapabilities,
+    WindowOperation, BACKEND_X11_NATIVE,
+};
 use crate::platform_tools::target_lock::{TargetLease, TargetLocks, DESKTOP};
 use crate::platform_tools::{create_schema, Tool, ToolContext, ToolExecutionResult};
 use crate::types::{ActionEffect, DeliveryDisposition, RetryDisposition, Rung};
@@ -199,6 +202,223 @@ impl DesktopControlTool {
         i32::try_from(value).map_err(|_| format!("{label} {value} is outside the i32 range"))
     }
 
+    /// Parse tool arguments for an EWMH window mutation, or return `None`
+    /// when `action` is not a window mutation. Argument errors are returned
+    /// as text so the caller can label them with structured evidence.
+    fn parse_window_mutation(
+        action: &str,
+        args: &Value,
+    ) -> Option<Result<(String, WindowOperation), String>> {
+        let name = args
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let window_id = args
+            .get("window_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let query = match action {
+            "activate_window" | "close_window" => window_id.or(name),
+            "move_window" | "resize_window" | "minimize_window" | "maximize_window" => {
+                name.or(window_id)
+            }
+            _ => return None,
+        };
+        let operation = match action {
+            "activate_window" => WindowOperation::Activate,
+            "close_window" => WindowOperation::Close,
+            "move_window" => {
+                let Some(x) = args.get("x").and_then(Value::as_i64) else {
+                    return Some(Err("Provide 'name', 'x', 'y' for move_window".to_string()));
+                };
+                let Some(y) = args.get("y").and_then(Value::as_i64) else {
+                    return Some(Err("Provide 'name', 'x', 'y' for move_window".to_string()));
+                };
+                match (Self::native_i32(x, "x"), Self::native_i32(y, "y")) {
+                    (Ok(x), Ok(y)) => WindowOperation::Move { x, y },
+                    (Err(error), _) | (_, Err(error)) => return Some(Err(error)),
+                }
+            }
+            "resize_window" => {
+                let Some(width) = args.get("width").and_then(Value::as_u64) else {
+                    return Some(Err(
+                        "Provide 'name', 'width', 'height' for resize_window".to_string()
+                    ));
+                };
+                let Some(height) = args.get("height").and_then(Value::as_u64) else {
+                    return Some(Err(
+                        "Provide 'name', 'width', 'height' for resize_window".to_string()
+                    ));
+                };
+                let width = match u32::try_from(width) {
+                    Ok(width) => width,
+                    Err(_) => {
+                        return Some(Err(format!("width {width} is outside the 32-bit range")))
+                    }
+                };
+                let height = match u32::try_from(height) {
+                    Ok(height) => height,
+                    Err(_) => {
+                        return Some(Err(format!("height {height} is outside the 32-bit range")))
+                    }
+                };
+                WindowOperation::Resize { width, height }
+            }
+            "minimize_window" => WindowOperation::Minimize,
+            "maximize_window" => WindowOperation::Maximize,
+            _ => return None,
+        };
+        let Some(query) = query else {
+            return Some(Err(match action {
+                "activate_window" | "close_window" => "Provide 'name' or 'window_id'".to_string(),
+                "resize_window" => {
+                    "Provide 'name', 'width', 'height' for resize_window".to_string()
+                }
+                _ => format!("Provide 'name' for {action}"),
+            }));
+        };
+        Some(Ok((query.to_string(), operation)))
+    }
+
+    fn window_refusal_code(backend: &LinuxNativeBackend) -> &'static str {
+        if backend.is_available() {
+            "ewmh_unavailable"
+        } else {
+            "provider_unavailable"
+        }
+    }
+
+    fn native_window_refusal(
+        action: &str,
+        backend: &LinuxNativeBackend,
+        error: &WindowActionError,
+        capabilities: Option<&WindowManagementCapabilities>,
+    ) -> ToolExecutionResult {
+        ToolExecutionResult::error(format!(
+            "Native X11 {action} refused ({}): {}",
+            error.code, error.reason
+        ))
+        .with_data(serde_json::json!({
+            "backend": BACKEND_X11_NATIVE,
+            "action": action,
+            "refusal_code": error.code,
+            "reason": error.reason,
+            "recovery": error.recovery,
+            "capabilities": capabilities,
+            "evidence": {
+                "rung": Rung::Pixel.rung_name(),
+                "effect": ActionEffect::Refused.as_str(),
+                "delivered": DeliveryDisposition::NotDelivered.as_str(),
+                "retry": RetryDisposition::Safe.as_str(),
+                "recovery": error.recovery,
+                "backend": BACKEND_X11_NATIVE,
+            },
+            "diagnostics": Self::native_diagnostics_json(backend.diagnostics()),
+        }))
+    }
+
+    fn native_window_argument_error(action: &str, reason: String) -> ToolExecutionResult {
+        ToolExecutionResult::error(reason.clone()).with_data(serde_json::json!({
+            "backend": BACKEND_X11_NATIVE,
+            "action": action,
+            "refusal_code": "invalid_arguments",
+            "reason": reason,
+            "evidence": {
+                "rung": Rung::Pixel.rung_name(),
+                "effect": ActionEffect::Refused.as_str(),
+                "delivered": DeliveryDisposition::NotDelivered.as_str(),
+                "retry": RetryDisposition::Safe.as_str(),
+                "recovery": "fix the tool arguments and retry",
+                "backend": BACKEND_X11_NATIVE,
+            },
+        }))
+    }
+
+    fn native_window_success(
+        action: &str,
+        backend: &LinuxNativeBackend,
+        report: &crate::platform_linux::x11_native::WindowActionReport,
+    ) -> ToolExecutionResult {
+        let label = report
+            .window
+            .title
+            .clone()
+            .or_else(|| report.window.app_name.clone())
+            .unwrap_or_else(|| report.window_id.clone());
+        let message = match action {
+            "activate_window" => {
+                format!("Activated window {} ({label}) via native EWMH", report.window_id)
+            }
+            "close_window" => {
+                format!("Closed window {} ({label}) via native EWMH", report.window_id)
+            }
+            "minimize_window" => {
+                format!("Minimized window {} ({label}) via native EWMH", report.window_id)
+            }
+            "maximize_window" => {
+                format!("Maximized window {} ({label}) via native EWMH", report.window_id)
+            }
+            "move_window" => format!("Moved window {} ({label}) via native EWMH", report.window_id),
+            "resize_window" => {
+                format!("Resized window {} ({label}) via native EWMH", report.window_id)
+            }
+            _ => format!("{} via native EWMH", report.window_id),
+        };
+        ToolExecutionResult::success(message).with_data(serde_json::json!({
+            "backend": BACKEND_X11_NATIVE,
+            "action": action,
+            "window_id": report.window_id,
+            "window": &report.window,
+            "mapped_before": report.mapped_before,
+            "minimized_before": report.minimized_before,
+            "capabilities": &report.capabilities,
+            "evidence": {
+                "rung": Rung::Pixel.rung_name(),
+                "effect": ActionEffect::Unverifiable.as_str(),
+                "delivered": DeliveryDisposition::DeliveredUnverified.as_str(),
+                "retry": RetryDisposition::Unsafe.as_str(),
+                "recovery": "EWMH request was sent to the window manager; re-observe the desktop to verify the effect before retrying",
+                "backend": BACKEND_X11_NATIVE,
+            },
+            "diagnostics": Self::native_diagnostics_json(backend.diagnostics()),
+        }))
+    }
+
+    /// Execute one native EWMH window mutation and shape its result.
+    fn try_native_window_mutation(
+        action: &str,
+        args: &Value,
+        backend: &LinuxNativeBackend,
+    ) -> Option<ToolExecutionResult> {
+        let parsed = Self::parse_window_mutation(action, args)?;
+        let (query, operation) = match parsed {
+            Ok(parsed) => parsed,
+            Err(reason) => {
+                return Some(Self::native_window_argument_error(action, reason));
+            }
+        };
+        let capabilities = match backend.window_capabilities() {
+            Ok(capabilities) => capabilities,
+            Err(error) => return Some(Self::native_window_refusal(action, backend, &error, None)),
+        };
+        if !capabilities.supports(operation) {
+            let error =
+                WindowActionError::unsupported(&operation, capabilities.refusal_reason(operation));
+            return Some(Self::native_window_refusal(action, backend, &error, Some(&capabilities)));
+        }
+        if let Err(error) = operation.validate() {
+            return Some(Self::native_window_refusal(action, backend, &error, Some(&capabilities)));
+        }
+        match backend.mutate_window(&query, operation, false) {
+            Ok(report) => Some(Self::native_window_success(action, backend, &report)),
+            Err(error) => {
+                Some(Self::native_window_refusal(action, backend, &error, Some(&capabilities)))
+            }
+        }
+    }
+
     fn native_outcome_result(
         action: &str,
         backend: &LinuxNativeBackend,
@@ -359,20 +579,39 @@ impl DesktopControlTool {
         }
     }
 
-    /// Whether an action can run on the native X11 backend.
-    fn native_action(action: &str) -> bool {
-        Self::native_input_action(action)
-            || matches!(action, "inspect" | "list_windows" | "get_window_geometry")
-    }
-
-    /// Whether an action injects input (as opposed to observing the desktop).
+    /// Whether an action injects input (as opposed to observing or mutating
+    /// the desktop).
     fn native_input_action(action: &str) -> bool {
         matches!(action, "click" | "double_click" | "type" | "key" | "scroll" | "drag" | "move")
     }
 
-    /// Execute through the native X11/XTest backend when it is available.
-    /// Returns `None` for window-management actions that still use xdotool /
-    /// wmctrl.
+    /// Whether an action is an EWMH window management read or mutation.
+    fn native_window_action(action: &str) -> bool {
+        matches!(
+            action,
+            "list_windows"
+                | "get_window_geometry"
+                | "activate_window"
+                | "close_window"
+                | "move_window"
+                | "resize_window"
+                | "minimize_window"
+                | "maximize_window"
+        )
+    }
+
+    /// Whether an action can run on the native X11 backend.
+    fn native_action(action: &str) -> bool {
+        Self::native_input_action(action)
+            || Self::native_window_action(action)
+            || matches!(action, "inspect")
+    }
+
+    /// Execute through the native X11/XTest/EWMH backend. Every native action
+    /// returns `Some`, including structured refusals when the backend or an
+    /// EWMH capability is unavailable; `None` is reserved for actions the
+    /// native path does not own. The legacy xdotool/wmctrl path runs only
+    /// when `SYSCITY_LINUX_NATIVE_X11=0`.
     async fn try_native_x11(
         &self,
         action: &str,
@@ -420,13 +659,15 @@ impl DesktopControlTool {
                 ))
             };
             result = result.with_data(serde_json::json!({
-                "backend": "x11_native",
+                "backend": BACKEND_X11_NATIVE,
                 "window_id": window_id,
                 "window_name": window_name,
                 "pid": pid,
                 "geometry": geo,
                 "app": observation.active_app,
                 "process_generation": observation.process_generation,
+                "refusal_code": observation.error.as_ref().map(|_| Self::window_refusal_code(backend)),
+                "windows_complete": observation.windows_complete,
                 "observation": observation,
                 "diagnostics": Self::native_diagnostics_json(backend.diagnostics()),
             }));
@@ -434,6 +675,26 @@ impl DesktopControlTool {
         }
 
         if action == "list_windows" {
+            let capabilities = match backend.window_capabilities() {
+                Ok(capabilities) => capabilities,
+                Err(error) => {
+                    return Some(Ok(Self::native_window_refusal(action, backend, &error, None)))
+                }
+            };
+            if !capabilities.list_windows {
+                let error = WindowActionError::ewmh_unavailable(
+                    capabilities
+                        .reason
+                        .clone()
+                        .unwrap_or_else(|| "EWMH window listing is unavailable".to_string()),
+                );
+                return Some(Ok(Self::native_window_refusal(
+                    action,
+                    backend,
+                    &error,
+                    Some(&capabilities),
+                )));
+            }
             let observation = backend.observe();
             let lines = observation
                 .windows
@@ -456,18 +717,24 @@ impl DesktopControlTool {
             let mut result = if observation.windows_complete {
                 ToolExecutionResult::success(format!("Windows:\n{lines}"))
             } else {
+                let reason = observation
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| "EWMH client list unavailable".to_string());
                 ToolExecutionResult::error(format!(
                     "Window list is incomplete ({}):\n{lines}",
-                    observation
-                        .error
-                        .clone()
-                        .unwrap_or_else(|| "EWMH client list unavailable".to_string())
+                    reason
                 ))
+                .with_data(serde_json::json!({
+                    "refusal_code": Self::window_refusal_code(backend),
+                    "reason": reason,
+                }))
             };
             result = result.with_data(serde_json::json!({
-                "backend": "x11_native",
+                "backend": BACKEND_X11_NATIVE,
                 "windows": observation.windows,
                 "windows_complete": observation.windows_complete,
+                "capabilities": capabilities,
                 "error": observation.error,
                 "diagnostics": Self::native_diagnostics_json(backend.diagnostics()),
             }));
@@ -476,48 +743,92 @@ impl DesktopControlTool {
 
         if action == "get_window_geometry" {
             let Some(name) = args.get("name").and_then(|v| v.as_str()) else {
-                return Some(Ok(ToolExecutionResult::error(
+                return Some(Ok(Self::native_window_argument_error(
+                    action,
                     "Provide 'name' for get_window_geometry".to_string(),
                 )));
             };
-            let observation = backend.observe();
-            let matches: Vec<_> = observation
-                .windows
-                .iter()
-                .filter(|w| {
-                    w.id == name
-                        || w.title.as_deref().is_some_and(|t| t.contains(name))
-                        || w.app_name.as_deref().is_some_and(|a| a.contains(name))
-                })
-                .collect();
-            if matches.is_empty() {
-                return Some(Ok(ToolExecutionResult::error(format!(
-                    "Window '{}' not found in EWMH client list (backend x11_native)",
-                    name
-                ))));
+            let capabilities = match backend.window_capabilities() {
+                Ok(capabilities) => capabilities,
+                Err(error) => {
+                    return Some(Ok(Self::native_window_refusal(action, backend, &error, None)))
+                }
+            };
+            if !capabilities.get_window_geometry {
+                let error = WindowActionError::ewmh_unavailable(
+                    capabilities.reason.clone().unwrap_or_else(|| {
+                        "EWMH window geometry observation is unavailable".to_string()
+                    }),
+                );
+                return Some(Ok(Self::native_window_refusal(
+                    action,
+                    backend,
+                    &error,
+                    Some(&capabilities),
+                )));
             }
-            let first = matches[0];
+            let observation = backend.observe();
+            if observation.error.is_some() || !observation.windows_complete {
+                let reason = observation
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| "EWMH client list unavailable".to_string());
+                let code = Self::window_refusal_code(backend);
+                let error = WindowActionError::new(
+                    code,
+                    reason,
+                    "restore native X11 EWMH observation, re-observe, then retry",
+                );
+                return Some(Ok(Self::native_window_refusal(
+                    action,
+                    backend,
+                    &error,
+                    Some(&capabilities),
+                )));
+            }
+            let first = match resolve_window(&observation.windows, name, false, true) {
+                Ok(window) => window,
+                Err(error) => {
+                    return Some(Ok(Self::native_window_refusal(
+                        action,
+                        backend,
+                        &error,
+                        Some(&capabilities),
+                    )))
+                }
+            };
             let Some(bounds) = first.bounds else {
-                return Some(Ok(ToolExecutionResult::error(format!(
-                    "Window '{}' ({}) has no published bounds; geometry unknown",
-                    name, first.id
-                ))));
+                let error = WindowActionError::new(
+                    crate::platform_linux::x11_native::INVALID_WINDOW_GEOMETRY,
+                    format!("window '{}' ({}) has no published bounds", name, first.id),
+                    "wait for the window to map and publish bounds, re-observe, then retry",
+                );
+                return Some(Ok(Self::native_window_refusal(
+                    action,
+                    backend,
+                    &error,
+                    Some(&capabilities),
+                )));
             };
             let result = ToolExecutionResult::success(format!(
                 "{}: {}+{}+{}x{}",
                 first.id, bounds.x, bounds.y, bounds.width, bounds.height
             ))
             .with_data(serde_json::json!({
-                "backend": "x11_native",
+                "backend": BACKEND_X11_NATIVE,
                 "window_id": first.id,
                 "x": bounds.x,
                 "y": bounds.y,
                 "width": bounds.width,
                 "height": bounds.height,
                 "window": first,
-                "matches": matches.len(),
+                "capabilities": capabilities,
                 "diagnostics": Self::native_diagnostics_json(backend.diagnostics()),
             }));
+            return Some(Ok(result));
+        }
+
+        if let Some(result) = Self::try_native_window_mutation(action, args, backend) {
             return Some(Ok(result));
         }
 
@@ -532,6 +843,7 @@ impl DesktopControlTool {
             .with_data(serde_json::json!({
                 "backend": BACKEND_X11_NATIVE,
                 "action": action,
+                "refusal_code": "provider_unavailable",
                 "capability_available": false,
                 "reason": error,
                 "evidence": {
@@ -964,12 +1276,14 @@ impl Tool for DesktopControlTool {
 
     fn description(&self) -> &str {
         "Control the Linux X11 desktop. Input and desktop observation use the native X11/XTest \
-         and EWMH backend when available (`backend=x11_native`, persistent connection with a \
-         held-input ledger); window management and unavailable/native-disabled hosts fall back \
-         to the legacy xdotool/wmctrl CLI (`backend=legacy_cli`). Supports click, type, key \
-         presses, window inspection, and window activation. Input goes to the live session: it \
-         moves the real pointer and types into whatever holds focus, so on a desktop someone is \
-         using, say what you intend and ask before acting."
+         backend, and window listing/geometry/mutations use native EWMH client messages and \
+         ConfigureWindow (`backend=x11_native`, persistent connection with a held-input ledger). \
+         Missing EWMH capabilities fail closed with structured refusals. The legacy \
+         xdotool/wmctrl CLI (`backend=legacy_cli`) runs only when SYSCITY_LINUX_NATIVE_X11=0. \
+         Supports click, type, key presses, window inspection, listing, activation, close, \
+         move, resize, minimize and maximize. Input goes to the live session: it moves the real \
+         pointer and types into whatever holds focus, so on a desktop someone is using, say what \
+         you intend and ask before acting."
     }
 
     fn capabilities(&self) -> crate::platform_tools::ToolCapabilities {
@@ -1069,12 +1383,7 @@ impl Tool for DesktopControlTool {
         let native_backend = if crate::platform_linux::x11_capture::native_x11_enabled()
             && Self::native_action(action)
         {
-            let backend = LinuxNativeBackend::shared();
-            if backend.is_available() {
-                Some(backend)
-            } else {
-                None
-            }
+            Some(LinuxNativeBackend::shared())
         } else {
             None
         };
@@ -1742,7 +2051,139 @@ mod tests {
             assert!(!DesktopControlTool::native_input_action(action), "{action}");
             assert!(DesktopControlTool::native_action(action), "{action}");
         }
-        assert!(!DesktopControlTool::native_action("activate_window"));
+        for action in [
+            "activate_window",
+            "close_window",
+            "move_window",
+            "resize_window",
+            "minimize_window",
+            "maximize_window",
+        ] {
+            assert!(!DesktopControlTool::native_input_action(action), "{action}");
+            assert!(DesktopControlTool::native_window_action(action), "{action}");
+            assert!(DesktopControlTool::native_action(action), "{action}");
+        }
+    }
+
+    #[test]
+    fn window_mutation_arguments_parse_and_validate_geometry() {
+        let activate = DesktopControlTool::parse_window_mutation(
+            "activate_window",
+            &serde_json::json!({ "window_id": "0x123" }),
+        )
+        .expect("window mutation");
+        let (query, operation) = activate.expect("valid arguments");
+        assert_eq!(query, "0x123");
+        assert_eq!(operation, WindowOperation::Activate);
+
+        let close = DesktopControlTool::parse_window_mutation(
+            "close_window",
+            &serde_json::json!({ "name": "Firefox" }),
+        )
+        .expect("window mutation")
+        .expect("valid arguments");
+        assert_eq!(close.0, "Firefox");
+        assert_eq!(close.1, WindowOperation::Close);
+
+        let move_win = DesktopControlTool::parse_window_mutation(
+            "move_window",
+            &serde_json::json!({ "name": "Firefox", "x": 10, "y": -20 }),
+        )
+        .expect("window mutation")
+        .expect("valid arguments");
+        assert_eq!(move_win.1, WindowOperation::Move { x: 10, y: -20 });
+
+        let resize = DesktopControlTool::parse_window_mutation(
+            "resize_window",
+            &serde_json::json!({ "name": "Firefox", "width": 640, "height": 480 }),
+        )
+        .expect("window mutation")
+        .expect("valid arguments");
+        assert_eq!(resize.1, WindowOperation::Resize { width: 640, height: 480 });
+
+        let missing = DesktopControlTool::parse_window_mutation(
+            "move_window",
+            &serde_json::json!({ "name": "Firefox" }),
+        )
+        .expect("window mutation")
+        .expect_err("missing coordinates must be refused");
+        assert!(missing.contains("x"), "{missing}");
+
+        assert!(
+            DesktopControlTool::parse_window_mutation("click", &serde_json::json!({})).is_none()
+        );
+    }
+
+    #[test]
+    fn unavailable_backend_window_mutations_fail_closed_with_structured_data() {
+        let backend = LinuxNativeBackend::unavailable("no X server connection in unit test");
+        let result = DesktopControlTool::try_native_window_mutation(
+            "activate_window",
+            &serde_json::json!({ "name": "Firefox" }),
+            &backend,
+        )
+        .expect("native window action");
+        assert!(!result.success);
+        let data = result.data.expect("refusal must carry data");
+        assert_eq!(data["backend"], BACKEND_X11_NATIVE);
+        assert_eq!(data["refusal_code"], "provider_unavailable");
+        assert_eq!(data["evidence"]["effect"], "refused");
+        assert_eq!(data["evidence"]["delivered"], "not_delivered");
+        assert_eq!(data["evidence"]["retry"], "safe");
+    }
+
+    #[tokio::test]
+    async fn unavailable_backend_observation_fails_closed_with_structured_data() {
+        let tool = DesktopControlTool::new();
+        let backend = LinuxNativeBackend::unavailable("no X server connection in unit test");
+        let mut lease = DesktopLease {
+            lease: None,
+            from_retained: false,
+        };
+        for action in ["list_windows", "get_window_geometry", "inspect"] {
+            let args = if action == "get_window_geometry" {
+                serde_json::json!({ "action": action, "name": "Firefox" })
+            } else {
+                serde_json::json!({ "action": action })
+            };
+            let result = tool
+                .try_native_x11(action, &args, &backend, &mut lease)
+                .await
+                .expect("native action")
+                .expect("tool result");
+            assert!(!result.success, "{action}");
+            let data = result.data.expect("refusal data");
+            assert_eq!(data["backend"], BACKEND_X11_NATIVE, "{action}");
+            assert_eq!(data["refusal_code"], "provider_unavailable", "{action}");
+        }
+    }
+
+    #[tokio::test]
+    async fn unavailable_backend_input_actions_fail_closed_with_structured_data() {
+        let tool = DesktopControlTool::new();
+        let backend = LinuxNativeBackend::unavailable("no X server connection in unit test");
+        let mut lease = DesktopLease {
+            lease: None,
+            from_retained: false,
+        };
+        for (action, args) in [
+            ("click", serde_json::json!({ "action": "click", "x": 10, "y": 20 })),
+            ("type", serde_json::json!({ "action": "type", "text": "hello" })),
+        ] {
+            let result = tool
+                .try_native_x11(action, &args, &backend, &mut lease)
+                .await
+                .expect("native action")
+                .expect("tool result");
+            assert!(!result.success, "{action}");
+            let data = result.data.expect("refusal data");
+            assert_eq!(data["backend"], BACKEND_X11_NATIVE, "{action}");
+            assert_eq!(data["action"], action, "{action}");
+            assert_eq!(data["refusal_code"], "provider_unavailable", "{action}");
+            assert_eq!(data["evidence"]["effect"], "refused", "{action}");
+            assert_eq!(data["evidence"]["delivered"], "not_delivered", "{action}");
+            assert_eq!(data["evidence"]["retry"], "safe", "{action}");
+        }
     }
 
     #[test]

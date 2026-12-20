@@ -272,6 +272,16 @@ pub trait ComputerAdapter: Send + Sync {
         None
     }
 
+    /// The application that owns the top-level window matching `title_pattern`.
+    ///
+    /// Used by the per-app allowlist so a window action's title is checked
+    /// against the window's actual owning app from native observation rather
+    /// than being treated as an unresolved claim. `None` means the platform
+    /// could not establish an owning app and the boundary must fail closed.
+    async fn window_app(&self, _title_pattern: &str) -> Option<String> {
+        None
+    }
+
     /// Whether this adapter can deliver input without taking the foreground.
     ///
     /// Accessibility actions and page actions are not input-layer delivery:

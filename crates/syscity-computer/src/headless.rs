@@ -421,7 +421,27 @@ impl ComputerAdapter for HeadlessComputerAdapter {
     async fn preflight(&self, request: &crate::PreflightRequest) -> crate::PreflightVerdict {
         match &self.shared {
             Some(shared) => shared.preflight(request).await,
-            None => crate::PreflightVerdict::Proceed,
+            None => {
+                let refusal = crate::PreflightRefusal::new(
+                    crate::platform_linux::preflight::PROVIDER_UNAVAILABLE,
+                    format!(
+                        "{} (headless adapter has no running virtual display or shared native \
+                         X11 backend)",
+                        crate::PreflightRefusal::recovery_for(
+                            crate::platform_linux::preflight::PROVIDER_UNAVAILABLE
+                        )
+                    ),
+                );
+                if !crate::platform_linux::preflight::native_preflight_enforced() {
+                    tracing::warn!(
+                        code = %refusal.code,
+                        recovery = %refusal.recovery,
+                        "headless native preflight refusal observed in diagnostics-only mode"
+                    );
+                    return crate::PreflightVerdict::Proceed;
+                }
+                crate::PreflightVerdict::Refused(refusal)
+            }
         }
     }
 
@@ -464,6 +484,13 @@ impl ComputerAdapter for HeadlessComputerAdapter {
     async fn application_at(&self, point: crate::Point) -> Option<String> {
         match &self.shared {
             Some(shared) => shared.application_at(point).await,
+            None => None,
+        }
+    }
+
+    async fn window_app(&self, title_pattern: &str) -> Option<String> {
+        match &self.shared {
+            Some(shared) => shared.window_app(title_pattern).await,
             None => None,
         }
     }
@@ -585,10 +612,8 @@ impl ComputerAdapter for HeadlessComputerAdapter {
             | DesktopAction::ResizeWindow { .. }
             | DesktopAction::MinimizeWindow { .. }
             | DesktopAction::MaximizeWindow { .. }
-            | DesktopAction::ActivateWindow { .. } => Err(ComputerError::Other(
-                "Window management not available in headless mode".to_string(),
-            )),
-            _ => Err(ComputerError::Other("Action not available in headless mode".to_string())),
+            | DesktopAction::ActivateWindow { .. }
+            | DesktopAction::CloseWindow { .. } => self.delegate_x11(action).await,
         }
     }
 
@@ -652,6 +677,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn headless_without_display_delegates_window_actions_and_refuses_preflight() {
+        let adapter = HeadlessComputerAdapter::new();
+        for action in [
+            DesktopAction::ListWindows,
+            DesktopAction::GetWindowGeometry {
+                title_pattern: "Firefox".to_string(),
+            },
+            DesktopAction::ActivateWindow {
+                title_pattern: "Firefox".to_string(),
+            },
+            DesktopAction::CloseWindow {
+                title_pattern: "Firefox".to_string(),
+            },
+            DesktopAction::MoveWindow {
+                title_pattern: "Firefox".to_string(),
+                x: 10,
+                y: 20,
+            },
+            DesktopAction::ResizeWindow {
+                title_pattern: "Firefox".to_string(),
+                width: 640,
+                height: 480,
+            },
+            DesktopAction::MinimizeWindow {
+                title_pattern: "Firefox".to_string(),
+            },
+            DesktopAction::MaximizeWindow {
+                title_pattern: "Firefox".to_string(),
+            },
+        ] {
+            assert!(
+                matches!(adapter.execute(action).await, Err(ComputerError::NoDisplay)),
+                "headless window action must delegate to the shared X11 adapter"
+            );
+        }
+        let request = crate::PreflightRequest::new(DesktopAction::ListWindows, 0);
+        let verdict = adapter.preflight(&request).await;
+        if crate::platform_linux::preflight::native_preflight_enforced() {
+            let refusal = verdict.refusal().expect("no display must refuse preflight");
+            assert_eq!(refusal.code, crate::platform_linux::preflight::PROVIDER_UNAVAILABLE);
+            assert!(refusal.recovery.contains("virtual display"));
+        } else {
+            assert!(verdict.is_proceed());
+        }
+        assert!(adapter.window_app("Firefox").await.is_none());
+    }
+
+    #[tokio::test]
     async fn headless_shared_unavailable_x11_reports_clear_diagnostic() {
         struct FakeVirtualDisplay;
         #[async_trait::async_trait]
@@ -685,5 +758,51 @@ mod tests {
         );
         assert!(adapter.display_geometry().await.unwrap().is_empty());
         assert!(adapter.observation_binding().await.is_none());
+        let click = adapter
+            .execute(DesktopAction::Click {
+                target: ClickTarget::Coordinate(crate::Point::new(10, 20)),
+                button: crate::MouseButton::Left,
+            })
+            .await
+            .expect("unavailable headless input must fail closed as a structured refusal");
+        assert!(!click.success);
+        let click_data = click.data.expect("input refusal data");
+        assert_eq!(click_data["refusal_code"], "provider_unavailable");
+        assert_eq!(click_data["backend"], "x11_native");
+        let click_evidence = click.evidence.expect("input refusal evidence");
+        assert_eq!(click_evidence.effect, crate::ActionEffect::Refused);
+        assert_eq!(click_evidence.delivery, crate::DeliveryDisposition::NotDelivered);
+        assert_eq!(click_evidence.retry, crate::RetryDisposition::Safe);
+        let activate = adapter
+            .execute(DesktopAction::ActivateWindow {
+                title_pattern: "Firefox".to_string(),
+            })
+            .await
+            .expect("unavailable headless window mutation must fail closed with a refusal");
+        assert!(!activate.success);
+        assert_eq!(
+            activate.data.expect("window refusal data")["refusal_code"],
+            "provider_unavailable"
+        );
+        let tree_error = adapter
+            .read_ui_tree(Some("Firefox"))
+            .await
+            .expect_err("unavailable shared backend must refuse native AT-SPI");
+        let tree_text = tree_error.to_string();
+        assert!(
+            tree_text.contains("headless accessibility tree unavailable")
+                && tree_text.contains("fake X11 unavailable"),
+            "unexpected tree diagnostic: {tree_text}"
+        );
+        let request = crate::PreflightRequest::new(DesktopAction::ListWindows, 0);
+        let verdict = adapter.preflight(&request).await;
+        if crate::platform_linux::preflight::native_preflight_enforced() {
+            let refusal = verdict
+                .refusal()
+                .expect("unavailable shared backend must refuse");
+            assert_eq!(refusal.code, crate::platform_linux::preflight::PROVIDER_UNAVAILABLE);
+        } else {
+            assert!(verdict.is_proceed());
+        }
     }
 }

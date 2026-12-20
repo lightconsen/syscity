@@ -544,6 +544,489 @@ pub fn primary_relative(point: Point, geometry: &DisplayGeometry) -> Point {
     }
 }
 
+/// Structured refusal codes for native EWMH window management.
+pub const WINDOW_EWMH_UNAVAILABLE: &str = "ewmh_unavailable";
+pub const WINDOW_ACTION_UNSUPPORTED: &str = "window_action_unsupported";
+pub const WINDOW_MISSING: &str = "window_missing";
+pub const WINDOW_AMBIGUOUS: &str = "window_ambiguous";
+pub const WINDOW_NOT_MAPPED: &str = "window_not_mapped";
+pub const WINDOW_UNMANAGED: &str = "window_unmanaged";
+pub const INVALID_WINDOW_GEOMETRY: &str = "invalid_window_geometry";
+pub const WINDOW_MANAGER_ERROR: &str = "window_manager_error";
+
+/// Largest accepted window dimension / coordinate magnitude. Keeps a bad
+/// model-supplied geometry from asking the X server for an absurd configure.
+pub const MAX_WINDOW_DIMENSION: u32 = 16384;
+pub const MAX_WINDOW_COORDINATE: i32 = 1_000_000;
+
+/// A structured native window-management refusal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowActionError {
+    pub code: String,
+    pub reason: String,
+    pub recovery: String,
+}
+
+impl WindowActionError {
+    pub fn new(
+        code: impl Into<String>,
+        reason: impl Into<String>,
+        recovery: impl Into<String>,
+    ) -> Self {
+        Self {
+            code: code.into(),
+            reason: reason.into(),
+            recovery: recovery.into(),
+        }
+    }
+
+    pub fn backend_unavailable(reason: impl Into<String>) -> Self {
+        Self::new(
+            crate::platform_linux::preflight::PROVIDER_UNAVAILABLE,
+            reason,
+            "start the X11 session with a working X server and retry after re-observing",
+        )
+    }
+
+    pub fn ewmh_unavailable(reason: impl Into<String>) -> Self {
+        Self::new(
+            WINDOW_EWMH_UNAVAILABLE,
+            reason,
+            "run an EWMH-compliant window manager on this X11 display and retry after re-observing",
+        )
+    }
+
+    pub fn unsupported(operation: &WindowOperation, reason: impl Into<String>) -> Self {
+        Self::new(
+            WINDOW_ACTION_UNSUPPORTED,
+            format!("native EWMH {} is unavailable: {}", operation.action_name(), reason.into()),
+            "start/use a window manager advertising the required EWMH atoms and retry",
+        )
+    }
+
+    pub fn missing(query: &str) -> Self {
+        Self::new(
+            WINDOW_MISSING,
+            format!("no window in the EWMH client list matches {query:?}"),
+            "list_windows to find the current window id/name, re-observe, and retry",
+        )
+    }
+
+    pub fn ambiguous(query: &str, count: usize) -> Self {
+        Self::new(
+            WINDOW_AMBIGUOUS,
+            format!(
+                "{count} windows in the EWMH client list match {query:?}; refusing to guess which one to mutate"
+            ),
+            "use a window_id (or a more specific title) so the mutation names one window",
+        )
+    }
+
+    pub fn not_mapped(query: &str) -> Self {
+        Self::new(
+            WINDOW_NOT_MAPPED,
+            format!("window {query:?} is not mapped (or is minimized); refusing to mutate it"),
+            "activate the window first, re-observe, and retry",
+        )
+    }
+
+    pub fn unmanaged(query: &str) -> Self {
+        Self::new(
+            WINDOW_UNMANAGED,
+            format!("window {query:?} is override-redirect and not managed by the window manager"),
+            "choose an EWMH-managed top-level window instead",
+        )
+    }
+
+    pub fn invalid_geometry(reason: impl Into<String>) -> Self {
+        Self::new(
+            INVALID_WINDOW_GEOMETRY,
+            reason,
+            "supply a positive width/height within 1..=16384 and coordinates within ±1000000",
+        )
+    }
+
+    pub fn manager_error(reason: impl Into<String>) -> Self {
+        Self::new(
+            WINDOW_MANAGER_ERROR,
+            reason,
+            "inspect the X11 diagnostics and re-observe before retrying",
+        )
+    }
+}
+
+/// A native window-management operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WindowOperation {
+    Activate,
+    Close,
+    Minimize,
+    Maximize,
+    Move { x: i32, y: i32 },
+    Resize { width: u32, height: u32 },
+}
+
+impl WindowOperation {
+    pub fn action_name(self) -> &'static str {
+        match self {
+            WindowOperation::Activate => "activate_window",
+            WindowOperation::Close => "close_window",
+            WindowOperation::Minimize => "minimize_window",
+            WindowOperation::Maximize => "maximize_window",
+            WindowOperation::Move { .. } => "move_window",
+            WindowOperation::Resize { .. } => "resize_window",
+        }
+    }
+
+    /// Whether this operation may map a minimized/unmapped window first.
+    pub fn maps_window(self) -> bool {
+        matches!(self, WindowOperation::Activate)
+    }
+
+    /// Validate caller geometry before assigning a capability or touching X11.
+    pub fn validate(self) -> Result<(), WindowActionError> {
+        match self {
+            WindowOperation::Resize { width, height } => {
+                if width == 0
+                    || height == 0
+                    || width > MAX_WINDOW_DIMENSION
+                    || height > MAX_WINDOW_DIMENSION
+                {
+                    return Err(WindowActionError::invalid_geometry(format!(
+                        "resize width={width} height={height} is outside 1..={MAX_WINDOW_DIMENSION}"
+                    )));
+                }
+            }
+            WindowOperation::Move { x, y }
+                if x.abs() > MAX_WINDOW_COORDINATE || y.abs() > MAX_WINDOW_COORDINATE =>
+            {
+                return Err(WindowActionError::invalid_geometry(format!(
+                    "move target ({x}, {y}) is outside ±{MAX_WINDOW_COORDINATE}"
+                )));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+/// Portable subset of EWMH atoms used to build client messages and decide
+/// capability availability without an X connection (so it is unit-testable on
+/// every host).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WindowAtomSet {
+    pub net_active_window: u32,
+    pub net_close_window: u32,
+    pub net_wm_state: u32,
+    pub net_wm_state_maximized_vert: u32,
+    pub net_wm_state_maximized_horz: u32,
+    pub wm_change_state: u32,
+    pub net_moveresize_window: u32,
+}
+
+/// Client messages planned for the four message-based EWMH operations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EwmhClientMessage {
+    Activate,
+    Close,
+    Minimize,
+    Maximize,
+}
+
+impl EwmhClientMessage {
+    pub fn atom_name(self) -> &'static str {
+        match self {
+            EwmhClientMessage::Activate => "_NET_ACTIVE_WINDOW",
+            EwmhClientMessage::Close => "_NET_CLOSE_WINDOW",
+            EwmhClientMessage::Minimize => "WM_CHANGE_STATE",
+            EwmhClientMessage::Maximize => "_NET_WM_STATE",
+        }
+    }
+
+    pub fn atom(self, atoms: &WindowAtomSet) -> u32 {
+        match self {
+            EwmhClientMessage::Activate => atoms.net_active_window,
+            EwmhClientMessage::Close => atoms.net_close_window,
+            EwmhClientMessage::Minimize => atoms.wm_change_state,
+            EwmhClientMessage::Maximize => atoms.net_wm_state,
+        }
+    }
+
+    /// EWMH 1.5 data.l[0..5] for the client message.
+    pub fn data(self, atoms: &WindowAtomSet) -> [u32; 5] {
+        match self {
+            // Source indication 2 = direct user action / pager-like tool.
+            EwmhClientMessage::Activate => [2, 0, 0, 0, 0],
+            // Timestamp 0 (none) and source indication 2.
+            EwmhClientMessage::Close => [0, 2, 0, 0, 0],
+            // ICCCM WM_CHANGE_STATE with IconicState (3).
+            EwmhClientMessage::Minimize => [3, 0, 0, 0, 0],
+            // Add (1), maximize vertical + horizontal, source 2. Add rather
+            // than toggle so a retry cannot undo a maximize that succeeded
+            // before an ambiguous failure.
+            EwmhClientMessage::Maximize => [
+                1,
+                atoms.net_wm_state_maximized_vert,
+                atoms.net_wm_state_maximized_horz,
+                2,
+                0,
+            ],
+        }
+    }
+}
+
+impl WindowOperation {
+    /// The client message a message-based operation sends, if any.
+    pub fn client_message(self) -> Option<EwmhClientMessage> {
+        match self {
+            WindowOperation::Activate => Some(EwmhClientMessage::Activate),
+            WindowOperation::Close => Some(EwmhClientMessage::Close),
+            WindowOperation::Minimize => Some(EwmhClientMessage::Minimize),
+            WindowOperation::Maximize => Some(EwmhClientMessage::Maximize),
+            WindowOperation::Move { .. } | WindowOperation::Resize { .. } => None,
+        }
+    }
+}
+
+/// Map a desktop window-mutation action to its query and EWMH operation.
+pub fn window_mutation_from_action(
+    action: &crate::DesktopAction,
+) -> Option<(&str, WindowOperation)> {
+    match action {
+        crate::DesktopAction::ActivateWindow { title_pattern } => {
+            Some((title_pattern.as_str(), WindowOperation::Activate))
+        }
+        crate::DesktopAction::CloseWindow { title_pattern } => {
+            Some((title_pattern.as_str(), WindowOperation::Close))
+        }
+        crate::DesktopAction::MoveWindow { title_pattern, x, y } => {
+            Some((title_pattern.as_str(), WindowOperation::Move { x: *x, y: *y }))
+        }
+        crate::DesktopAction::ResizeWindow { title_pattern, width, height } => Some((
+            title_pattern.as_str(),
+            WindowOperation::Resize { width: *width, height: *height },
+        )),
+        crate::DesktopAction::MinimizeWindow { title_pattern } => {
+            Some((title_pattern.as_str(), WindowOperation::Minimize))
+        }
+        crate::DesktopAction::MaximizeWindow { title_pattern } => {
+            Some((title_pattern.as_str(), WindowOperation::Maximize))
+        }
+        _ => None,
+    }
+}
+
+/// Native EWMH capability report used both in diagnostics/refusals and by the
+/// tool/adapter to fail closed when a manager lacks a required atom.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct WindowManagementCapabilities {
+    pub ewmh: bool,
+    pub list_windows: bool,
+    pub get_window_geometry: bool,
+    pub activate: bool,
+    pub close: bool,
+    pub minimize: bool,
+    pub maximize: bool,
+    pub move_window: bool,
+    pub resize: bool,
+    pub reason: Option<String>,
+}
+
+impl WindowManagementCapabilities {
+    pub fn supports(&self, operation: WindowOperation) -> bool {
+        match operation {
+            WindowOperation::Activate => self.activate,
+            WindowOperation::Close => self.close,
+            WindowOperation::Minimize => self.minimize,
+            WindowOperation::Maximize => self.maximize,
+            WindowOperation::Move { .. } => self.move_window,
+            WindowOperation::Resize { .. } => self.resize,
+        }
+    }
+
+    pub fn refusal_reason(&self, operation: WindowOperation) -> String {
+        if !self.ewmh {
+            return self
+                .reason
+                .clone()
+                .unwrap_or_else(|| "EWMH window manager is not present".to_string());
+        }
+        self.reason.clone().unwrap_or_else(|| {
+            format!(
+                "the window manager's _NET_SUPPORTED does not advertise {}",
+                operation.action_name()
+            )
+        })
+    }
+}
+
+/// Result of a native EWMH window mutation, carrying the pre-mutation window
+/// facts and the capabilities that admitted it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WindowActionReport {
+    pub operation: String,
+    pub window_id: String,
+    pub window: LiveWindow,
+    pub mapped_before: bool,
+    pub minimized_before: bool,
+    pub capabilities: WindowManagementCapabilities,
+}
+
+/// Derive window-management capabilities from EWMH validity and the root
+/// `_NET_SUPPORTED` atom list.
+pub fn window_management_capabilities(
+    ewmh: bool,
+    supported: &[u32],
+    atoms: &WindowAtomSet,
+) -> WindowManagementCapabilities {
+    if !ewmh {
+        return WindowManagementCapabilities {
+            reason: Some("EWMH window manager is not present or failed its check window".into()),
+            ..Default::default()
+        };
+    }
+    if supported.is_empty() {
+        return WindowManagementCapabilities {
+            ewmh: true,
+            reason: Some("EWMH _NET_SUPPORTED is absent or empty".into()),
+            ..Default::default()
+        };
+    }
+    let has = |atom: u32| supported.contains(&atom);
+    WindowManagementCapabilities {
+        ewmh: true,
+        list_windows: true,
+        get_window_geometry: true,
+        activate: has(atoms.net_active_window),
+        close: has(atoms.net_close_window),
+        minimize: has(atoms.net_wm_state),
+        maximize: has(atoms.net_wm_state)
+            && has(atoms.net_wm_state_maximized_vert)
+            && has(atoms.net_wm_state_maximized_horz),
+        move_window: true,
+        resize: true,
+        reason: None,
+    }
+}
+
+/// Parse an X11 window id from `x11:0x...`, `0x...` or decimal.
+pub fn parse_window_id(value: &str) -> Option<u64> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let body = trimmed.strip_prefix("x11:").unwrap_or(trimmed);
+    if let Some(hex) = body.strip_prefix("0x").or_else(|| body.strip_prefix("0X")) {
+        if hex.is_empty() || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+            return None;
+        }
+        u64::from_str_radix(hex, 16).ok()
+    } else if body.chars().all(|c| c.is_ascii_digit()) {
+        body.parse::<u64>().ok()
+    } else {
+        None
+    }
+}
+
+fn live_window_id_matches(id: &str, query: &str) -> bool {
+    match (parse_window_id(id), parse_window_id(query)) {
+        (Some(a), Some(b)) => a == b,
+        _ => id.eq_ignore_ascii_case(query.trim()),
+    }
+}
+
+/// Resolve one observed window by id or case-insensitive title/app substring.
+///
+/// Mutations pass `allow_ambiguous_first = false`: two matching windows is a
+/// structured refusal rather than an arbitrary choice. Read-only geometry may
+/// keep the legacy first-match behavior.
+pub fn resolve_window<'a>(
+    windows: &'a [LiveWindow],
+    query: &str,
+    id_only: bool,
+    allow_ambiguous_first: bool,
+) -> Result<&'a LiveWindow, WindowActionError> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Err(WindowActionError::missing(query));
+    }
+    if id_only {
+        return windows
+            .iter()
+            .find(|w| live_window_id_matches(&w.id, trimmed))
+            .ok_or_else(|| WindowActionError::missing(query));
+    }
+    if let Some(window) = windows
+        .iter()
+        .find(|w| live_window_id_matches(&w.id, trimmed))
+    {
+        return Ok(window);
+    }
+    let needle = trimmed.to_ascii_lowercase();
+    let exact: Vec<&LiveWindow> = windows
+        .iter()
+        .filter(|w| {
+            w.title
+                .as_deref()
+                .is_some_and(|t| t.trim().eq_ignore_ascii_case(trimmed))
+                || w.app_name
+                    .as_deref()
+                    .is_some_and(|a| a.trim().eq_ignore_ascii_case(trimmed))
+        })
+        .collect();
+    let candidates = if !exact.is_empty() {
+        exact
+    } else {
+        windows
+            .iter()
+            .filter(|w| {
+                w.title
+                    .as_deref()
+                    .is_some_and(|t| t.to_ascii_lowercase().contains(&needle))
+                    || w.app_name
+                        .as_deref()
+                        .is_some_and(|a| a.to_ascii_lowercase().contains(&needle))
+            })
+            .collect()
+    };
+    match candidates.len() {
+        0 => Err(WindowActionError::missing(query)),
+        1 => Ok(candidates[0]),
+        _ if allow_ambiguous_first => Ok(candidates[0]),
+        n => Err(WindowActionError::ambiguous(query, n)),
+    }
+}
+
+/// Geometry fields to send in ConfigureWindow for move/resize.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WindowGeometryChange {
+    pub x: Option<i32>,
+    pub y: Option<i32>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+}
+
+/// Validate and convert a move/resize operation into ConfigureWindow values.
+pub fn window_geometry_change(
+    operation: WindowOperation,
+) -> Result<Option<WindowGeometryChange>, WindowActionError> {
+    operation.validate()?;
+    Ok(match operation {
+        WindowOperation::Move { x, y } => Some(WindowGeometryChange {
+            x: Some(x),
+            y: Some(y),
+            ..Default::default()
+        }),
+        WindowOperation::Resize { width, height } => Some(WindowGeometryChange {
+            width: Some(width),
+            height: Some(height),
+            ..Default::default()
+        }),
+        _ => None,
+    })
+}
+
 // ── Real X11 backend ─────────────────────────────────────────────────────────
 
 #[cfg(target_os = "linux")]
@@ -552,13 +1035,22 @@ mod real {
     use x11rb::connection::Connection;
     use x11rb::protocol::randr::ConnectionExt as _;
     use x11rb::protocol::xfixes::ConnectionExt as _;
-    use x11rb::protocol::xproto::{Atom, AtomEnum, ConnectionExt as _, MapState};
+    use x11rb::protocol::xproto::{
+        Atom, AtomEnum, ClientMessageEvent, ConfigureWindowAux, ConnectionExt as _, EventMask,
+        MapState,
+    };
     use x11rb::protocol::xtest::ConnectionExt as _;
     use x11rb::rust_connection::RustConnection;
 
     /// Cached interned atoms used by the EWMH reader.
     pub(crate) struct Atoms {
         pub net_supporting_wm_check: Atom,
+        pub net_supported: Atom,
+        pub net_close_window: Atom,
+        pub net_wm_state_maximized_vert: Atom,
+        pub net_wm_state_maximized_horz: Atom,
+        pub wm_change_state: Atom,
+        pub net_moveresize_window: Atom,
         pub net_client_list_stacking: Atom,
         pub net_active_window: Atom,
         pub net_wm_name: Atom,
@@ -588,6 +1080,12 @@ mod real {
         pub fn new(conn: &RustConnection, _root: u32) -> Result<Self, String> {
             Ok(Self {
                 net_supporting_wm_check: Self::intern(conn, "_NET_SUPPORTING_WM_CHECK")?,
+                net_supported: Self::intern(conn, "_NET_SUPPORTED")?,
+                net_close_window: Self::intern(conn, "_NET_CLOSE_WINDOW")?,
+                net_wm_state_maximized_vert: Self::intern(conn, "_NET_WM_STATE_MAXIMIZED_VERT")?,
+                net_wm_state_maximized_horz: Self::intern(conn, "_NET_WM_STATE_MAXIMIZED_HORZ")?,
+                wm_change_state: Self::intern(conn, "WM_CHANGE_STATE")?,
+                net_moveresize_window: Self::intern(conn, "_NET_MOVERESIZE_WINDOW")?,
                 net_client_list_stacking: Self::intern(conn, "_NET_CLIENT_LIST_STACKING")?,
                 net_active_window: Self::intern(conn, "_NET_ACTIVE_WINDOW")?,
                 net_wm_name: Self::intern(conn, "_NET_WM_NAME")?,
@@ -638,6 +1136,28 @@ mod real {
             .reply()
             .map_err(|e| e.to_string())?;
         if reply.type_ == 0 || reply.value.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(reply.value))
+        }
+    }
+
+    /// Like [`get_property`], but distinguishes an absent property (`None`)
+    /// from a present zero-length list (`Some(empty)`). `_NET_CLIENT_LIST_STACKING`
+    /// is legitimately empty on a desktop with no clients; that is complete
+    /// observation, not a missing EWMH property.
+    fn get_property_allow_empty(
+        conn: &RustConnection,
+        window: u32,
+        property: Atom,
+        type_: Atom,
+    ) -> Result<Option<Vec<u8>>, String> {
+        let reply = conn
+            .get_property(false, window, property, type_, 0, 4096)
+            .map_err(|e| e.to_string())?
+            .reply()
+            .map_err(|e| e.to_string())?;
+        if reply.type_ == 0 {
             Ok(None)
         } else {
             Ok(Some(reply.value))
@@ -852,7 +1372,7 @@ mod real {
 
         fn client_list_stacking(&self) -> Option<Vec<u64>> {
             if self.has_ewmh() {
-                let bytes = get_property(
+                let bytes = get_property_allow_empty(
                     &self.conn,
                     self.root,
                     self.atoms.net_client_list_stacking,
@@ -867,8 +1387,12 @@ mod real {
         }
 
         pub fn observe(&self) -> DesktopObservation {
-            let complete = self.has_ewmh();
-            let stack = self.client_list_stacking().unwrap_or_default();
+            let stack_opt = self.client_list_stacking();
+            // Complete means an EWMH client list was actually read. If the
+            // property fetch failed, the fallback query-tree list is only a
+            // heuristic and callers must not treat it as complete stacking.
+            let complete = self.has_ewmh() && stack_opt.is_some();
+            let stack = stack_opt.unwrap_or_default();
             let active_id = self.active_window();
             let focus_id = self.focus_window();
             let active_str = active_id.map(window_id_string);
@@ -1069,6 +1593,209 @@ mod real {
                 .reply()
                 .map_err(|e| e.to_string())?;
             Ok(Some(Point::new(i32::from(reply.root_x), i32::from(reply.root_y))))
+        }
+
+        fn window_atom_set(&self) -> WindowAtomSet {
+            WindowAtomSet {
+                net_active_window: self.atoms.net_active_window,
+                net_close_window: self.atoms.net_close_window,
+                net_wm_state: self.atoms.net_wm_state,
+                net_wm_state_maximized_vert: self.atoms.net_wm_state_maximized_vert,
+                net_wm_state_maximized_horz: self.atoms.net_wm_state_maximized_horz,
+                wm_change_state: self.atoms.wm_change_state,
+                net_moveresize_window: self.atoms.net_moveresize_window,
+            }
+        }
+
+        fn supported_atoms(&self) -> Result<Option<Vec<u32>>, String> {
+            get_property_allow_empty(
+                &self.conn,
+                self.root,
+                self.atoms.net_supported,
+                AtomEnum::ATOM.into(),
+            )
+            .map(|bytes| bytes.map(|b| atom_list(&b)))
+        }
+
+        pub fn window_capabilities(
+            &self,
+        ) -> Result<WindowManagementCapabilities, WindowActionError> {
+            let ewmh = self.has_ewmh();
+            if !ewmh {
+                return Ok(window_management_capabilities(false, &[], &self.window_atom_set()));
+            }
+            let supported = self.supported_atoms().map_err(|e| {
+                WindowActionError::ewmh_unavailable(format!("could not read _NET_SUPPORTED: {e}"))
+            })?;
+            Ok(window_management_capabilities(
+                ewmh,
+                &supported.unwrap_or_default(),
+                &self.window_atom_set(),
+            ))
+        }
+
+        fn send_root_client_message(
+            &self,
+            message: EwmhClientMessage,
+            target: u32,
+            atoms: &WindowAtomSet,
+        ) -> Result<(), WindowActionError> {
+            let event =
+                ClientMessageEvent::new(32, target, message.atom(atoms), message.data(atoms));
+            self.conn
+                .send_event(
+                    false,
+                    self.root,
+                    EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+                    event,
+                )
+                .map_err(|e| {
+                    WindowActionError::manager_error(format!(
+                        "could not queue {} client message: {e}",
+                        message.atom_name()
+                    ))
+                })?
+                .check()
+                .map_err(|e| {
+                    WindowActionError::manager_error(format!(
+                        "{} client message failed: {e}",
+                        message.atom_name()
+                    ))
+                })?;
+            self.conn.flush().map_err(|e| {
+                WindowActionError::manager_error(format!(
+                    "could not flush {} client message: {e}",
+                    message.atom_name()
+                ))
+            })
+        }
+
+        fn map_window_checked(&self, target: u32) -> Result<(), WindowActionError> {
+            self.conn
+                .map_window(target)
+                .map_err(|e| {
+                    WindowActionError::manager_error(format!("could not queue MapWindow: {e}"))
+                })?
+                .check()
+                .map_err(|e| WindowActionError::manager_error(format!("MapWindow failed: {e}")))?;
+            self.conn.flush().map_err(|e| {
+                WindowActionError::manager_error(format!("MapWindow flush failed: {e}"))
+            })
+        }
+
+        fn configure_window_checked(
+            &self,
+            target: u32,
+            change: WindowGeometryChange,
+        ) -> Result<(), WindowActionError> {
+            let mut aux = ConfigureWindowAux::new();
+            if let Some(x) = change.x {
+                aux = aux.x(x);
+            }
+            if let Some(y) = change.y {
+                aux = aux.y(y);
+            }
+            if let Some(width) = change.width {
+                aux = aux.width(width);
+            }
+            if let Some(height) = change.height {
+                aux = aux.height(height);
+            }
+            self.conn
+                .configure_window(target, &aux)
+                .map_err(|e| {
+                    WindowActionError::manager_error(format!(
+                        "could not queue ConfigureWindow: {e}"
+                    ))
+                })?
+                .check()
+                .map_err(|e| {
+                    WindowActionError::manager_error(format!("ConfigureWindow failed: {e}"))
+                })?;
+            self.conn.flush().map_err(|e| {
+                WindowActionError::manager_error(format!("ConfigureWindow flush failed: {e}"))
+            })
+        }
+
+        pub fn perform_window_operation(
+            &self,
+            query: &str,
+            operation: WindowOperation,
+            id_only: bool,
+            allow_ambiguous_first: bool,
+        ) -> Result<WindowActionReport, WindowActionError> {
+            operation.validate()?;
+            let capabilities = self.window_capabilities()?;
+            if !capabilities.supports(operation) {
+                return Err(WindowActionError::unsupported(
+                    &operation,
+                    capabilities.refusal_reason(operation),
+                ));
+            }
+            let observation = self.observe();
+            if let Some(error) = observation.error {
+                return Err(WindowActionError::manager_error(format!(
+                    "desktop observation failed before {}: {error}",
+                    operation.action_name()
+                )));
+            }
+            if !observation.windows_complete {
+                return Err(WindowActionError::ewmh_unavailable(
+                    "_NET_CLIENT_LIST_STACKING could not be read; refusing to guess target windows",
+                ));
+            }
+            let window =
+                resolve_window(&observation.windows, query, id_only, allow_ambiguous_first)?;
+            if window.override_redirect {
+                return Err(WindowActionError::unmanaged(query));
+            }
+            let window_number = parse_window_id(&window.id)
+                .and_then(|id| u32::try_from(id).ok())
+                .ok_or_else(|| {
+                    WindowActionError::manager_error(format!(
+                        "observed window id {:?} is not a valid X11 window number",
+                        window.id
+                    ))
+                })?;
+            let mapped_before = window.mapped;
+            let minimized_before = window.minimized;
+            let needs_map = !mapped_before || minimized_before;
+            if needs_map && !operation.maps_window() {
+                return Err(WindowActionError::not_mapped(&window.id));
+            }
+
+            let atoms = self.window_atom_set();
+            let mut map_then_activate = false;
+            if needs_map {
+                self.map_window_checked(window_number)?;
+                if operation.maps_window() {
+                    map_then_activate = true;
+                }
+            }
+            if let Some(message) = operation.client_message() {
+                self.send_root_client_message(message, window_number, &atoms)?;
+                if map_then_activate {
+                    // The map request and activation message are both queued
+                    // on the same connection; one flush/check at the end keeps
+                    // the ordering deterministic.
+                    self.conn.flush().map_err(|e| {
+                        WindowActionError::manager_error(format!(
+                            "could not flush window activation: {e}"
+                        ))
+                    })?;
+                }
+            } else if let Some(change) = window_geometry_change(operation)? {
+                self.configure_window_checked(window_number, change)?;
+            }
+
+            Ok(WindowActionReport {
+                operation: operation.action_name().to_string(),
+                window_id: window.id.clone(),
+                window: window.clone(),
+                mapped_before,
+                minimized_before,
+                capabilities,
+            })
         }
     }
 
@@ -1544,6 +2271,79 @@ impl LinuxNativeBackend {
         }
     }
 
+    /// EWMH window-management capability report. Fails closed when the
+    /// backend or EWMH is unavailable.
+    pub fn window_capabilities(&self) -> Result<WindowManagementCapabilities, WindowActionError> {
+        if !self.is_available() {
+            return Err(WindowActionError::backend_unavailable(
+                self.unavailable_reason()
+                    .unwrap_or_else(|| "native X11 backend unavailable".to_string()),
+            ));
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let Some(state) = &self.state else {
+                return Err(WindowActionError::backend_unavailable("native X11 state unavailable"));
+            };
+            let state = state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.window_capabilities()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Err(WindowActionError::backend_unavailable(
+                "native X11 window management is only available on Linux",
+            ))
+        }
+    }
+
+    /// Execute a native EWMH window mutation against one resolved window.
+    ///
+    /// Missing, ambiguous, unmanaged, unmapped (except activation, which maps
+    /// first), or EWMH-unsupported targets come back as structured
+    /// [`WindowActionError`] refusals and send no X request.
+    pub fn mutate_window(
+        &self,
+        query: &str,
+        operation: WindowOperation,
+        id_only: bool,
+    ) -> Result<WindowActionReport, WindowActionError> {
+        if !self.is_available() {
+            return Err(WindowActionError::backend_unavailable(
+                self.unavailable_reason()
+                    .unwrap_or_else(|| "native X11 backend unavailable".to_string()),
+            ));
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let Some(state) = &self.state else {
+                return Err(WindowActionError::backend_unavailable("native X11 state unavailable"));
+            };
+            let state = state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let result = state.perform_window_operation(query, operation, id_only, false);
+            if let Err(error) = &result {
+                if error.code == WINDOW_MANAGER_ERROR {
+                    *self
+                        .last_error
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                        Some(error.reason.clone());
+                }
+            }
+            result
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (query, operation, id_only);
+            Err(WindowActionError::backend_unavailable(
+                "native X11 window management is only available on Linux",
+            ))
+        }
+    }
+
     pub fn input(&self) -> Option<Arc<NativeInputBackend>> {
         self.input.clone()
     }
@@ -1991,5 +2791,193 @@ mod tests {
         assert_eq!(diag.error.as_deref(), Some("no DISPLAY in test"));
         let err = backend.text_mappable("hello").unwrap_err();
         assert!(err.contains("unavailable"));
+    }
+
+    fn test_atoms() -> WindowAtomSet {
+        WindowAtomSet {
+            net_active_window: 10,
+            net_close_window: 11,
+            net_wm_state: 12,
+            net_wm_state_maximized_vert: 13,
+            net_wm_state_maximized_horz: 14,
+            wm_change_state: 15,
+            net_moveresize_window: 16,
+        }
+    }
+
+    fn live(id: &str, title: Option<&str>, app: Option<&str>) -> LiveWindow {
+        LiveWindow {
+            id: id.into(),
+            title: title.map(str::to_string),
+            role: Some("normal".into()),
+            app_name: app.map(str::to_string),
+            app_pid: None,
+            process_generation: None,
+            bounds: Some(Rect::new(0, 0, 400, 300)),
+            mapped: true,
+            minimized: false,
+            override_redirect: false,
+            input_shaped: true,
+        }
+    }
+
+    #[test]
+    fn ewmh_capabilities_fail_closed_without_manager_or_atoms() {
+        let atoms = test_atoms();
+        let no_ewmh = window_management_capabilities(false, &[10, 11, 12, 13, 14], &atoms);
+        assert!(!no_ewmh.ewmh);
+        assert!(
+            !no_ewmh.activate && !no_ewmh.close && !no_ewmh.move_window && !no_ewmh.list_windows
+        );
+        assert!(no_ewmh.reason.is_some());
+        assert!(!no_ewmh.supports(WindowOperation::Activate));
+
+        let empty = window_management_capabilities(true, &[], &atoms);
+        assert!(empty.ewmh);
+        assert!(!empty.close && !empty.resize);
+        assert!(empty.reason.as_deref().unwrap().contains("_NET_SUPPORTED"));
+
+        // EWMH valid but only activate + state advertised.
+        let partial = window_management_capabilities(true, &[10, 12], &atoms);
+        assert!(partial.activate);
+        assert!(partial.minimize);
+        assert!(partial.move_window && partial.resize);
+        assert!(!partial.close);
+        assert!(!partial.maximize);
+        let err = WindowActionError::unsupported(&WindowOperation::Close, "test reason");
+        assert_eq!(err.code, WINDOW_ACTION_UNSUPPORTED);
+        assert!(err.reason.contains("close_window"));
+
+        let full = window_management_capabilities(true, &[10, 11, 12, 13, 14], &atoms);
+        assert!(full.supports(WindowOperation::Activate));
+        assert!(full.supports(WindowOperation::Close));
+        assert!(full.supports(WindowOperation::Minimize));
+        assert!(full.supports(WindowOperation::Maximize));
+        assert!(full.supports(WindowOperation::Move { x: 1, y: 2 }));
+        assert!(full.supports(WindowOperation::Resize { width: 10, height: 20 }));
+        assert!(full.reason.is_none());
+    }
+
+    #[test]
+    fn ewmh_message_data_matches_spec() {
+        let atoms = test_atoms();
+        assert_eq!(EwmhClientMessage::Activate.atom(&atoms), 10);
+        assert_eq!(EwmhClientMessage::Activate.atom_name(), "_NET_ACTIVE_WINDOW");
+        assert_eq!(EwmhClientMessage::Activate.data(&atoms), [2, 0, 0, 0, 0]);
+        assert_eq!(EwmhClientMessage::Close.atom(&atoms), 11);
+        assert_eq!(EwmhClientMessage::Close.data(&atoms), [0, 2, 0, 0, 0]);
+        assert_eq!(EwmhClientMessage::Minimize.atom(&atoms), 15);
+        assert_eq!(EwmhClientMessage::Minimize.atom_name(), "WM_CHANGE_STATE");
+        assert_eq!(EwmhClientMessage::Minimize.data(&atoms), [3, 0, 0, 0, 0]);
+        assert_eq!(EwmhClientMessage::Maximize.atom(&atoms), 12);
+        assert_eq!(EwmhClientMessage::Maximize.data(&atoms), [1, 13, 14, 2, 0]);
+        assert!(WindowOperation::Move { x: 1, y: 2 }
+            .client_message()
+            .is_none());
+        assert!(WindowOperation::Resize { width: 3, height: 4 }
+            .client_message()
+            .is_none());
+    }
+
+    #[test]
+    fn parse_window_id_accepts_prefixed_hex_and_decimal() {
+        assert_eq!(parse_window_id("x11:0x100"), Some(0x100));
+        assert_eq!(parse_window_id("0x1A"), Some(0x1a));
+        assert_eq!(parse_window_id("256"), Some(256));
+        assert_eq!(parse_window_id("  x11:0x2  "), Some(2));
+        assert_eq!(parse_window_id("0x"), None);
+        assert_eq!(parse_window_id("not-a-window"), None);
+        assert_eq!(parse_window_id(""), None);
+    }
+
+    #[test]
+    fn resolve_window_prefers_id_and_exact_name_and_refuses_ambiguity() {
+        let windows = vec![
+            live("x11:0x10", Some("Editor - Notes"), Some("Editor")),
+            live("x11:0x20", Some("Editor - Draft"), Some("Editor")),
+            live("x11:0x30", Some("Terminal"), Some("Terminal")),
+        ];
+        let by_id = resolve_window(&windows, "x11:0x20", false, false).unwrap();
+        assert_eq!(by_id.id, "x11:0x20");
+        let by_decimal = resolve_window(&windows, "32", false, false).unwrap();
+        assert_eq!(by_decimal.id, "x11:0x20");
+        let exact = resolve_window(&windows, "terminal", false, false).unwrap();
+        assert_eq!(exact.id, "x11:0x30");
+        // Two substring matches fail closed for mutations.
+        let err = resolve_window(&windows, "editor", false, false).unwrap_err();
+        assert_eq!(err.code, WINDOW_AMBIGUOUS);
+        assert!(err.reason.contains("2 windows"));
+        // Read-only resolution may take the first match.
+        let first = resolve_window(&windows, "editor", false, true).unwrap();
+        assert_eq!(first.id, "x11:0x10");
+        // Name-only queries never accept a non-id match on the id path.
+        let id_err = resolve_window(&windows, "Terminal", true, false).unwrap_err();
+        assert_eq!(id_err.code, WINDOW_MISSING);
+        let missing = resolve_window(&windows, "browser", false, false).unwrap_err();
+        assert_eq!(missing.code, WINDOW_MISSING);
+    }
+
+    #[test]
+    fn window_geometry_validation_and_conversion() {
+        assert_eq!(
+            window_geometry_change(WindowOperation::Move { x: -50, y: 75 }).unwrap(),
+            Some(WindowGeometryChange {
+                x: Some(-50),
+                y: Some(75),
+                width: None,
+                height: None,
+            })
+        );
+        assert_eq!(
+            window_geometry_change(WindowOperation::Resize { width: 800, height: 600 }).unwrap(),
+            Some(WindowGeometryChange {
+                x: None,
+                y: None,
+                width: Some(800),
+                height: Some(600),
+            })
+        );
+        assert_eq!(window_geometry_change(WindowOperation::Close).unwrap(), None);
+        assert_eq!(
+            WindowOperation::Resize { width: 0, height: 100 }
+                .validate()
+                .unwrap_err()
+                .code,
+            INVALID_WINDOW_GEOMETRY
+        );
+        assert_eq!(
+            WindowOperation::Resize {
+                width: MAX_WINDOW_DIMENSION + 1,
+                height: 100
+            }
+            .validate()
+            .unwrap_err()
+            .code,
+            INVALID_WINDOW_GEOMETRY
+        );
+        assert!(WindowOperation::Move {
+            x: MAX_WINDOW_COORDINATE + 1,
+            y: 0
+        }
+        .validate()
+        .is_err());
+        assert!(WindowOperation::Move {
+            x: -MAX_WINDOW_COORDINATE,
+            y: MAX_WINDOW_COORDINATE
+        }
+        .validate()
+        .is_ok());
+    }
+
+    #[test]
+    fn unavailable_backend_window_management_fails_closed() {
+        let backend = LinuxNativeBackend::unavailable("no DISPLAY in test");
+        let err = backend.window_capabilities().unwrap_err();
+        assert_eq!(err.code, crate::platform_linux::preflight::PROVIDER_UNAVAILABLE);
+        assert!(err.reason.contains("no DISPLAY"));
+        let mutate = backend
+            .mutate_window("Terminal", WindowOperation::Activate, false)
+            .unwrap_err();
+        assert_eq!(mutate.code, crate::platform_linux::preflight::PROVIDER_UNAVAILABLE);
     }
 }

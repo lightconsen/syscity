@@ -536,6 +536,24 @@ fn is_focus_sensitive(action: &DesktopAction) -> bool {
     )
 }
 
+fn is_window_activation(action: &DesktopAction) -> bool {
+    matches!(action, DesktopAction::ActivateWindow { .. })
+}
+
+fn is_window_management_action(action: &DesktopAction) -> bool {
+    matches!(
+        action,
+        DesktopAction::ListWindows
+            | DesktopAction::GetWindowGeometry { .. }
+            | DesktopAction::ActivateWindow { .. }
+            | DesktopAction::CloseWindow { .. }
+            | DesktopAction::MoveWindow { .. }
+            | DesktopAction::ResizeWindow { .. }
+            | DesktopAction::MinimizeWindow { .. }
+            | DesktopAction::MaximizeWindow { .. }
+    )
+}
+
 /// Decide whether `req` may proceed against `facts`.
 ///
 /// Pure and deterministic; tests in this module cover every refusal code.
@@ -618,53 +636,65 @@ pub fn evaluate_preflight(req: &PreflightRequest, facts: &PreflightFacts) -> Pre
                 return PreflightVerdict::Refused(PreflightRefusal::for_code(WINDOW_MISSING));
             }
         }
-        if window.minimized {
-            return PreflightVerdict::Refused(PreflightRefusal::for_code(MINIMIZED));
-        }
-        if !window.mapped {
-            return PreflightVerdict::Refused(PreflightRefusal::for_code(MINIMIZED));
-        }
-        if let Some(bound_bounds) = bound.window_bounds {
-            match window.bounds {
-                Some(live) if live == bound_bounds => {}
-                _ => {
-                    return PreflightVerdict::Refused(PreflightRefusal::for_code(GEOMETRY_CHANGED))
+        // Activation requests the window manager to restore/map the window
+        // before focusing it, so minimized/unmapped windows and their prior
+        // geometry are valid targets for that one operation. Every other
+        // window mutation needs the live window visible and unchanged.
+        if !is_window_activation(&req.action) {
+            if window.minimized {
+                return PreflightVerdict::Refused(PreflightRefusal::for_code(MINIMIZED));
+            }
+            if !window.mapped {
+                return PreflightVerdict::Refused(PreflightRefusal::for_code(MINIMIZED));
+            }
+            if let Some(bound_bounds) = bound.window_bounds {
+                match window.bounds {
+                    Some(live) if live == bound_bounds => {}
+                    _ => {
+                        return PreflightVerdict::Refused(PreflightRefusal::for_code(
+                            GEOMETRY_CHANGED,
+                        ))
+                    }
                 }
             }
         }
     }
 
     // Occlusion: a point aimed at inside a bound window must reach that
-    // window's topmost client, not a different one stacked above it.
-    if let Some(point) = action_point(req) {
-        let intended_in_bounds = bound
-            .window_bounds
-            .map(|b| b.contains(point.x, point.y))
-            .unwrap_or(false);
-        let element_target = req
-            .target
-            .as_ref()
-            .map(|t| t.element.is_some())
-            .unwrap_or(false);
-        let check = element_target || intended_in_bounds;
-        if check && facts.windows_complete {
-            match (facts.topmost_at(point), bound_window) {
-                (Some(top), Some(bound_window)) => {
-                    if !same_window(top, bound_window) {
+    // window's topmost client, not a different one stacked above it. EWMH
+    // window-management actions address a window as a whole, not a point,
+    // so another window covering it does not refuse the operation.
+    if !is_window_management_action(&req.action) {
+        if let Some(point) = action_point(req) {
+            let intended_in_bounds = bound
+                .window_bounds
+                .map(|b| b.contains(point.x, point.y))
+                .unwrap_or(false);
+            let element_target = req
+                .target
+                .as_ref()
+                .map(|t| t.element.is_some())
+                .unwrap_or(false);
+            let check = element_target || intended_in_bounds;
+            if check && facts.windows_complete {
+                match (facts.topmost_at(point), bound_window) {
+                    (Some(top), Some(bound_window)) => {
+                        if !same_window(top, bound_window) {
+                            let refusal = PreflightRefusal::for_code(OCCLUDED)
+                                .with_occluder(top.as_occluder())
+                                .with_current_app(top.app_name.clone());
+                            return PreflightVerdict::Refused(refusal);
+                        }
+                    }
+                    (None, Some(_)) => {
+                        let occluder = Occluder::new("desktop", None);
                         let refusal = PreflightRefusal::for_code(OCCLUDED)
-                            .with_occluder(top.as_occluder())
-                            .with_current_app(top.app_name.clone());
+                            .with_occluder(occluder)
+                            .with_current_app(current.app_name.clone());
                         return PreflightVerdict::Refused(refusal);
                     }
+                    _ => {}
                 }
-                (None, Some(_)) => {
-                    let occluder = Occluder::new("desktop", None);
-                    let refusal = PreflightRefusal::for_code(OCCLUDED)
-                        .with_occluder(occluder)
-                        .with_current_app(current.app_name.clone());
-                    return PreflightVerdict::Refused(refusal);
-                }
-                _ => {}
             }
         }
     }
@@ -988,6 +1018,29 @@ mod tests {
         w.minimized = true;
         let f = facts(vec![w]);
         assert_eq!(evaluate_preflight(&req(), &f).refusal().unwrap().code, MINIMIZED);
+    }
+
+    #[test]
+    fn window_activation_allows_minimized_or_unmapped_target() {
+        let mut w = window("x11:0x100", 42, 777, rect(100, 100, 800, 600));
+        w.minimized = true;
+        let f = facts(vec![w]);
+        let mut activation = req();
+        activation.action = DesktopAction::ActivateWindow { title_pattern: "Window".into() };
+        assert_eq!(evaluate_preflight(&activation, &f), PreflightVerdict::Proceed);
+
+        let mut w = window("x11:0x100", 42, 777, rect(100, 100, 800, 600));
+        w.mapped = false;
+        let f = facts(vec![w]);
+        assert_eq!(evaluate_preflight(&activation, &f), PreflightVerdict::Proceed);
+
+        // Other window mutations still refuse a minimized target.
+        let mut close = req();
+        close.action = DesktopAction::CloseWindow { title_pattern: "Window".into() };
+        let mut w = window("x11:0x100", 42, 777, rect(100, 100, 800, 600));
+        w.minimized = true;
+        let f = facts(vec![w]);
+        assert_eq!(evaluate_preflight(&close, &f).refusal().unwrap().code, MINIMIZED);
     }
 
     #[test]

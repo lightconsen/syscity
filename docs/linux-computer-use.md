@@ -8,9 +8,9 @@ paths enforce.
 The short version:
 
 - **X11 is native by default.** Geometry, screenshots, pointer/keyboard input,
-  window identity, hit testing and preflight use persistent `x11rb` connections
-  (RandR, XFixes, XTest, EWMH) instead of spawning `scrot`/`xdotool`/`wmctrl`
-  per action.
+  window identity, hit testing, window management and preflight use persistent
+  `x11rb` connections (RandR, XFixes, XTest, EWMH) instead of spawning
+  `scrot`/`xdotool`/`wmctrl` per action.
 - **AT-SPI uses one persistent worker.** A long-lived `python3`/PyGObject worker
   speaks newline-delimited JSON and provides semantic actions, bounded looks,
   protected-control redaction and readback. Every read does not start Python.
@@ -60,8 +60,8 @@ The short version:
 | Pointer / click / drag / scroll | Native XTest with `XSync` and pointer readback; wheel buttons 4/5/7/6 bounded to 4,999 units; bounded interpolation for long moves | Optional `ydotool` when the daemon socket and `/dev/uinput` are usable; otherwise `unavailable` with the exact missing condition |
 | Keyboard / text | Native XTest; text is validated against the current X11 keymap and rejected before dispatch if any character cannot be mapped | Optional `ydotool`, or `wtype` only when `zwp_virtual_keyboard_manager_v1` is advertised |
 | Clipboard | Legacy `xclip` tool | Optional `wl-copy` / `wl-paste` |
-| Window identity and state | Native EWMH observation: window XID, PID, `/proc/<pid>/stat` process generation when readable, bounds, mapped/minimized/modal state, active window and input focus (window-management actions themselves remain legacy CLI) | `unavailable` — no cross-application window enumeration or management protocol |
-| Window management (activate/minimize/maximize/close) | Legacy `xdotool`/`wmctrl` requests, labelled `backend=legacy_cli` (native EWMH observation supplies facts; native EWMH mutation requests are not implemented) | `unavailable` — synthetic `Alt+Tab` cycling is refused rather than faked |
+| Window identity and state | Native EWMH observation: window XID, PID, `/proc/<pid>/stat` process generation when readable, bounds, mapped/minimized/modal state, active window and input focus; window list and geometry use the same native EWMH path | `unavailable` — no cross-application window enumeration or management protocol |
+| Window management (activate/minimize/maximize/close/move/resize) | Native EWMH client messages (`_NET_ACTIVE_WINDOW`, `_NET_CLOSE_WINDOW`, `WM_CHANGE_STATE`, `_NET_WM_STATE`) and `ConfigureWindow` for move/resize, with native preflight, observation binding, target lease, `ActionEvidence`, and fail-closed capability checks (`provider_unavailable`, `ewmh_unavailable`, `window_unmanaged`, `window_not_mapped`, `window_missing`, `window_ambiguous`); legacy `xdotool`/`wmctrl` only with `SYSCITY_LINUX_NATIVE_X11=0` | `unavailable` — no native portal/wlroots backend is shipped; capabilities fail closed with structured reasons and synthetic `Alt+Tab` cycling is refused rather than faked |
 | Hit testing / occlusion | Native EWMH stacking-order hit test with named occluder when an EWMH client covers the point | `unavailable`; preflight fails closed when a proof is required |
 | Active app / app at point | Native from EWMH active window and client list; `Unknown`/`None` when the desktop does not expose EWMH, which makes allow-list checks fail closed | `unavailable` |
 | Semantic UI tree and AX actions | Persistent AT-SPI worker: exact roots, immutable looks, action/interface-driven capabilities, protected redaction, mutation readback | AT-SPI is a D-Bus bus and can be read under Wayland, but semantic mutations still require the worker prerequisites; observation/root selection is limited to what AT-SPI exposes |
@@ -88,6 +88,17 @@ the observation provider are always unavailable on generic Wayland.
 | `SYSCITY_LINUX_NATIVE_ATSPI=0` (also `false`/`no`/`off`) | enabled | Uses the legacy per-read `python3` + `pyatspi` reader instead of the persistent worker. Semantic AX actions are refused; the fallback tree cannot claim a complete native provider. |
 | `SYSCITY_LINUX_NATIVE_PREFLIGHT=0` (also `false`/`no`/`off`) | enforced | Diagnostics-only mode: refusals are logged with code/recovery/diagnostics and the action proceeds. **Troubleshooting only; do not use in production.** |
 | `SYSCITY_LINUX_WAYLAND_CLI=0` (also `false`/`no`/`off`) | enabled | Disables all external Wayland CLI tools; every CLI-backed capability reports `unavailable` with the switch named as the reason. `=1` explicitly opts in. |
+
+When the native X11 switch is enabled (the default), an unavailable native
+backend is **not** a fallback signal: input, window management, geometry,
+window-title waits and the native AT-SPI reader fail closed with structured
+`provider_unavailable` refusal data and `ActionEvidence`. The intentional
+exception is screenshot capture, which retains its legacy CLI order and labels
+the result `backend=legacy_cli` with a `fallback_reason`. Legacy `xdotool`,
+`wmctrl` and `pyatspi` paths are reached only by explicitly setting
+`SYSCITY_LINUX_NATIVE_X11=0` (or `SYSCITY_LINUX_NATIVE_ATSPI=0` for the legacy
+reader); clipboard actions keep using the legacy `xclip` / `wl-clipboard`
+tools. XTest, AT-SPI and legacy CLI are never silently mixed for one action.
 
 ## Native X11 details
 
@@ -123,6 +134,33 @@ includes mapped/minimized/modal flags, bounds, active window and X input focus.
 Hit testing uses EWMH stacking order to find the topmost client under a point
 and can name it as an occluder. If the server does not advertise EWMH or no
 client matches, the result is `Unknown` rather than an invented occluder.
+
+### Window management (EWMH)
+
+Window listing, geometry, and mutations run on the same native X11 connection
+when `SYSCITY_LINUX_NATIVE_X11` is enabled (the default):
+
+- Activation sends `_NET_ACTIVE_WINDOW`; a minimized/unmapped target is mapped
+  first. Close sends `_NET_CLOSE_WINDOW`; minimize sends `WM_CHANGE_STATE`;
+  maximize sends `_NET_WM_STATE` (`max_vert` + `max_horz`); move and resize use
+  `ConfigureWindow` with validated root coordinates and positive dimensions.
+- Every mutation follows the shared native preflight/observation contract:
+  capabilities are read from the window manager's supported EWMH atoms and
+  `_NET_SUPPORTED`; the target is resolved from a complete `_NET_CLIENT_LIST_STACKING`
+  (window id or exact title/app match, ambiguous matches refused); override-redirect
+  or unmanaged windows are refused (`window_unmanaged`); minimized/unmapped targets
+  are refused except for activation (`window_not_mapped`); capability gaps return
+  `ewmh_unavailable` or `provider_unavailable` instead of issuing a guessed
+  message.
+- Mutations take the process-wide desktop `TargetLocks` lease, carry
+  `ActionEvidence` with `Refused`/`NotDelivered`/`Safe` on refusal, and record the
+  backend, action, capabilities and diagnostics in structured data. Scope
+  allow-list checks resolve the window's owning app through native EWMH
+  observation (`window_app`), so a window action is refused unless its owning app
+  passes `[computer] allow_apps` or the adapter cannot place it (fail closed).
+- Legacy `xdotool`/`wmctrl` window management runs only when
+  `SYSCITY_LINUX_NATIVE_X11=0`; it is labelled `backend=legacy_cli` and is never
+  used as a silent fallback when the native path fails or EWMH is unavailable.
 
 ### Input and the held-input ledger
 
@@ -222,7 +260,10 @@ front. When no exact root matches, the provider refuses instead of guessing.
 - Diagnostics include `backend`, `generation`, `protected_count` and
   `truncated`. With `SYSCITY_LINUX_NATIVE_ATSPI=0`, the legacy reader may be
   used as a fallback for reading, labelled with its backend, and cannot claim a
-  complete native tree or perform semantic AX actions.
+  complete native tree or perform semantic AX actions. When the native AT-SPI
+  path is enabled but the native X11 observation backend is unavailable, reads
+  fail closed with a structured `provider_unavailable` error rather than
+  silently using the legacy reader.
 
 ## Preflight, observation bindings and upper layers
 
@@ -273,9 +314,12 @@ shared `X11ComputerAdapter` backed by the same native X11 backend (fixed Xvfb
 width/height geometry), so native screenshots, XTest input with the held-input
 ledger, and AT-SPI lookups behave the same as on a real display. If Xvfb cannot
 start or the native backend cannot connect, GUI operations report the specific
-unavailable reason and the legacy capture fallback stays reachable. Xvfb emits
-no real desktop session; accessibility trees depend on the apps launched inside
-it.
+unavailable reason and the legacy capture fallback stays reachable. Input,
+window management, AT-SPI reads, geometry and title waits do not fall back to
+legacy CLI there: they return structured `provider_unavailable` refusals and
+evidence, so a headless session fails closed while the backend is absent. Xvfb
+emits no real desktop session; accessibility trees depend on the apps launched
+inside it.
 
 ## Remote SSH and OSWorld
 

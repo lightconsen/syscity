@@ -25,7 +25,11 @@ use crate::platform_linux::preflight::{
     PROVIDER_UNAVAILABLE, TEXT_UNMAPPABLE,
 };
 use crate::platform_linux::x11_input::{InputError, InputOutcome, NativeInputBackend};
-use crate::platform_linux::x11_native::{LinuxNativeBackend, BACKEND_X11_NATIVE};
+use crate::platform_linux::x11_native::{
+    resolve_window, window_mutation_from_action, LinuxNativeBackend, WindowActionError,
+    WindowActionReport, WindowManagementCapabilities, WindowOperation, BACKEND_X11_NATIVE,
+    INVALID_WINDOW_GEOMETRY,
+};
 use crate::platform_tools::target_lock::{TargetLease, TargetLocks, DESKTOP};
 use crate::{
     ActionEffect, ActionEvidence, ActionResult, AxAction, CleanupReport, ClickTarget,
@@ -64,6 +68,28 @@ enum NativeInputOp {
     Key {
         keys: Vec<String>,
     },
+}
+
+/// Whether the native X11 input backend owns `action`.
+///
+/// Clipboard actions stay on the legacy selection tool: there is no native
+/// X11 selection implementation yet, and those are not input injection. Every
+/// pointer/keyboard action is owned by the native path whenever the X11
+/// native switch is enabled, including when the native backend is
+/// unavailable — in that case it fails closed rather than falling through to
+/// `xdotool`.
+fn is_native_input_action(action: &DesktopAction) -> bool {
+    matches!(
+        action,
+        DesktopAction::Click { .. }
+            | DesktopAction::DoubleClick { .. }
+            | DesktopAction::Scroll { .. }
+            | DesktopAction::Drag { .. }
+            | DesktopAction::Hover { .. }
+            | DesktopAction::PointerMove { .. }
+            | DesktopAction::Type { .. }
+            | DesktopAction::KeyPress { .. }
+    )
 }
 
 fn run_native_input(
@@ -345,16 +371,314 @@ impl X11ComputerAdapter {
         }
     }
 
+    fn native_window_refusal(
+        &self,
+        action: &str,
+        error: &WindowActionError,
+        capabilities: Option<&WindowManagementCapabilities>,
+    ) -> ActionResult {
+        let evidence = ActionEvidence::new(Rung::Pixel, ActionEffect::Refused)
+            .with_delivery(DeliveryDisposition::NotDelivered)
+            .with_retry(RetryDisposition::Safe)
+            .with_recovery(error.recovery.clone())
+            .with_checkpoint_state(
+                None,
+                Some(self.tracker.epoch()),
+                Some(BACKEND_X11_NATIVE.to_string()),
+                (!self.tracker.input_ready())
+                    .then(|| "pending input cleanup (input_ready=false)".to_string()),
+                None,
+            );
+        ActionResult::error(format!("refused: {}", error.reason))
+            .with_data(serde_json::json!({
+                "refusal_code": error.code,
+                "reason": error.reason,
+                "recovery": error.recovery,
+                "backend": BACKEND_X11_NATIVE,
+                "action": action,
+                "capabilities": capabilities,
+                "cleanup": cleanup_json(&None),
+                "diagnostics": self.native_diagnostics(),
+            }))
+            .with_evidence(evidence)
+    }
+
+    fn native_window_success(
+        &self,
+        operation: WindowOperation,
+        report: &WindowActionReport,
+    ) -> ActionResult {
+        let window_id = &report.window_id;
+        let label = report
+            .window
+            .title
+            .clone()
+            .or_else(|| report.window.app_name.clone())
+            .unwrap_or_else(|| window_id.clone());
+        let message = match operation {
+            WindowOperation::Activate => {
+                format!("Activated window {window_id} ({label}) via native EWMH")
+            }
+            WindowOperation::Close => {
+                format!("Closed window {window_id} ({label}) via native EWMH")
+            }
+            WindowOperation::Minimize => {
+                format!("Minimized window {window_id} ({label}) via native EWMH")
+            }
+            WindowOperation::Maximize => {
+                format!("Maximized window {window_id} ({label}) via native EWMH")
+            }
+            WindowOperation::Move { x, y } => {
+                format!("Moved window {window_id} to ({x}, {y}) via native EWMH")
+            }
+            WindowOperation::Resize { width, height } => {
+                format!("Resized window {window_id} to {width}x{height} via native EWMH")
+            }
+        };
+        let evidence = ActionEvidence::new(Rung::Pixel, ActionEffect::Unverifiable)
+            .with_delivery(DeliveryDisposition::DeliveredUnverified)
+            .with_retry(RetryDisposition::Unsafe)
+            .with_recovery(
+                "EWMH request was sent to the window manager; re-observe the desktop to verify \
+                 the effect before retrying",
+            )
+            .with_checkpoint_state(
+                None,
+                Some(self.tracker.epoch()),
+                Some(BACKEND_X11_NATIVE.to_string()),
+                (!self.tracker.input_ready())
+                    .then(|| "pending input cleanup (input_ready=false)".to_string()),
+                None,
+            );
+        ActionResult::success(message)
+            .with_data(serde_json::json!({
+                "backend": BACKEND_X11_NATIVE,
+                "action": operation.action_name(),
+                "window_id": report.window_id,
+                "window": report.window,
+                "mapped_before": report.mapped_before,
+                "minimized_before": report.minimized_before,
+                "capabilities": report.capabilities,
+                "cleanup": cleanup_json(&None),
+                "diagnostics": self.native_diagnostics(),
+            }))
+            .with_evidence(evidence)
+    }
+
+    fn native_list_windows(&self) -> ActionResult {
+        let capabilities = match self.native.window_capabilities() {
+            Ok(capabilities) => capabilities,
+            Err(error) => return self.native_window_refusal("list_windows", &error, None),
+        };
+        if !capabilities.list_windows {
+            let error = WindowActionError::ewmh_unavailable(
+                capabilities
+                    .reason
+                    .clone()
+                    .unwrap_or_else(|| "EWMH client list is unavailable".to_string()),
+            );
+            return self.native_window_refusal("list_windows", &error, Some(&capabilities));
+        }
+        let observation = self.native.observe();
+        if !observation.windows_complete {
+            let reason = observation
+                .error
+                .clone()
+                .unwrap_or_else(|| "_NET_CLIENT_LIST_STACKING is unavailable".to_string());
+            let error = WindowActionError::ewmh_unavailable(reason);
+            return self.native_window_refusal("list_windows", &error, Some(&capabilities));
+        }
+        let lines = observation
+            .windows
+            .iter()
+            .map(|window| {
+                let bounds = window
+                    .bounds
+                    .map(|b| format!("{}+{}+{}x{}", b.x, b.y, b.width, b.height))
+                    .unwrap_or_else(|| "unknown".to_string());
+                format!(
+                    "{}\t{}\t{}\t{}",
+                    window.id,
+                    window.app_name.clone().unwrap_or_else(|| "?".to_string()),
+                    window.title.clone().unwrap_or_default(),
+                    bounds
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        ActionResult::success(format!("Windows:\n{lines}")).with_data(serde_json::json!({
+            "backend": BACKEND_X11_NATIVE,
+            "windows": observation.windows,
+            "windows_complete": observation.windows_complete,
+            "capabilities": capabilities,
+            "diagnostics": self.native_diagnostics(),
+        }))
+    }
+
+    fn native_get_window_geometry(&self, title_pattern: &str) -> ActionResult {
+        let capabilities = match self.native.window_capabilities() {
+            Ok(capabilities) => capabilities,
+            Err(error) => return self.native_window_refusal("get_window_geometry", &error, None),
+        };
+        if !capabilities.get_window_geometry {
+            let error = WindowActionError::ewmh_unavailable(
+                capabilities
+                    .reason
+                    .clone()
+                    .unwrap_or_else(|| "EWMH window enumeration is unavailable".to_string()),
+            );
+            return self.native_window_refusal("get_window_geometry", &error, Some(&capabilities));
+        }
+        let observation = self.native.observe();
+        if observation.error.is_some() || !observation.windows_complete {
+            let reason = observation.error.clone().unwrap_or_else(|| {
+                "_NET_CLIENT_LIST_STACKING is unavailable; window geometry is unknown".to_string()
+            });
+            let error = WindowActionError::ewmh_unavailable(reason);
+            return self.native_window_refusal("get_window_geometry", &error, Some(&capabilities));
+        }
+        let window = match resolve_window(&observation.windows, title_pattern, false, true) {
+            Ok(window) => window,
+            Err(error) => {
+                return self.native_window_refusal(
+                    "get_window_geometry",
+                    &error,
+                    Some(&capabilities),
+                )
+            }
+        };
+        let Some(bounds) = window.bounds else {
+            let error = WindowActionError::new(
+                INVALID_WINDOW_GEOMETRY,
+                format!(
+                    "window '{}' ({}) has no published bounds; geometry unknown",
+                    title_pattern, window.id
+                ),
+                "wait for the window to map and publish bounds, re-observe, then retry",
+            );
+            return self.native_window_refusal("get_window_geometry", &error, Some(&capabilities));
+        };
+        ActionResult::success(format!(
+            "{}: {}+{}+{}x{}",
+            window.id, bounds.x, bounds.y, bounds.width, bounds.height
+        ))
+        .with_data(serde_json::json!({
+            "backend": BACKEND_X11_NATIVE,
+            "window_id": window.id,
+            "x": bounds.x,
+            "y": bounds.y,
+            "width": bounds.width,
+            "height": bounds.height,
+            "window": window,
+            "capabilities": capabilities,
+            "diagnostics": self.native_diagnostics(),
+        }))
+    }
+
+    async fn native_mutate_window(
+        &self,
+        query: &str,
+        operation: WindowOperation,
+    ) -> Result<ActionResult> {
+        if !self.tracker.input_ready() || self.has_retained_cleanup_lease() {
+            let reason = self.tracker.pending_cleanup().unwrap_or_else(|| {
+                "held input cleanup is pending or a retained desktop lease is still active"
+                    .to_string()
+            });
+            return Ok(self.native_refusal(
+                "input_not_ready",
+                &reason,
+                "release held input with cleanup_input, re-observe the desktop, then retry",
+                &None,
+            ));
+        }
+        let capabilities = match self.native.window_capabilities() {
+            Ok(capabilities) => capabilities,
+            Err(error) => {
+                return Ok(self.native_window_refusal(operation.action_name(), &error, None))
+            }
+        };
+        if !capabilities.supports(operation) {
+            let error =
+                WindowActionError::unsupported(&operation, capabilities.refusal_reason(operation));
+            return Ok(self.native_window_refusal(
+                operation.action_name(),
+                &error,
+                Some(&capabilities),
+            ));
+        }
+        if let Err(error) = operation.validate() {
+            return Ok(self.native_window_refusal(
+                operation.action_name(),
+                &error,
+                Some(&capabilities),
+            ));
+        }
+        let lease = self.acquire_desktop_lease().await;
+        let result = self.native.mutate_window(query, operation, false);
+        drop(lease);
+        match result {
+            Ok(report) => Ok(self.native_window_success(operation, &report)),
+            Err(error) => {
+                Ok(self.native_window_refusal(operation.action_name(), &error, Some(&capabilities)))
+            }
+        }
+    }
+
+    /// Dispatch native X11 EWMH window observation/mutations when the
+    /// native switch is enabled. Returns `None` only for non-window actions
+    /// and when the legacy fallback switch is off.
+    async fn try_native_window(&self, action: &DesktopAction) -> Option<Result<ActionResult>> {
+        if !crate::platform_linux::x11_capture::native_x11_enabled() {
+            return None;
+        }
+        match action {
+            DesktopAction::ListWindows => Some(Ok(self.native_list_windows())),
+            DesktopAction::GetWindowGeometry { title_pattern } => {
+                Some(Ok(self.native_get_window_geometry(title_pattern)))
+            }
+            _ => {
+                let (query, operation) = window_mutation_from_action(action)?;
+                Some(self.native_mutate_window(query, operation).await)
+            }
+        }
+    }
+
     /// Dispatch an input gesture through the shared native XTest backend.
     ///
-    /// Returns `None` for actions the native path does not handle so the
-    /// legacy tool path stays available. Refusals and failures come back as
+    /// Returns `None` only for non-input actions and when the legacy switch
+    /// (`SYSCITY_LINUX_NATIVE_X11=0`) explicitly selected the legacy CLI path.
+    /// When the native path is enabled but the backend cannot connect, input
+    /// actions fail closed with a structured refusal — they never silently
+    /// fall through to `xdotool`. Refusals and failures come back as
     /// `Ok(ActionResult)` with structured evidence; no legacy fallback happens
     /// after a native refusal (a pending key/button must not be retried by a
     /// second input path).
     async fn try_native_input(&self, action: &DesktopAction) -> Option<Result<ActionResult>> {
-        if !self.native_ready() {
+        if !is_native_input_action(action) {
             return None;
+        }
+        if !crate::platform_linux::x11_capture::native_x11_enabled() {
+            return None;
+        }
+        if !self.native.is_available() {
+            let reason = self
+                .native
+                .unavailable_reason()
+                .unwrap_or_else(|| "native X11 backend unavailable".to_string());
+            tracing::warn!(
+                %reason,
+                action = ?action,
+                "native X11 input refused: backend unavailable (legacy fallback requires \
+                 SYSCITY_LINUX_NATIVE_X11=0)"
+            );
+            return Some(Ok(self.native_refusal(
+                PROVIDER_UNAVAILABLE,
+                &reason,
+                "restore the X11 DISPLAY/native backend (or set SYSCITY_LINUX_NATIVE_X11=0 \
+                 for the explicit legacy CLI path), re-observe, then retry",
+                &None,
+            )));
         }
         let Some(input) = self.native.input() else {
             let reason = self
@@ -624,7 +948,24 @@ impl ComputerAdapter for X11ComputerAdapter {
     }
 
     async fn read_ui_tree(&self, app: Option<&str>) -> Result<Vec<UiElement>> {
-        if self.native_ready() && crate::platform_linux::atspi_worker::native_atspi_enabled() {
+        if crate::platform_linux::atspi_worker::native_atspi_enabled()
+            && crate::platform_linux::x11_capture::native_x11_enabled()
+        {
+            if !self.native.is_available() {
+                let reason = self
+                    .native
+                    .unavailable_reason()
+                    .unwrap_or_else(|| "native X11 backend unavailable".to_string());
+                tracing::warn!(
+                    %reason,
+                    "native AT-SPI read refused: native X11 observation backend unavailable"
+                );
+                return Err(ComputerError::ToolFailed(format!(
+                    "provider_unavailable: native X11 observation backend unavailable for the \
+                     AT-SPI read ({reason}); refusing legacy pyatspi while \
+                     SYSCITY_LINUX_NATIVE_ATSPI is enabled"
+                )));
+            }
             let selector = self.native_root_selector(app)?;
             let requested_app = app.map(String::from);
             let tree = tokio::task::spawn_blocking(move || {
@@ -647,6 +988,9 @@ impl ComputerAdapter for X11ComputerAdapter {
             // to an exact look later.
             return Ok(self.snapshots.store(tree.roots, app_name).await.roots);
         }
+        // Explicit legacy pyatspi reader: selected by
+        // SYSCITY_LINUX_NATIVE_ATSPI=0 or the legacy X11 switch
+        // (SYSCITY_LINUX_NATIVE_X11=0).
         let args = if let Some(a) = app {
             serde_json::json!({ "app": a })
         } else {
@@ -665,6 +1009,11 @@ impl ComputerAdapter for X11ComputerAdapter {
     }
 
     async fn display_geometry(&self) -> Result<crate::display::DisplayGeometry> {
+        if !crate::platform_linux::x11_capture::native_x11_enabled() {
+            // Explicit legacy X11 path: the legacy CLI detector is the only
+            // geometry source available there.
+            return Ok(crate::display::detect().await);
+        }
         if self.native_ready() {
             if let Ok(geometry) = self.native.display_geometry() {
                 if !geometry.is_empty() {
@@ -672,7 +1021,14 @@ impl ComputerAdapter for X11ComputerAdapter {
                 }
             }
         }
-        Ok(crate::display::detect().await)
+        // Native observation is unavailable or RandR published no outputs:
+        // report unknown (`empty`) rather than guessing with legacy CLI
+        // detection, which may describe a different display.
+        tracing::debug!(
+            diagnostics = ?self.native_diagnostics(),
+            "native X11 display geometry unavailable; reporting unknown geometry"
+        );
+        Ok(crate::display::DisplayGeometry::new(Vec::new()))
     }
 
     async fn observation_binding(&self) -> Option<crate::ObservationBinding> {
@@ -698,6 +1054,8 @@ impl ComputerAdapter for X11ComputerAdapter {
             );
             return PreflightVerdict::Proceed;
         }
+        let mut effective_request = request.clone();
+        let mut target_refusal: Option<PreflightRefusal> = None;
         let (facts, diagnostics) = if !self.native.is_available() {
             (
                 PreflightFacts::unavailable(
@@ -723,9 +1081,58 @@ impl ComputerAdapter for X11ComputerAdapter {
             if let Some(text) = text {
                 facts.text_mappable = Some(self.native.text_mappable(text).unwrap_or(false));
             }
+            if provider_ok {
+                if let Some((query, operation)) = window_mutation_from_action(&request.action) {
+                    match self.native.window_capabilities() {
+                        Err(error) => {
+                            target_refusal =
+                                Some(PreflightRefusal::new(error.code, error.recovery));
+                        }
+                        Ok(capabilities) if !capabilities.supports(operation) => {
+                            let error = WindowActionError::unsupported(
+                                &operation,
+                                capabilities.refusal_reason(operation),
+                            );
+                            target_refusal =
+                                Some(PreflightRefusal::new(error.code, error.recovery));
+                        }
+                        Ok(_) if !observation.windows_complete => {
+                            let reason = observation.error.clone().unwrap_or_else(|| {
+                                "EWMH _NET_CLIENT_LIST_STACKING is unavailable".to_string()
+                            });
+                            target_refusal = Some(PreflightRefusal::new(
+                                PROVIDER_UNAVAILABLE,
+                                format!(
+                                    "{} ({reason})",
+                                    PreflightRefusal::recovery_for(PROVIDER_UNAVAILABLE)
+                                ),
+                            ));
+                        }
+                        Ok(_) => match resolve_window(&observation.windows, query, false, false) {
+                            Ok(window) => {
+                                if let Some(binding) = effective_request.binding.as_mut() {
+                                    binding.window_id = Some(window.id.clone());
+                                    binding.window_bounds = window.bounds;
+                                    binding.app_pid = window.app_pid;
+                                    binding.process_generation = window.process_generation;
+                                    binding.app_name = window.app_name.clone();
+                                }
+                            }
+                            Err(error) => {
+                                target_refusal =
+                                    Some(PreflightRefusal::new(error.code, error.recovery));
+                            }
+                        },
+                    }
+                }
+            }
             (facts, self.native_diagnostics())
         };
-        let verdict = evaluate_preflight(request, &facts);
+        let verdict = if let Some(refusal) = target_refusal {
+            PreflightVerdict::Refused(refusal)
+        } else {
+            evaluate_preflight(&effective_request, &facts)
+        };
         if !native_preflight_enforced() {
             if let Some(refusal) = verdict.refusal() {
                 tracing::warn!(
@@ -746,6 +1153,17 @@ impl ComputerAdapter for X11ComputerAdapter {
 
     async fn cleanup_input(&self) -> Result<CleanupReport> {
         let lease = self.take_or_acquire_cleanup_lease().await;
+        if crate::platform_linux::x11_capture::native_x11_enabled() && !self.native_ready() {
+            let reason = self
+                .native
+                .unavailable_reason()
+                .unwrap_or_else(|| "native X11 backend unavailable".to_string());
+            self.retain_cleanup_lease(lease);
+            return Err(ComputerError::ToolFailed(format!(
+                "provider_unavailable: native X11 input cleanup unavailable ({reason}); held \
+                 input cannot be verified"
+            )));
+        }
         if self.native_ready() {
             match self.native.cleanup_input() {
                 Ok(report) if report.verified && report.remaining == 0 => {
@@ -806,6 +1224,19 @@ impl ComputerAdapter for X11ComputerAdapter {
         self.native.application_at(point)
     }
 
+    async fn window_app(&self, title_pattern: &str) -> Option<String> {
+        if !self.native_ready() || !crate::platform_linux::x11_capture::native_x11_enabled() {
+            return None;
+        }
+        let observation = self.native.observe();
+        if observation.error.is_some() || !observation.windows_complete {
+            return None;
+        }
+        resolve_window(&observation.windows, title_pattern, false, false)
+            .ok()
+            .and_then(|window| window.app_name.clone())
+    }
+
     async fn perform_ax_action(
         &self,
         target: &ActionTarget,
@@ -842,6 +1273,9 @@ impl ComputerAdapter for X11ComputerAdapter {
             );
         let result = async {
             if let Some(result) = self.try_native_input(&action).await {
+                return result;
+            }
+            if let Some(result) = self.try_native_window(&action).await {
                 return result;
             }
             match action {
@@ -1904,9 +2338,17 @@ impl WaylandComputerAdapter {
 #[async_trait::async_trait]
 impl crate::platform_common::WaitHost for X11ComputerAdapter {
     async fn window_title_matches(&self, pattern: &str) -> bool {
-        if self.native_ready() {
+        if crate::platform_linux::x11_capture::native_x11_enabled() {
+            if !self.native_ready() {
+                tracing::warn!(
+                    diagnostics = ?self.native_diagnostics(),
+                    "native X11 window title wait observation unavailable; reporting no match \
+                     (legacy fallback requires SYSCITY_LINUX_NATIVE_X11=0)"
+                );
+                return false;
+            }
             let observation = self.native.observe();
-            if observation.error.is_none() {
+            if observation.error.is_none() && observation.windows_complete {
                 return observation.windows.iter().any(|window| {
                     window
                         .title
@@ -1920,10 +2362,13 @@ impl crate::platform_common::WaitHost for X11ComputerAdapter {
             }
             tracing::warn!(
                 error = ?observation.error,
-                "native X11 window title wait observation failed; falling back to legacy \
-                 list_windows"
+                windows_complete = observation.windows_complete,
+                "native X11 window title wait observation failed or was incomplete; \
+                 reporting no match"
             );
+            return false;
         }
+        // Explicit legacy CLI path (SYSCITY_LINUX_NATIVE_X11=0).
         let args = serde_json::json!({ "action": "list_windows" });
         if let Some(Ok(result)) = self
             .backend
@@ -1986,5 +2431,236 @@ pub async fn create(backend: Arc<dyn PlatformBackend>) -> Result<Box<dyn Compute
         // bare constructor has `virtual_display: None`, which made every GUI
         // action fail with NoDisplay while the Xvfb implementation sat unused.
         Ok(Box::new(super::HeadlessComputerAdapter::with_xvfb().await))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+    use crate::backend::ToolResult;
+    use crate::platform_common::WaitHost;
+
+    /// Counts every legacy tool call so a test can prove the native path did
+    /// not silently fall through to `xdotool`/`pyatspi`.
+    struct RecordingBackend {
+        calls: AtomicUsize,
+    }
+
+    impl RecordingBackend {
+        fn new() -> Arc<Self> {
+            Arc::new(Self { calls: AtomicUsize::new(0) })
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.load(Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl PlatformBackend for RecordingBackend {
+        async fn execute(
+            &self,
+            _tool: PlatformTool,
+            _args: serde_json::Value,
+        ) -> Option<std::result::Result<ToolResult, String>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Some(Ok(ToolResult::success("legacy Firefox")
+                .with_data(serde_json::json!({ "app": "Legacy", "elements": [] }))))
+        }
+    }
+
+    fn unavailable_adapter() -> (X11ComputerAdapter, Arc<RecordingBackend>) {
+        let backend = RecordingBackend::new();
+        let native = LinuxNativeBackend::unavailable("no X server connection in unit test");
+        let adapter = X11ComputerAdapter::with_native(
+            backend.clone(),
+            native,
+            SharedObservationTracker::default(),
+        );
+        (adapter, backend)
+    }
+
+    #[test]
+    fn input_action_classification_matches_the_native_x11_owner() {
+        let inputs = [
+            DesktopAction::Click {
+                target: ClickTarget::Coordinate(Point::new(1, 2)),
+                button: MouseButton::Left,
+            },
+            DesktopAction::DoubleClick {
+                target: ClickTarget::Coordinate(Point::new(1, 2)),
+                button: MouseButton::Left,
+            },
+            DesktopAction::Scroll {
+                target: ClickTarget::Coordinate(Point::new(1, 2)),
+                direction: crate::ScrollDirection::Down,
+                amount: 1,
+            },
+            DesktopAction::Drag {
+                from: ClickTarget::Coordinate(Point::new(1, 2)),
+                to: ClickTarget::Coordinate(Point::new(3, 4)),
+            },
+            DesktopAction::Hover {
+                target: ClickTarget::Coordinate(Point::new(1, 2)),
+            },
+            DesktopAction::PointerMove { to: Point::new(1, 2) },
+            DesktopAction::Type {
+                text: "hello".to_string(),
+                target: None,
+            },
+            DesktopAction::KeyPress {
+                keys: vec!["Return".to_string()],
+            },
+        ];
+        for action in &inputs {
+            assert!(is_native_input_action(action), "{action:?}");
+        }
+        for action in [
+            DesktopAction::ListWindows,
+            DesktopAction::ActivateWindow {
+                title_pattern: "Firefox".to_string(),
+            },
+            DesktopAction::ClipboardGet,
+            DesktopAction::ClipboardSet { text: "x".to_string() },
+            DesktopAction::Screenshot { region: None },
+        ] {
+            assert!(!is_native_input_action(&action), "{action:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn unavailable_native_backend_refuses_input_without_legacy_fallback() {
+        let (adapter, backend) = unavailable_adapter();
+        let result = adapter
+            .execute(DesktopAction::Click {
+                target: ClickTarget::Coordinate(Point::new(10, 20)),
+                button: MouseButton::Left,
+            })
+            .await
+            .expect("input refusal is a structured result, not a dispatch error");
+        assert!(!result.success);
+        assert_eq!(backend.calls(), 0, "legacy xdotool must not run");
+        let data = result.data.expect("refusal data");
+        assert_eq!(data["refusal_code"], PROVIDER_UNAVAILABLE);
+        assert_eq!(data["backend"], BACKEND_X11_NATIVE);
+        assert!(data["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("no X server connection in unit test")));
+        let evidence = result.evidence.expect("evidence");
+        assert_eq!(evidence.effect, ActionEffect::Refused);
+        assert_eq!(evidence.delivery, DeliveryDisposition::NotDelivered);
+        assert_eq!(evidence.retry, RetryDisposition::Safe);
+    }
+
+    #[tokio::test]
+    async fn unavailable_native_backend_refuses_window_mutations_and_geometry_without_legacy() {
+        let (adapter, backend) = unavailable_adapter();
+        let actions = [
+            (DesktopAction::ListWindows, "list_windows"),
+            (
+                DesktopAction::GetWindowGeometry {
+                    title_pattern: "Firefox".to_string(),
+                },
+                "get_window_geometry",
+            ),
+            (
+                DesktopAction::ActivateWindow {
+                    title_pattern: "Firefox".to_string(),
+                },
+                "activate_window",
+            ),
+            (
+                DesktopAction::CloseWindow {
+                    title_pattern: "Firefox".to_string(),
+                },
+                "close_window",
+            ),
+            (
+                DesktopAction::MoveWindow {
+                    title_pattern: "Firefox".to_string(),
+                    x: 10,
+                    y: 20,
+                },
+                "move_window",
+            ),
+            (
+                DesktopAction::ResizeWindow {
+                    title_pattern: "Firefox".to_string(),
+                    width: 800,
+                    height: 600,
+                },
+                "resize_window",
+            ),
+            (
+                DesktopAction::MinimizeWindow {
+                    title_pattern: "Firefox".to_string(),
+                },
+                "minimize_window",
+            ),
+            (
+                DesktopAction::MaximizeWindow {
+                    title_pattern: "Firefox".to_string(),
+                },
+                "maximize_window",
+            ),
+        ];
+        for (action, label) in actions {
+            let result = adapter.execute(action).await.expect("structured refusal");
+            assert!(!result.success, "{label}");
+            let data = result.data.expect("refusal data");
+            assert_eq!(data["refusal_code"], PROVIDER_UNAVAILABLE, "{label}");
+            assert_eq!(data["backend"], BACKEND_X11_NATIVE, "{label}");
+            assert_eq!(data["action"], label, "{label}");
+            let evidence = result.evidence.expect("evidence");
+            assert_eq!(evidence.effect, ActionEffect::Refused, "{label}");
+            assert_eq!(evidence.delivery, DeliveryDisposition::NotDelivered, "{label}");
+            assert_eq!(evidence.retry, RetryDisposition::Safe, "{label}");
+        }
+        assert_eq!(backend.calls(), 0, "legacy wmctrl/xdotool must not run");
+        assert_eq!(
+            adapter.window_app("Firefox").await,
+            None,
+            "scope lookup must not guess from legacy windows"
+        );
+    }
+
+    #[tokio::test]
+    async fn unavailable_native_backend_refuses_tree_geometry_and_title_wait_without_legacy() {
+        let (adapter, backend) = unavailable_adapter();
+        let error = adapter
+            .read_ui_tree(Some("Firefox"))
+            .await
+            .expect_err("native AT-SPI must not fall back to legacy pyatspi");
+        let message = error.to_string();
+        assert!(
+            message.contains("provider_unavailable")
+                && message.contains("no X server connection in unit test"),
+            "unexpected tree error: {message}"
+        );
+        assert!(
+            adapter
+                .display_geometry()
+                .await
+                .expect("geometry call")
+                .is_empty(),
+            "unknown geometry must stay empty rather than legacy display detection"
+        );
+        assert!(
+            !WaitHost::window_title_matches(&adapter, "Firefox").await,
+            "title wait must report no match from native observation only"
+        );
+        let cleanup_error = adapter
+            .cleanup_input()
+            .await
+            .expect_err("cleanup cannot verify held input without the native backend")
+            .to_string();
+        assert!(
+            cleanup_error.contains("provider_unavailable")
+                && cleanup_error.contains("no X server connection in unit test"),
+            "unexpected cleanup error: {cleanup_error}"
+        );
+        assert_eq!(backend.calls(), 0, "legacy tools must not run");
     }
 }
