@@ -34,6 +34,17 @@ if no section matches, the release falls back to auto-generated notes.
   to `NSWorkspace`; JXA invocations pass `osascript -l JavaScript`; generated
   click scripts post the real CoreGraphics event constants instead of `$.$`.
 
+### Fixed
+
+- **Windows UIA live paths:** the out-of-process UIA worker resolves
+  root-prefixed look paths (`[0, 0]` = first child of the window root) and
+  keeps runtime look generation aligned with the worker generation after an
+  accepted action (instead of chasing an ever-advancing generation).
+- **Linux AT-SPI live tree/targeting:** only `password text` roles or an
+  explicit `PROTECTED` state mark a control sensitive — AT-SPI `SENSITIVE`
+  means enabled and previously pruned normal containers — and the X11/Wayland
+  adapters expose `resolve_target` through `ComputerAdapter`.
+
 ## [0.4.0] - 2026-12-20
 
 ### Added

@@ -151,6 +151,10 @@ async fn live_windows_fixture_actions_uia_and_worker_restart() {
     wait_state(&state_path, "press count=1", Duration::from_secs(3));
     println!("[LIVE WIN] native UIA Press ok");
 
+    // The accepted action advances the UIA look generation/tokens; re-read a
+    // fresh tree so the protected-control assertion exercises the provider's
+    // sensitive-target refusal rather than a stale-token refusal.
+    let roots = wait_tree(&adapter, "Press Me", &state_path).await;
     let password = find_protected(&roots).expect("protected password field in UIA tree");
     let password_target = adapter
         .resolve_target(&ClickTarget::ElementId(password.id.clone()))
