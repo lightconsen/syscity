@@ -43,6 +43,9 @@ config.yaml
 config.json
 !config.example.yaml
 
+# Built Windows UIA worker staged for Tauri externalBin packaging.
+/desktop/binaries/
+
 # Desktop updater signing keys (minisign). The private key MUST stay local;
 # only its base64 value goes into tauri.conf.json + the GitHub secret.
 syscity.key

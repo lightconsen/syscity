@@ -368,6 +368,70 @@ jobs:
             exit 1
           }
 
+      # The Windows adapter defaults to the out-of-process UIA COM worker.
+      # Build it and stage it as a Tauri sidecar so the MSI/NSIS installers
+      # place `syscity-uia-worker.exe` beside `syscity-desktop.exe`; Tauri
+      # loads `desktop/tauri.windows.conf.json` on Windows for externalBin.
+      - name: Build Windows UIA worker
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $target = "${{ matrix.target }}"
+          cargo build --release --target $target -p syscity-computer --bin syscity-uia-worker
+          if ($LASTEXITCODE -ne 0) {
+            Write-Error "Failed to build syscity-uia-worker"
+            exit 1
+          }
+          New-Item -ItemType Directory -Force -Path desktop\binaries | Out-Null
+          $source = Join-Path "target\$target\release" "syscity-uia-worker.exe"
+          $dest = Join-Path "desktop\binaries" "syscity-uia-worker-$target.exe"
+          if (-not (Test-Path $source)) {
+            Write-Error "Expected worker binary at $source"
+            exit 1
+          }
+          Copy-Item -Path $source -Destination $dest -Force
+          if (-not (Test-Path $dest)) {
+            Write-Error "Failed to stage worker sidecar at $dest"
+            exit 1
+          }
+          Get-Item $dest | Select-Object FullName, Length
+
+      # Windows Authenticode signing through Azure Artifact Signing. Log in
+      # before building so the staged UIA worker can be signed before Tauri
+      # packages it into the installers; the installers themselves are signed
+      # again after the build with the same OIDC session.
+      - name: Azure login (Windows Artifact Signing)
+        if: runner.os == 'Windows'
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Sign Windows UIA worker with Azure Artifact Signing
+        if: runner.os == 'Windows'
+        uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
+        with:
+          endpoint: ${{ vars.AZURE_ARTIFACT_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_ARTIFACT_SIGNING_ACCOUNT_NAME }}
+          certificate-profile-name: ${{ vars.AZURE_ARTIFACT_SIGNING_CERTIFICATE_PROFILE_NAME }}
+          files-folder: ${{ github.workspace }}\desktop\binaries
+          files-folder-filter: exe
+          files-folder-recurse: true
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+          exclude-environment-credential: true
+          exclude-workload-identity-credential: true
+          exclude-managed-identity-credential: true
+          exclude-shared-token-cache-credential: true
+          exclude-visual-studio-credential: true
+          exclude-visual-studio-code-credential: true
+          exclude-azure-cli-credential: false
+          exclude-azure-powershell-credential: true
+          exclude-azure-developer-cli-credential: true
+          exclude-interactive-browser-credential: true
+
       - name: Build Tauri App
         working-directory: desktop
         run: cargo tauri build --target ${{ matrix.target }}
@@ -389,17 +453,6 @@ jobs:
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
           APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
           APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
-
-      # Windows Authenticode signing through Azure Artifact Signing. The action
-      # runs only on Windows and signs the release installers produced by Tauri
-      # (MSI + NSIS EXE) using OIDC federated credentials from azure/login.
-      - name: Azure login (Windows Artifact Signing)
-        if: runner.os == 'Windows'
-        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
-        with:
-          client-id: ${{ secrets.AZURE_CLIENT_ID }}
-          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
-          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
 
       - name: Sign Windows installers with Azure Artifact Signing
         if: runner.os == 'Windows'
@@ -457,6 +510,20 @@ jobs:
               exit 1
             }
             Write-Host "Verified Authenticode signature: $($file.Name)"
+          }
+          $stagedWorker = Join-Path $env:GITHUB_WORKSPACE "desktop\binaries\syscity-uia-worker-x86_64-pc-windows-msvc.exe"
+          $copiedWorker = Join-Path $env:GITHUB_WORKSPACE "target\${{ matrix.target }}\release\syscity-uia-worker.exe"
+          foreach ($worker in @($stagedWorker, $copiedWorker)) {
+            if (-not (Test-Path $worker)) {
+              Write-Error "Expected signed UIA worker at $worker"
+              exit 1
+            }
+            & $signtool.FullName verify /pa /v $worker
+            if ($LASTEXITCODE -ne 0) {
+              Write-Error "Windows UIA worker signature verification failed for $worker"
+              exit 1
+            }
+            Write-Host "Verified Authenticode signature: $worker"
           }
 
       # Authenticode signing rewrites the installer bytes, so the minisign

@@ -11,6 +11,24 @@ if no section matches, the release falls back to auto-generated notes.
 
 ## [Unreleased]
 
+### Added
+
+- **Linux headless Xvfb settings are applied:** `[computer.headless]`
+  display/width/height/depth (and `--headless-display`) flow through
+  `AdapterOptions` into `HeadlessComputerAdapter::with_xvfb_options`; Xvfb
+  receives the configured `-screen` geometry and the display number is exact
+  (a busy display fails instead of silently moving). Both validators now
+  require `:<number>` and depth 24 or 32.
+- **Windows release bundles the UIA worker:** release builds compile,
+  Authenticode-sign and package `syscity-uia-worker.exe` as a Tauri sidecar
+  beside `syscity-desktop.exe` (`desktop/tauri.windows.conf.json`), and verify
+  its signature alongside the installers.
+- **Live qualification gates:** CI runs Linux Xvfb/AT-SPI live tests with
+  `SYSCITY_REQUIRE_LIVE_X11=1` / `SYSCITY_REQUIRE_LIVE_ATSPI=1`, and Windows
+  runs the desktop qualification probe with
+  `SYSCITY_REQUIRE_LIVE_WINDOWS=1`; missing prerequisites fail instead of
+  green-skipping in those jobs.
+
 ## [0.4.0] - 2026-12-20
 
 ### Added

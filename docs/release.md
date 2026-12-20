@@ -131,16 +131,24 @@ SHA in `.github/workflows/release.yml`).
 
 The `build-desktop` Windows job:
 
-1. Builds the Tauri app and installers.
+1. Builds `syscity-uia-worker` and stages it as
+   `desktop/binaries/syscity-uia-worker-x86_64-pc-windows-msvc.exe` for the
+   Tauri `externalBin` sidecar declared in `desktop/tauri.windows.conf.json`.
 2. Logs in to Azure with OIDC (`azure/login`, pinned SHA) using
    `secrets.AZURE_CLIENT_ID` / `AZURE_TENANT_ID` / `AZURE_SUBSCRIPTION_ID`.
-3. Signs all `.exe`/`.msi` files under the release `bundle/` folder with
-   `azure/artifact-signing-action`, SHA-256 digest, and the timestamp endpoint
-   `http://timestamp.acs.microsoft.com`. Ambient credentials are excluded so
-   only the `azure/login` CLI session is used.
-4. Verifies every signature with Windows SDK `signtool verify /pa /v`; a
-   missing or invalid signature fails the release.
-5. Re-generates the Tauri minisign updater `.sig` files that Tauri created
+3. Signs the staged worker with `azure/artifact-signing-action` before Tauri
+   packages it, so the copy installed beside `syscity-desktop.exe` is
+   Authenticode-signed.
+4. Builds the Tauri app and installers (the worker sidecar is copied next to
+   `syscity-desktop.exe` inside both MSI and NSIS installers).
+5. Signs all installer `.exe`/`.msi` files under the release `bundle/` folder
+   with `azure/artifact-signing-action`, SHA-256 digest, and the timestamp
+   endpoint `http://timestamp.acs.microsoft.com`. Ambient credentials are
+   excluded so only the `azure/login` CLI session is used.
+6. Verifies every signature — both installer signatures and the staged/copied
+   worker — with Windows SDK `signtool verify /pa /v`; a missing or invalid
+   signature fails the release.
+7. Re-generates the Tauri minisign updater `.sig` files that Tauri created
    (the NSIS `.exe`, plus MSI if present) after Authenticode signing, because
    Authenticode rewrites the installer bytes. The release workflow publishes
    those updated `.sig` files so auto-update keeps working.
@@ -155,8 +163,9 @@ Authenticode signing (the Azure Portal will show the profile's certificate
 type and status).
 
 Limitation: the signed files are the **release installers** (`.msi` and NSIS
-`.exe`) published on GitHub Releases. The inner `syscity-desktop.exe` copied
-into the install folder is not separately signed by this post-build step.
+`.exe`) published on GitHub Releases and the bundled `syscity-uia-worker.exe`
+sidecar. The inner `syscity-desktop.exe` copied into the install folder is not
+separately signed by this post-build step.
 
 ## macOS signing
 

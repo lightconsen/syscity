@@ -2478,16 +2478,22 @@ impl GatewayConfig {
                     "Headless display must not be empty (for example \":99\")".to_string(),
                 );
             }
+            if syscity_computer::headless::parse_display_number(&headless.display).is_none() {
+                return invalid(
+                    "computer.headless.display",
+                    "Headless display must be :<display number> (for example \":99\")".to_string(),
+                );
+            }
             if headless.width == 0 || headless.height == 0 {
                 return invalid(
                     "computer.headless.width",
                     "Headless display width and height must be greater than 0".to_string(),
                 );
             }
-            if headless.depth == 0 || headless.depth > 32 {
+            if !syscity_computer::headless::SUPPORTED_XVFB_DEPTHS.contains(&headless.depth) {
                 return invalid(
                     "computer.headless.depth",
-                    "Headless display depth must be between 1 and 32".to_string(),
+                    "Headless display depth must be 24 or 32".to_string(),
                 );
             }
         }
@@ -3068,6 +3074,9 @@ max_file_bytes = 4096
         config.computer.headless.display = "   ".to_string();
         let err = config.validate().expect_err("empty headless display");
         assert!(err.to_string().contains("computer.headless.display"), "{err}");
+        config.computer.headless.display = "99".to_string();
+        let err = config.validate().expect_err("malformed headless display");
+        assert!(err.to_string().contains("computer.headless.display"), "{err}");
         config.computer.headless.display = ":99".to_string();
 
         config.computer.headless.width = 0;
@@ -3080,11 +3089,15 @@ max_file_bytes = 4096
         assert!(err.to_string().contains("computer.headless.width"), "{err}");
         config.computer.headless.height = 1080;
 
-        for depth in [0u8, 33] {
+        for depth in [0u8, 16, 33] {
             config.computer.headless.depth = depth;
             let err = config.validate().expect_err("invalid depth");
             assert!(err.to_string().contains("computer.headless.depth"), "{err}");
         }
+        config.computer.headless.depth = 32;
+        config
+            .validate()
+            .expect("32-bit headless depth is supported");
     }
 
     /// Regression: the auto-generated default config written by the desktop

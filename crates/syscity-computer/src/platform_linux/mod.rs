@@ -2418,8 +2418,19 @@ impl crate::platform_common::WaitHost for WaylandComputerAdapter {
     }
 }
 
-/// Create the appropriate Linux adapter.
+/// Create the appropriate Linux adapter with default headless options.
 pub async fn create(backend: Arc<dyn PlatformBackend>) -> Result<Box<dyn ComputerAdapter>> {
+    create_with_options(backend, crate::headless::HeadlessOptions::default()).await
+}
+
+/// Create the appropriate Linux adapter.
+///
+/// When no display server is present, `headless` is passed to the private
+/// Xvfb display instead of using hard-coded geometry.
+pub async fn create_with_options(
+    backend: Arc<dyn PlatformBackend>,
+    headless: crate::headless::HeadlessOptions,
+) -> Result<Box<dyn ComputerAdapter>> {
     if crate::has_wayland() {
         Ok(Box::new(WaylandComputerAdapter::new(backend)))
     } else if crate::has_x11() {
@@ -2428,7 +2439,7 @@ pub async fn create(backend: Arc<dyn PlatformBackend>) -> Result<Box<dyn Compute
         // No display server: actually start an Xvfb virtual display. The
         // bare constructor has `virtual_display: None`, which made every GUI
         // action fail with NoDisplay while the Xvfb implementation sat unused.
-        Ok(Box::new(super::HeadlessComputerAdapter::with_xvfb().await))
+        Ok(Box::new(super::HeadlessComputerAdapter::with_xvfb_options(headless).await))
     }
 }
 

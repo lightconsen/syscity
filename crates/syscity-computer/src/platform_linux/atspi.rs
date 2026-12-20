@@ -812,7 +812,12 @@ impl AtspiService {
                 return self.unready_readiness(error.to_string());
             }
         }
-        evaluate_readiness(self.client.env(), self.client.hello())
+        let mut readiness = evaluate_readiness(self.client.env(), self.client.hello());
+        if self.client.is_ready() {
+            readiness.generation = self.client.generation();
+            readiness.worker_slot = self.client.worker_slot();
+        }
+        readiness
     }
 
     pub fn is_ready(&self) -> bool {
@@ -2580,6 +2585,21 @@ mod tests {
             .read_tree(&RootSelector::by_pid(1), &TreeLimits::default())
             .unwrap_err();
         assert!(matches!(err, AtspiError::NotReady(_) | AtspiError::Worker(_)));
+    }
+
+    #[test]
+    fn readiness_reports_live_generation_and_worker_slot() {
+        let fake = FakeWorkerTransport::new(|req| Ok(hello_ok(req.id)));
+        let mut service = AtspiService::with_transport(Box::new(fake), ready_env());
+        let started = service.start();
+        assert!(started.ready);
+        assert!(started.generation > 0);
+        assert!(started.worker_slot > 0);
+        let ready = service.readiness();
+        assert!(ready.ready);
+        assert_eq!(ready.generation, service.generation());
+        assert_eq!(ready.worker_slot, service.worker_slot());
+        assert_eq!(ready.registry_children, Some(2));
     }
 
     #[test]
