@@ -1469,7 +1469,9 @@ fn uia_error_recovery(error: &UiaError) -> &'static str {
 #[cfg(target_os = "windows")]
 mod windows_probe {
     use super::*;
-    use crate::platform_windows::uia_worker::WorkerTransport;
+    use crate::platform_windows::uia_worker::{
+        resolve_worker_program, ProcessUiaTransport, WorkerTransport, DEFAULT_WORKER_TIMEOUT_MS,
+    };
     use crate::platform_windows::win32;
     use std::sync::OnceLock;
 
@@ -1552,8 +1554,42 @@ mod windows_probe {
                 ]))
                 .map_err(|e| format!("failed to build display placeholder: {}", e.detail()))?;
             let initial = desktop_probe.desktop.unwrap_or(placeholder);
-            let transport = win32::com_uia_transport();
-            let worker = Arc::new(WorkerClient::new(transport.clone() as Arc<dyn WorkerTransport>));
+            let transport: Arc<dyn WorkerTransport> = if switches.uia_inprocess_fallback {
+                tracing::warn!(
+                    "[computer] SYSCITY_WINDOWS_UIA_INPROCESS is enabled: using the limited \
+                     in-process MTA UIA worker fallback instead of syscity-uia-worker"
+                );
+                win32::com_uia_transport()
+            } else {
+                let current_exe = match std::env::current_exe() {
+                    Ok(path) => Some(path),
+                    Err(error) => {
+                        tracing::warn!(
+                            "[computer] could not resolve the current executable for UIA worker \
+                             discovery: {error}"
+                        );
+                        None
+                    }
+                };
+                let program = resolve_worker_program(
+                    switches.uia_worker_program.as_deref(),
+                    current_exe.as_deref(),
+                );
+                if program.exists() {
+                    tracing::info!(
+                        "[computer] using out-of-process UIA worker {}",
+                        program.display()
+                    );
+                } else {
+                    tracing::warn!(
+                        "[computer] UIA worker executable {} was not found; native UIA calls \
+                         will report unavailable until the worker binary is present",
+                        program.display()
+                    );
+                }
+                Arc::new(ProcessUiaTransport::with_command(program, DEFAULT_WORKER_TIMEOUT_MS))
+            };
+            let worker = Arc::new(WorkerClient::new(transport));
             let uia_backend = worker.clone() as Arc<dyn UiaBackend>;
             Ok(Self::new(
                 switches,

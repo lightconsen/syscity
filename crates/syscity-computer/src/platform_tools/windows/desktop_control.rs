@@ -1,6 +1,7 @@
 //! Windows desktop control tool: native SendInput for pointer and keyboard
-//! actions by default; legacy PowerShell + .NET SendKeys / `mouse_event` only
-//! behind the explicit rollback switch.
+//! actions and native Win32 for window inspection/management by default;
+//! legacy PowerShell + .NET SendKeys / `mouse_event` / `Get-Process` paths
+//! only behind the explicit rollback switches.
 
 use async_trait::async_trait;
 use serde_json::Value;
@@ -39,12 +40,58 @@ struct NativeInputPlan {
     detail: Value,
 }
 
+/// A validated native window-management command.
+///
+/// Planning is pure and host-tested: missing arguments preserve the exact
+/// legacy messages, and out-of-range coordinates/dimensions fail before any
+/// Win32 call.
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum NativeWindowCommand {
+    Inspect,
+    List,
+    Activate(String),
+    Close(String),
+    Geometry(String),
+    Move {
+        name: String,
+        x: i32,
+        y: i32,
+    },
+    Resize {
+        name: String,
+        width: i32,
+        height: i32,
+    },
+    Minimize(String),
+    Maximize(String),
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl NativeWindowCommand {
+    fn failure_prefix(&self) -> &'static str {
+        match self {
+            Self::Inspect => "Inspect failed",
+            Self::List => "List windows failed",
+            Self::Activate(_) => "Activate failed",
+            Self::Close(_) => "Close failed",
+            Self::Geometry(_) => "Get geometry failed",
+            Self::Move { .. } => "Move window failed",
+            Self::Resize { .. } => "Resize window failed",
+            Self::Minimize(_) => "Minimize failed",
+            Self::Maximize(_) => "Maximize failed",
+        }
+    }
+}
+
 /// Desktop control tool for Windows.
 ///
 /// Pointer and keyboard actions (`click`, `double_click`, `move`, `scroll`,
 /// `drag`, `type`, `key`) go through the native `SendInput` runtime, with
-/// held-input cleanup and preflight. Window management still uses PowerShell
-/// list/activate/geometry/state calls until the window-management phase.
+/// held-input cleanup and preflight. Window management (`inspect`,
+/// `list_windows`, activate/close/geometry/move/resize/minimize/maximize)
+/// goes through native Win32 with window-identity checks; the legacy
+/// PowerShell paths remain behind `SYSCITY_WINDOWS_NATIVE_WINDOW_MGMT=0`.
 #[derive(Debug)]
 pub struct DesktopControlTool;
 
@@ -583,6 +630,160 @@ try {{
         }
     }
 
+    /// Turn a legacy window-management tool call into a native command.
+    ///
+    /// Returns `None` for input actions (handled by `try_native_input`) and
+    /// unknown actions (left to the legacy match, whose unknown-action error
+    /// stays unchanged). `Err` is the exact tool error text for a missing or
+    /// out-of-range argument.
+    #[cfg(any(target_os = "windows", test))]
+    fn plan_native_window_command(
+        action: &str,
+        args: &Value,
+    ) -> Option<std::result::Result<NativeWindowCommand, String>> {
+        let name = || args.get("name").and_then(Value::as_str).map(str::to_string);
+        match action {
+            "inspect" => Some(Ok(NativeWindowCommand::Inspect)),
+            "list_windows" => Some(Ok(NativeWindowCommand::List)),
+            "activate_window" => Some(match name() {
+                Some(name) => Ok(NativeWindowCommand::Activate(name)),
+                None => Err("Provide 'name' to activate a window".to_string()),
+            }),
+            "close_window" => Some(match name() {
+                Some(name) => Ok(NativeWindowCommand::Close(name)),
+                None => Err("Provide 'name' to close a window".to_string()),
+            }),
+            "get_window_geometry" => Some(match name() {
+                Some(name) => Ok(NativeWindowCommand::Geometry(name)),
+                None => Err("Provide 'name' for get_window_geometry".to_string()),
+            }),
+            "move_window" => {
+                let x = args.get("x").and_then(Value::as_i64);
+                let y = args.get("y").and_then(Value::as_i64);
+                Some(match (name(), x, y) {
+                    (Some(name), Some(x), Some(y)) => match (i32::try_from(x), i32::try_from(y)) {
+                        (Ok(x), Ok(y)) => Ok(NativeWindowCommand::Move { name, x, y }),
+                        _ => Err(format!(
+                            "Move window failed: coordinates {x} and {y} are outside the \
+                             32-bit signed range"
+                        )),
+                    },
+                    _ => Err("Provide 'name', 'x', 'y' for move_window".to_string()),
+                })
+            }
+            "resize_window" => {
+                let width = args.get("width").and_then(Value::as_u64);
+                let height = args.get("height").and_then(Value::as_u64);
+                Some(match (name(), width, height) {
+                    (Some(name), Some(width), Some(height)) => {
+                        match (i32::try_from(width), i32::try_from(height)) {
+                            (Ok(width), Ok(height)) => {
+                                Ok(NativeWindowCommand::Resize { name, width, height })
+                            }
+                            _ => Err(format!(
+                                "Resize window failed: dimensions {width}x{height} are outside \
+                                 the 32-bit signed range"
+                            )),
+                        }
+                    }
+                    _ => Err("Provide 'name', 'width', 'height' for resize_window".to_string()),
+                })
+            }
+            "minimize_window" => Some(match name() {
+                Some(name) => Ok(NativeWindowCommand::Minimize(name)),
+                None => Err("Provide 'name' for minimize_window".to_string()),
+            }),
+            "maximize_window" => Some(match name() {
+                Some(name) => Ok(NativeWindowCommand::Maximize(name)),
+                None => Err("Provide 'name' for maximize_window".to_string()),
+            }),
+            _ => None,
+        }
+    }
+
+    /// Route window management through native Win32 unless the operator rolled
+    /// back with `SYSCITY_WINDOWS_NATIVE_WINDOW_MGMT=0`.
+    #[cfg(target_os = "windows")]
+    async fn try_native_window_action(action: &str, args: &Value) -> Option<ToolExecutionResult> {
+        let switches = crate::platform_windows::env::WindowsNativeSwitches::from_env();
+        if !switches.native_window_management {
+            return None;
+        }
+        let planned = Self::plan_native_window_command(action, args)?;
+        match planned {
+            Err(message) => Some(ToolExecutionResult::error(message)),
+            Ok(command) => {
+                let prefix = command.failure_prefix();
+                match tokio::task::spawn_blocking(move || {
+                    Self::execute_native_window_command(command)
+                })
+                .await
+                {
+                    Ok(result) => Some(result),
+                    Err(error) => Some(ToolExecutionResult::error(format!(
+                        "{prefix}: native window action task failed: {error}"
+                    ))),
+                }
+            }
+        }
+    }
+
+    /// Execute one validated native window command on a blocking thread.
+    #[cfg(target_os = "windows")]
+    fn execute_native_window_command(command: NativeWindowCommand) -> ToolExecutionResult {
+        use crate::platform_windows::win32;
+        match command {
+            NativeWindowCommand::Inspect => {
+                let raw = win32::inspect_foreground_window();
+                ToolExecutionResult::success(raw.clone())
+                    .with_data(serde_json::json!({ "raw": raw }))
+            }
+            NativeWindowCommand::List => match win32::list_native_windows() {
+                Ok(lines) => {
+                    let windows = parse_list_windows(&lines);
+                    ToolExecutionResult::success(format!("Windows:\n{lines}"))
+                        .with_data(serde_json::json!({ "windows": windows }))
+                }
+                Err(detail) => ToolExecutionResult::error(format!("List windows failed: {detail}")),
+            },
+            NativeWindowCommand::Activate(name) => match win32::activate_window(&name) {
+                Ok(title) => ToolExecutionResult::success(format!("Activated: {title}")),
+                Err(detail) => ToolExecutionResult::error(format!("Activate failed: {detail}")),
+            },
+            NativeWindowCommand::Close(name) => match win32::close_window(&name) {
+                Ok(title) => ToolExecutionResult::success(format!("Closed: {title}")),
+                Err(detail) => ToolExecutionResult::error(format!("Close failed: {detail}")),
+            },
+            NativeWindowCommand::Geometry(name) => match win32::get_window_geometry(&name) {
+                Ok(rect) => ToolExecutionResult::success(format!(
+                    "{},{},{},{}",
+                    rect.x, rect.y, rect.width, rect.height
+                )),
+                Err(detail) => ToolExecutionResult::error(format!("Get geometry failed: {detail}")),
+            },
+            NativeWindowCommand::Move { name, x, y } => match win32::move_window(&name, x, y) {
+                Ok(title) => ToolExecutionResult::success(format!("Moved: {title}")),
+                Err(detail) => ToolExecutionResult::error(format!("Move window failed: {detail}")),
+            },
+            NativeWindowCommand::Resize { name, width, height } => {
+                match win32::resize_window(&name, width, height) {
+                    Ok(title) => ToolExecutionResult::success(format!("Resized: {title}")),
+                    Err(detail) => {
+                        ToolExecutionResult::error(format!("Resize window failed: {detail}"))
+                    }
+                }
+            }
+            NativeWindowCommand::Minimize(name) => match win32::minimize_window(&name) {
+                Ok(title) => ToolExecutionResult::success(format!("Minimized: {title}")),
+                Err(detail) => ToolExecutionResult::error(format!("Minimize failed: {detail}")),
+            },
+            NativeWindowCommand::Maximize(name) => match win32::maximize_window(&name) {
+                Ok(title) => ToolExecutionResult::success(format!("Maximized: {title}")),
+                Err(detail) => ToolExecutionResult::error(format!("Maximize failed: {detail}")),
+            },
+        }
+    }
+
     async fn run_ps(script: &str) -> crate::Result<(bool, String, String)> {
         let output = timeout(
             Duration::from_secs(15),
@@ -617,11 +818,11 @@ impl Tool for DesktopControlTool {
 
     fn description(&self) -> &str {
         "Control the Windows desktop. Pointer and keyboard actions use native SendInput with \
-         preflight and held-input cleanup by default; `SYSCITY_WINDOWS_NATIVE_INPUT=0` selects \
-         the legacy PowerShell + .NET SendKeys/mouse_event path. Window inspection, activation \
-         and geometry/state actions still use PowerShell in this phase. Input goes to the live \
-         session: it moves the real pointer and types into whatever holds focus, so on a desktop \
-         someone is using, say what you intend and ask before acting."
+         preflight and held-input cleanup, and window inspection/management actions use native \
+         Win32 by default; `SYSCITY_WINDOWS_NATIVE_INPUT=0` or \
+         `SYSCITY_WINDOWS_NATIVE_WINDOW_MGMT=0` selects the legacy PowerShell paths. Input \
+         goes to the live session: it moves the real pointer and types into whatever holds \
+         focus, so on a desktop someone is using, say what you intend and ask before acting."
     }
 
     fn capabilities(&self) -> crate::platform_tools::ToolCapabilities {
@@ -715,6 +916,11 @@ impl Tool for DesktopControlTool {
 
         #[cfg(target_os = "windows")]
         if let Some(result) = Self::try_native_input(action, &args) {
+            return Ok(result);
+        }
+
+        #[cfg(target_os = "windows")]
+        if let Some(result) = Self::try_native_window_action(action, &args).await {
             return Ok(result);
         }
 
@@ -1306,6 +1512,184 @@ mod tests {
     fn test_desktop_control_tool_creation() {
         let tool = DesktopControlTool::new();
         assert_eq!(tool.name(), "windows_desktop_control");
+    }
+
+    #[test]
+    fn native_window_plan_preserves_missing_argument_messages() {
+        for (action, args, expected) in [
+            ("activate_window", serde_json::json!({}), "Provide 'name' to activate a window"),
+            ("close_window", serde_json::json!({}), "Provide 'name' to close a window"),
+            (
+                "get_window_geometry",
+                serde_json::json!({}),
+                "Provide 'name' for get_window_geometry",
+            ),
+            (
+                "move_window",
+                serde_json::json!({ "name": "Notes", "x": 1 }),
+                "Provide 'name', 'x', 'y' for move_window",
+            ),
+            (
+                "resize_window",
+                serde_json::json!({ "name": "Notes", "width": 10 }),
+                "Provide 'name', 'width', 'height' for resize_window",
+            ),
+            (
+                "resize_window",
+                serde_json::json!({ "name": "Notes", "width": -1, "height": 10 }),
+                "Provide 'name', 'width', 'height' for resize_window",
+            ),
+            ("minimize_window", serde_json::json!({}), "Provide 'name' for minimize_window"),
+            ("maximize_window", serde_json::json!({}), "Provide 'name' for maximize_window"),
+        ] {
+            match DesktopControlTool::plan_native_window_command(action, &args) {
+                Some(Err(message)) => assert_eq!(message, expected, "{action}"),
+                other => panic!("{action} produced {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn native_window_plan_builds_commands_and_validates_ranges() {
+        use NativeWindowCommand as Cmd;
+        let plan = |action: &str, args: Value| {
+            DesktopControlTool::plan_native_window_command(action, &args)
+        };
+
+        assert_eq!(plan("inspect", serde_json::json!({})), Some(Ok(Cmd::Inspect)));
+        assert_eq!(plan("list_windows", serde_json::json!({})), Some(Ok(Cmd::List)));
+        assert_eq!(
+            plan("activate_window", serde_json::json!({ "name": "Notes" })),
+            Some(Ok(Cmd::Activate("Notes".to_string())))
+        );
+        assert_eq!(
+            plan("close_window", serde_json::json!({ "name": "Notes" })),
+            Some(Ok(Cmd::Close("Notes".to_string())))
+        );
+        assert_eq!(
+            plan("get_window_geometry", serde_json::json!({ "name": "Notes" })),
+            Some(Ok(Cmd::Geometry("Notes".to_string())))
+        );
+        assert_eq!(
+            plan("move_window", serde_json::json!({ "name": "Notes", "x": -100, "y": 40 })),
+            Some(Ok(Cmd::Move {
+                name: "Notes".to_string(),
+                x: -100,
+                y: 40
+            }))
+        );
+        assert_eq!(
+            plan(
+                "resize_window",
+                serde_json::json!({ "name": "Notes", "width": 800, "height": 600 })
+            ),
+            Some(Ok(Cmd::Resize {
+                name: "Notes".to_string(),
+                width: 800,
+                height: 600
+            }))
+        );
+        assert_eq!(
+            plan("minimize_window", serde_json::json!({ "name": "Notes" })),
+            Some(Ok(Cmd::Minimize("Notes".to_string())))
+        );
+        assert_eq!(
+            plan("maximize_window", serde_json::json!({ "name": "Notes" })),
+            Some(Ok(Cmd::Maximize("Notes".to_string())))
+        );
+
+        assert_eq!(
+            plan(
+                "move_window",
+                serde_json::json!({ "name": "Notes", "x": 2_147_483_648i64, "y": 0 })
+            ),
+            Some(Err("Move window failed: coordinates 2147483648 and 0 are outside the 32-bit \
+                 signed range"
+                .to_string()))
+        );
+        assert_eq!(
+            plan(
+                "resize_window",
+                serde_json::json!({ "name": "Notes", "width": 2_147_483_648u64, "height": 5 })
+            ),
+            Some(Err(
+                "Resize window failed: dimensions 2147483648x5 are outside the 32-bit signed \
+                 range"
+                    .to_string()
+            ))
+        );
+
+        // Input and unknown actions stay on their existing paths.
+        assert_eq!(plan("click", serde_json::json!({})), None);
+        assert_eq!(plan("not_an_action", serde_json::json!({})), None);
+    }
+
+    #[test]
+    fn native_window_failure_prefixes_match_legacy_messages() {
+        for (command, prefix) in [
+            (NativeWindowCommand::Inspect, "Inspect failed"),
+            (NativeWindowCommand::List, "List windows failed"),
+            (NativeWindowCommand::Activate("x".to_string()), "Activate failed"),
+            (NativeWindowCommand::Close("x".to_string()), "Close failed"),
+            (NativeWindowCommand::Geometry("x".to_string()), "Get geometry failed"),
+            (
+                NativeWindowCommand::Move {
+                    name: "x".to_string(),
+                    x: 0,
+                    y: 0,
+                },
+                "Move window failed",
+            ),
+            (
+                NativeWindowCommand::Resize {
+                    name: "x".to_string(),
+                    width: 1,
+                    height: 1,
+                },
+                "Resize window failed",
+            ),
+            (NativeWindowCommand::Minimize("x".to_string()), "Minimize failed"),
+            (NativeWindowCommand::Maximize("x".to_string()), "Maximize failed"),
+        ] {
+            assert_eq!(command.failure_prefix(), prefix);
+        }
+    }
+
+    #[test]
+    fn native_window_list_lines_parse_into_typed_records() {
+        use crate::platform_windows::win32_text::{format_window_list, WindowListRecord};
+        let lines = format_window_list(&[
+            WindowListRecord {
+                hwnd: 12345,
+                title: "Notes | Shopping".to_string(),
+                pid: 4242,
+                bounds: crate::Rect::new(10, 20, 800, 600),
+                focused: false,
+                minimized: true,
+                maximized: false,
+            },
+            WindowListRecord {
+                hwnd: 67890,
+                title: "Calculator".to_string(),
+                pid: 7,
+                bounds: crate::Rect::new(0, 0, 400, 300),
+                focused: true,
+                minimized: false,
+                maximized: true,
+            },
+        ]);
+        let parsed = parse_list_windows(&lines);
+        assert_eq!(parsed.len(), 2, "{parsed:?}");
+        assert_eq!(parsed[0].id, "12345");
+        assert_eq!(parsed[0].title, "Notes  Shopping");
+        assert_eq!(parsed[0].pid, Some(4242));
+        assert_eq!(parsed[0].bounds, Some(crate::Rect::new(10, 20, 800, 600)));
+        assert!(parsed[0].minimized);
+        assert!(!parsed[0].focused);
+        assert_eq!(parsed[1].title, "Calculator");
+        assert!(parsed[1].focused);
+        assert!(parsed[1].maximized);
+        assert!(!parsed[1].minimized);
     }
 
     /// The drag holds the left button across a move; if anything raises in

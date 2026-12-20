@@ -17,6 +17,9 @@ pub mod uia;
 pub mod uia_worker;
 #[cfg(target_os = "windows")]
 pub mod win32;
+#[cfg(target_os = "windows")]
+pub mod win32_capture;
+pub mod win32_text;
 
 use std::sync::Arc;
 use std::time::Duration;

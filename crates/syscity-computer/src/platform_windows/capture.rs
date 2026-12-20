@@ -700,6 +700,135 @@ pub fn bgra_to_rgba(bgra: &[u8]) -> Result<Vec<u8>, CaptureError> {
     Ok(rgba)
 }
 
+/// One monitor slice needed to satisfy a capture region.
+///
+/// A region can span several displays (including negative-origin displays).
+/// Each native provider captures whole monitor surfaces and composes the
+/// requested slice; planning this in pure Rust keeps the crop/offset math
+/// independent of Win32 and testable on every host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CaptureTilePlan {
+    pub display_index: usize,
+    pub display_id: String,
+    pub display_rect: Rect,
+    /// Intersection of the display and the requested region, in desktop
+    /// coordinates.
+    pub source_rect: Rect,
+    /// Destination offset inside the requested region image.
+    pub dest_x: u32,
+    pub dest_y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Validate a capture region and split it into per-monitor tiles.
+///
+/// Fails before any provider allocates a frame when the region is empty,
+/// outside the virtual desktop, or exceeds the pixel ceiling.
+pub fn plan_capture_tiles(
+    desktop: &VirtualDesktop,
+    region: Rect,
+) -> Result<Vec<CaptureTilePlan>, CaptureError> {
+    if region.width == 0 || region.height == 0 {
+        return Err(CaptureError::InvalidDimensions);
+    }
+    let pixels = region.width as u64 * region.height as u64;
+    if pixels > MAX_CAPTURE_PIXELS {
+        return Err(CaptureError::TooLarge {
+            width: region.width,
+            height: region.height,
+        });
+    }
+    let right = region.x.checked_add(region.width as i32);
+    let bottom = region.y.checked_add(region.height as i32);
+    if !desktop.contains(region.x, region.y)
+        || !matches!((right, bottom), (Some(r), Some(b))
+            if desktop.contains(r.saturating_sub(1), b.saturating_sub(1)))
+    {
+        return Err(CaptureError::Unsupported(
+            "capture region lies outside the physical virtual desktop",
+        ));
+    }
+    let mut tiles = Vec::new();
+    for (display_index, display) in desktop.geometry.displays.iter().enumerate() {
+        let display_rect = display.rect();
+        let left = region.x.max(display_rect.x);
+        let top = region.y.max(display_rect.y);
+        let display_right = display_rect.x.saturating_add(display_rect.width as i32);
+        let display_bottom = display_rect.y.saturating_add(display_rect.height as i32);
+        let right = right.unwrap_or(i32::MAX).min(display_right);
+        let bottom = bottom.unwrap_or(i32::MAX).min(display_bottom);
+        if right <= left || bottom <= top {
+            continue;
+        }
+        let width = (right - left) as u32;
+        let height = (bottom - top) as u32;
+        tiles.push(CaptureTilePlan {
+            display_index,
+            display_id: desktop.display_id(display_index),
+            display_rect,
+            source_rect: Rect::new(left, top, width, height),
+            dest_x: (left - region.x) as u32,
+            dest_y: (top - region.y) as u32,
+            width,
+            height,
+        });
+    }
+    if tiles.is_empty() {
+        return Err(CaptureError::Unsupported(
+            "capture region does not intersect any physical display",
+        ));
+    }
+    Ok(tiles)
+}
+
+/// Compose per-monitor RGBA frames into one region frame.
+///
+/// `tiles` pairs each planned tile with its full monitor frame dimensions and
+/// tightly packed RGBA bytes. Pixels outside every display stay opaque black,
+/// matching the GDI bounding-rectangle behavior for a concave virtual desktop.
+pub fn composite_capture_tiles(
+    region: Rect,
+    tiles: &[(CaptureTilePlan, u32, u32, Vec<u8>)],
+) -> Result<Vec<u8>, CaptureError> {
+    let output_len = region.width as usize * region.height as usize * 4;
+    let mut output = vec![0u8; output_len];
+    for alpha in output.chunks_exact_mut(4) {
+        alpha[3] = 255;
+    }
+    for (tile, frame_width, frame_height, frame) in tiles {
+        let expected = *frame_width as usize * *frame_height as usize * 4;
+        if frame.len() != expected {
+            return Err(CaptureError::EncodingFailed(format!(
+                "tile frame length {} does not match {}x{} RGBA",
+                frame.len(),
+                frame_width,
+                frame_height
+            )));
+        }
+        let src_x = (tile.source_rect.x - tile.display_rect.x) as usize;
+        let src_y = (tile.source_rect.y - tile.display_rect.y) as usize;
+        let copy_w = tile.width as usize * 4;
+        if src_x + copy_w / 4 > *frame_width as usize
+            || src_y + tile.height as usize > *frame_height as usize
+            || tile.dest_x + tile.width > region.width
+            || tile.dest_y + tile.height > region.height
+        {
+            return Err(CaptureError::EncodingFailed(
+                "capture tile lies outside its monitor frame or destination".to_string(),
+            ));
+        }
+        for row in 0..tile.height as usize {
+            let src_start = ((src_y + row) * *frame_width as usize + src_x) * 4;
+            let dst_start =
+                ((tile.dest_y as usize + row) * region.width as usize + tile.dest_x as usize) * 4;
+            output[dst_start..dst_start + copy_w]
+                .copy_from_slice(&frame[src_start..src_start + copy_w]);
+        }
+    }
+    Ok(output)
+}
+
 /// The current Unix epoch in milliseconds, saturating at zero.
 pub fn now_unix_ms() -> u64 {
     std::time::SystemTime::now()
@@ -876,6 +1005,182 @@ mod tests {
             .capture(&CaptureRequest::full(), Some(CaptureBackendKind::Wgc))
             .expect_err("forced unavailable backend must fail");
         assert!(matches!(err, CaptureError::BackendUnavailable(_)), "{err:?}");
+    }
+
+    #[test]
+    fn ladder_falls_through_runtime_failures_in_priority_order() {
+        let desktop = VirtualDesktop::from_geometry(two_displays()).expect("desktop");
+        let wgc = FakeProvider::available(CaptureBackendKind::Wgc, true);
+        let dxgi = FakeProvider::available(CaptureBackendKind::Dxgi, true);
+        let gdi = FakeProvider::available(CaptureBackendKind::Gdi, false);
+        let service = CaptureService::new(vec![gdi.clone(), dxgi.clone(), wgc.clone()], desktop);
+        let result = service
+            .capture(&CaptureRequest::full(), None)
+            .expect("runtime failures fall through to gdi");
+        assert_eq!(result.metadata.backend, CaptureBackendKind::Gdi);
+        assert_eq!(wgc.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(dxgi.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(gdi.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn tile_plan_crops_single_monitor_with_offset() {
+        let desktop = VirtualDesktop::from_geometry(two_displays()).expect("desktop");
+        let region = Rect::new(100, 50, 60, 40);
+        let plans = plan_capture_tiles(&desktop, region).expect("tiles");
+        assert_eq!(plans.len(), 1);
+        let tile = &plans[0];
+        assert_eq!(tile.display_index, 1);
+        assert_eq!(tile.display_id, "main");
+        assert_eq!(tile.display_rect, Rect::new(0, 0, 2560, 1440));
+        assert_eq!(tile.source_rect, Rect::new(100, 50, 60, 40));
+        assert_eq!((tile.dest_x, tile.dest_y), (0, 0));
+        assert_eq!((tile.width, tile.height), (60, 40));
+    }
+
+    #[test]
+    fn tile_plan_splits_region_across_negative_origin_monitors() {
+        let desktop = VirtualDesktop::from_geometry(two_displays()).expect("desktop");
+        let region = Rect::new(-100, 10, 300, 100);
+        let plans = plan_capture_tiles(&desktop, region).expect("tiles");
+        assert_eq!(plans.len(), 2);
+        assert_eq!(plans[0].display_id, "left");
+        assert_eq!(plans[0].source_rect, Rect::new(-100, 10, 100, 100));
+        assert_eq!((plans[0].dest_x, plans[0].dest_y), (0, 0));
+        assert_eq!((plans[0].width, plans[0].height), (100, 100));
+        assert_eq!(plans[1].display_id, "main");
+        assert_eq!(plans[1].source_rect, Rect::new(0, 10, 200, 100));
+        assert_eq!((plans[1].dest_x, plans[1].dest_y), (100, 0));
+        assert_eq!((plans[1].width, plans[1].height), (200, 100));
+    }
+
+    #[test]
+    fn tile_plan_skips_monitors_outside_the_region() {
+        let desktop = VirtualDesktop::from_geometry(two_displays()).expect("desktop");
+        let plans = plan_capture_tiles(&desktop, Rect::new(-50, 0, 20, 20)).expect("tiles");
+        assert_eq!(plans.len(), 1);
+        assert_eq!(plans[0].display_id, "left");
+        assert_eq!(plans[0].source_rect, Rect::new(-50, 0, 20, 20));
+    }
+
+    #[test]
+    fn tile_plan_rejects_zero_oversized_and_outside_regions() {
+        let desktop = VirtualDesktop::from_geometry(two_displays()).expect("desktop");
+        assert!(matches!(
+            plan_capture_tiles(&desktop, Rect::new(0, 0, 0, 10)),
+            Err(CaptureError::InvalidDimensions)
+        ));
+        assert!(matches!(
+            plan_capture_tiles(&desktop, Rect::new(0, 0, 20_000, 6_000)),
+            Err(CaptureError::TooLarge { .. })
+        ));
+        assert!(matches!(
+            plan_capture_tiles(&desktop, Rect::new(2559, 0, 2, 10)),
+            Err(CaptureError::Unsupported(_))
+        ));
+        assert!(matches!(
+            plan_capture_tiles(&desktop, Rect::new(-2000, 0, 10, 10)),
+            Err(CaptureError::Unsupported(_))
+        ));
+    }
+
+    fn solid_frame(width: u32, height: u32, pixel: [u8; 4]) -> Vec<u8> {
+        pixel
+            .iter()
+            .copied()
+            .cycle()
+            .take(width as usize * height as usize * 4)
+            .collect()
+    }
+
+    #[test]
+    fn composite_tiles_crops_source_and_places_destinations() {
+        // Two tiny displays: left [-10, 0, 10x10], main [0, 0, 20x10].
+        let geometry = DisplayGeometry::new(vec![
+            DisplayInfo::new(-10, 0, 10, 10).named("left"),
+            DisplayInfo::new(0, 0, 20, 10).named("main"),
+        ]);
+        let desktop = VirtualDesktop::from_geometry(geometry).expect("desktop");
+        let region = Rect::new(-5, 2, 10, 4);
+        let plans = plan_capture_tiles(&desktop, region).expect("tiles");
+        assert_eq!(plans.len(), 2);
+        let left_frame = solid_frame(10, 10, [1, 2, 3, 4]);
+        let main_frame = solid_frame(20, 10, [9, 8, 7, 6]);
+        let composed = composite_capture_tiles(
+            region,
+            &[
+                (plans[0].clone(), 10, 10, left_frame),
+                (plans[1].clone(), 20, 10, main_frame),
+            ],
+        )
+        .expect("composed");
+        assert_eq!(composed.len(), 10 * 4 * 4);
+        // Columns 0..5 came from the left display's right half.
+        for column in 0..5 {
+            let offset = column * 4;
+            assert_eq!(&composed[offset..offset + 4], &[1, 2, 3, 4]);
+        }
+        // Columns 5..10 came from the main display's left edge.
+        for column in 5..10 {
+            let offset = column * 4;
+            assert_eq!(&composed[offset..offset + 4], &[9, 8, 7, 6]);
+        }
+    }
+
+    #[test]
+    fn composite_tiles_leaves_uncovered_gaps_opaque_black() {
+        // Displays touch only at a corner, so the union has a gap.
+        let geometry = DisplayGeometry::new(vec![
+            DisplayInfo::new(0, 0, 4, 4).named("top-left"),
+            DisplayInfo::new(4, 4, 4, 4).named("bottom-right"),
+        ]);
+        let desktop = VirtualDesktop::from_geometry(geometry).expect("desktop");
+        let region = Rect::new(0, 0, 8, 8);
+        let plans = plan_capture_tiles(&desktop, region).expect("tiles");
+        assert_eq!(plans.len(), 2);
+        let composed = composite_capture_tiles(
+            region,
+            &[
+                (plans[0].clone(), 4, 4, solid_frame(4, 4, [10, 20, 30, 40])),
+                (plans[1].clone(), 4, 4, solid_frame(4, 4, [50, 60, 70, 80])),
+            ],
+        )
+        .expect("composed");
+        let pixel = |x: usize, y: usize| {
+            let start = (y * 8 + x) * 4;
+            [
+                composed[start],
+                composed[start + 1],
+                composed[start + 2],
+                composed[start + 3],
+            ]
+        };
+        assert_eq!(pixel(0, 0), [10, 20, 30, 40]);
+        assert_eq!(pixel(5, 5), [50, 60, 70, 80]);
+        // A coordinate covered by neither display stays opaque black.
+        assert_eq!(pixel(6, 1), [0, 0, 0, 255]);
+        assert_eq!(pixel(1, 6), [0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn composite_tiles_rejects_mismatched_frame_and_out_of_bounds_tiles() {
+        let geometry = DisplayGeometry::new(vec![DisplayInfo::new(0, 0, 10, 10).named("main")]);
+        let desktop = VirtualDesktop::from_geometry(geometry).expect("desktop");
+        let region = Rect::new(2, 2, 4, 4);
+        let plans = plan_capture_tiles(&desktop, region).expect("tiles");
+        assert!(matches!(
+            composite_capture_tiles(region, &[(plans[0].clone(), 10, 10, vec![0; 4])]),
+            Err(CaptureError::EncodingFailed(_))
+        ));
+        let mut shifted = plans[0].clone();
+        shifted.dest_x = 3;
+        assert!(matches!(
+            composite_capture_tiles(
+                region,
+                &[(shifted, 10, 10, solid_frame(10, 10, [1, 2, 3, 4]))]
+            ),
+            Err(CaptureError::EncodingFailed(_))
+        ));
     }
 
     #[test]

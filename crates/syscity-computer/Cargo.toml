@@ -8,6 +8,10 @@ description = "Driver-layer computer-use types, adapter trait, session primitive
 license = "Apache-2.0"
 repository = "https://github.com/lightconsen/syscity.git"
 
+[[bin]]
+name = "syscity-uia-worker"
+path = "src/bin/syscity-uia-worker.rs"
+
 [dependencies]
 async-trait = "0.1"
 base64 = "0.23"
@@ -51,7 +55,9 @@ windows-sys = { version = "=0.61.2", features = [
     "Win32_Graphics_Gdi",
     "Win32_Security",
     "Win32_System_Com",
+    "Win32_System_DataExchange",
     "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
     "Win32_System_ProcessStatus",
     "Win32_System_SystemInformation",
     "Win32_System_StationsAndDesktops",
@@ -64,7 +70,19 @@ windows-sys = { version = "=0.61.2", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 windows = { version = "=0.62.2", features = [
+    "Graphics",
+    "Graphics_Capture",
+    "Graphics_DirectX",
+    "Graphics_DirectX_Direct3D11",
     "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
     "Win32_System_Com",
+    "Win32_System_WinRT",
+    "Win32_System_WinRT_Direct3D11",
+    "Win32_System_WinRT_Graphics_Capture",
     "Win32_UI_Accessibility",
 ] }

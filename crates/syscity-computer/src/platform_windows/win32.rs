@@ -1,27 +1,43 @@
-//! Native Win32 implementations for capture, input and COM UIA.
+//! Native Win32 implementations for capture, input, Windows desktop tools and
+//! COM UIA.
 //!
 //! Everything in this file is compiled only on `target_os = "windows"` (the
 //! module is registered behind that `cfg`). Each `unsafe` block is confined
 //! to a thin wrapper around one documented Win32/COM call; the policy,
 //! accounting and validation around those calls live in the host-testable
 //! sibling modules (`capture`, `input`, `preflight`, `root`, `uia`,
-//! `uia_worker`).
+//! `uia_worker`, `win32_text`).
 //!
 //! Fail-closed rules implemented here:
 //! - DPI awareness must be per-monitor v2 before physical coordinates are
 //!   trusted; a host-preset incompatible awareness is reported, never
 //!   overwritten silently.
 //! - Window identity always includes both the HWND's process id and that
-//!   process's creation time; any lookup failure refuses the identity.
+//!   process's creation time; any lookup failure refuses the identity. Window
+//!   actions re-resolve the identity before touching the handle, and a forced
+//!   close re-checks the process generation on the opened process handle
+//!   before terminating it.
+//! - Window listing, geometry reads, moves and resizes refuse to run unless
+//!   per-monitor v2 DPI awareness is active.
+//! - Clipboard access opens with a bounded retry, closes with an RAII guard,
+//!   reads under a balanced `GlobalLock`/`GlobalUnlock`, and frees an allocated
+//!   clipboard buffer if ownership transfer fails.
+//! - Notification balloons run on a hidden top-level window, copy title/body
+//!   into NUL-terminated UTF-16 fields on scalar boundaries, and remove the
+//!   tray icon and window with RAII cleanup on every path.
 //! - Capture validates the region against the live virtual desktop and refuses
 //!   oversized frames before allocating pixel buffers.
 //! - Input uses `SendInput` only, mapping accepted counts to accepted-prefix
 //!   reports; there is no legacy `SendKeys`/`mouse_event`/`PostMessage`
 //!   fallback and no retry after an uncertain count.
-//! - UIA runs `IUIAutomation` on a dedicated MTA thread. Requests carry a
-//!   generation and request id; timeouts drop that worker instance so a late
-//!   reply cannot satisfy a later request. Password/protected elements are
-//!   redacted on read and refuse every semantic call.
+//! - UIA requests carry a generation and request id. The default transport is
+//!   the separate `syscity-uia-worker` process (framed JSON over
+//!   stdin/stdout), so a hung provider can be killed without taking down the
+//!   gateway; the in-process MTA worker thread is an explicit limited
+//!   fallback (`SYSCITY_WINDOWS_UIA_INPROCESS=1`). Timeouts drop that worker
+//!   instance so a late reply cannot satisfy a later request.
+//!   Password/protected elements are redacted on read and refuse every
+//!   semantic call.
 
 #![allow(unsafe_code)]
 
@@ -35,7 +51,8 @@ use std::time::{Duration, Instant};
 
 use windows_sys::core::BOOL;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, HANDLE, HWND, LPARAM, POINT, RECT,
+    CloseHandle, GetLastError, GlobalFree, SetLastError, HANDLE, HGLOBAL, HINSTANCE, HWND, LPARAM,
+    POINT, RECT, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows_sys::Win32::Graphics::Gdi::{
@@ -48,13 +65,23 @@ use windows_sys::Win32::Security::{
     GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TokenIntegrityLevel,
     TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
 };
+use windows_sys::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+    SetClipboardData,
+};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Memory::{
+    GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE, GMEM_ZEROINIT,
+};
 use windows_sys::Win32::System::StationsAndDesktops::{
     CloseDesktop, GetProcessWindowStation, GetUserObjectInformationW, OpenInputDesktop,
     DESKTOP_READOBJECTS, DESKTOP_SWITCHDESKTOP, UOI_NAME,
 };
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentProcessId, GetProcessTimes, OpenProcess, OpenProcessToken,
-    QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    AttachThreadInput, GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId, GetProcessTimes,
+    OpenProcess, OpenProcessToken, QueryFullProcessImageNameW, TerminateProcess,
+    WaitForSingleObject, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
 };
 use windows_sys::Win32::UI::HiDpi::{
     AreDpiAwarenessContextsEqual, GetAwarenessFromDpiAwarenessContext, GetDpiForMonitor,
@@ -69,12 +96,20 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_MOVE_NOCOALESCE, MOUSEEVENTF_RIGHTDOWN,
     MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, VIRTUAL_KEY,
 };
+use windows_sys::Win32::UI::Shell::{
+    Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE,
+    NIM_MODIFY, NOTIFYICONDATAW,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DrawIconEx, EnumWindows, GetAncestor, GetCursorInfo, GetCursorPos, GetDesktopWindow,
-    GetForegroundWindow, GetGUIThreadInfo, GetIconInfo, GetShellWindow, GetWindow, GetWindowRect,
-    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
-    IsWindowVisible, IsZoomed, WindowFromPoint, CURSORINFO, CURSOR_SHOWING, CURSOR_SUPPRESSED,
-    DI_NORMAL, GA_ROOT, GET_ANCESTOR_FLAGS, GUITHREADINFO, GW_OWNER, ICONINFO,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DrawIconEx, EnumWindows, GetAncestor,
+    GetCursorInfo, GetCursorPos, GetDesktopWindow, GetForegroundWindow, GetGUIThreadInfo,
+    GetIconInfo, GetShellWindow, GetWindow, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed, LoadIconW,
+    PostMessageW, RegisterClassW, SetForegroundWindow, SetWindowPos, ShowWindowAsync,
+    UnregisterClassW, WindowFromPoint, CURSORINFO, CURSOR_SHOWING, CURSOR_SUPPRESSED, DI_NORMAL,
+    GA_ROOT, GET_ANCESTOR_FLAGS, GUITHREADINFO, GW_OWNER, ICONINFO, IDI_INFORMATION, SWP_NOMOVE,
+    SWP_NOSIZE, SW_MAXIMIZE, SW_MINIMIZE, SW_SHOWNORMAL, WM_CLOSE, WNDCLASSW, WS_EX_TOOLWINDOW,
+    WS_POPUP,
 };
 
 use crate::display::{DisplayGeometry, DisplayInfo};
@@ -92,6 +127,10 @@ use crate::platform_windows::uia::{
 };
 use crate::platform_windows::uia_worker::{
     WorkerRequest, WorkerResponse, WorkerTransport, DEFAULT_WORKER_TIMEOUT_MS,
+};
+use crate::platform_windows::win32_text::{
+    format_inspect_output, format_window_list, process_name_from_image, window_title_matches,
+    write_utf16_field, WindowListRecord,
 };
 use crate::types::{MouseButton, Point, Rect, Tri};
 
@@ -320,6 +359,45 @@ unsafe extern "system" fn enum_monitor_cb(
     1
 }
 
+struct MonitorHandleState {
+    target: Rect,
+    found: Option<isize>,
+}
+
+unsafe extern "system" fn find_monitor_cb(
+    hmonitor: HMONITOR,
+    _hdc: HDC,
+    _clip: *mut RECT,
+    lparam: LPARAM,
+) -> BOOL {
+    let state = &mut *(lparam as *mut MonitorHandleState);
+    let mut info: MONITORINFOEXW = zeroed_pod();
+    info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+    // SAFETY: hmonitor is live for this enumeration callback and info is sized.
+    if GetMonitorInfoW(hmonitor, &mut info as *mut MONITORINFOEXW as *mut _) != 0
+        && rect_from_win32(info.monitorInfo.rcMonitor) == state.target
+    {
+        state.found = Some(hmonitor as isize);
+        return 0;
+    }
+    1
+}
+
+/// Find the `HMONITOR` whose monitor rectangle equals `target`.
+pub fn monitor_handle_for_rect(target: Rect) -> Option<isize> {
+    let mut state = MonitorHandleState { target, found: None };
+    // SAFETY: the callback only touches state during this synchronous call.
+    unsafe {
+        EnumDisplayMonitors(
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            Some(find_monitor_cb),
+            &mut state as *mut MonitorHandleState as LPARAM,
+        );
+    }
+    state.found
+}
+
 /// Enumerate monitors in physical virtual-desktop coordinates.
 pub fn probe_displays(dpi: DpiDiagnostics) -> DisplayProbe {
     let mut state = MonitorEnumState {
@@ -406,6 +484,29 @@ pub struct ProcessImage {
     pub app_name: String,
 }
 
+/// Read the creation generation from an already-opened process handle.
+///
+/// Used by forced close to verify the PID has not been recycled between
+/// handle acquisition and termination.
+fn process_generation_from_handle(handle: HANDLE) -> Option<u64> {
+    let mut created = zeroed_pod::<windows_sys::Win32::Foundation::FILETIME>();
+    let mut exited = zeroed_pod::<windows_sys::Win32::Foundation::FILETIME>();
+    let mut kernel = zeroed_pod::<windows_sys::Win32::Foundation::FILETIME>();
+    let mut user = zeroed_pod::<windows_sys::Win32::Foundation::FILETIME>();
+    // SAFETY: handle is a live process handle and all four output pointers are
+    // valid for the duration of the call.
+    let ok = unsafe { GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user) };
+    if ok == 0 {
+        return None;
+    }
+    let value = ((created.dwHighDateTime as u64) << 32) | created.dwLowDateTime as u64;
+    if value == 0 {
+        None
+    } else {
+        Some(value)
+    }
+}
+
 /// The process creation time as a monotonically comparable generation value.
 pub fn process_generation(pid: u32) -> Option<u64> {
     if pid == 0 {
@@ -416,25 +517,15 @@ pub fn process_generation(pid: u32) -> Option<u64> {
     if handle.is_null() {
         return None;
     }
-    let mut created = zeroed_pod::<windows_sys::Win32::Foundation::FILETIME>();
-    let mut exited = zeroed_pod::<windows_sys::Win32::Foundation::FILETIME>();
-    let mut kernel = zeroed_pod::<windows_sys::Win32::Foundation::FILETIME>();
-    let mut user = zeroed_pod::<windows_sys::Win32::Foundation::FILETIME>();
-    // SAFETY: all four output pointers are valid for the duration of the call.
-    let ok = unsafe { GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user) };
+    let generation = process_generation_from_handle(handle);
     // SAFETY: handle was opened by OpenProcess and is not used afterwards.
-    unsafe {
-        CloseHandle(handle);
+    let closed = unsafe { CloseHandle(handle) };
+    if closed == 0 {
+        tracing::warn!("CloseHandle(process {pid}) failed with error {}", unsafe {
+            GetLastError()
+        });
     }
-    if ok == 0 {
-        return None;
-    }
-    let value = ((created.dwHighDateTime as u64) << 32) | created.dwLowDateTime as u64;
-    if value == 0 {
-        None
-    } else {
-        Some(value)
-    }
+    generation
 }
 
 /// Resolve the executable image of a process.
@@ -696,6 +787,834 @@ pub fn root_window_hwnd(hwnd: u64) -> Option<u64> {
         return None;
     }
     Some(hwnd_to_u64(root))
+}
+
+// ── Hidden owner window ───────────────────────────────────────────────────
+
+/// Create a hidden top-level window for APIs that need a window owner
+/// (`OpenClipboard` for writing, `Shell_NotifyIconW` for balloon tips).
+///
+/// `OpenClipboard(NULL)` followed by `EmptyClipboard()` sets the clipboard
+/// owner to NULL, which makes `SetClipboardData` fail; a real hidden owner
+/// window avoids that trap. Destruction and class unregistration are balanced
+/// by `Drop`, logging failures instead of silently discarding them.
+struct HiddenWindow {
+    instance: HINSTANCE,
+    class_name: Vec<u16>,
+    hwnd: HWND,
+}
+
+impl HiddenWindow {
+    fn create() -> Result<Self, String> {
+        // SAFETY: GetModuleHandleW(NULL) requests the current executable's
+        // module handle; a null return indicates failure.
+        let instance = unsafe { GetModuleHandleW(std::ptr::null()) };
+        if instance.is_null() {
+            return Err(format!("GetModuleHandleW(NULL) failed with error {}", unsafe {
+                GetLastError()
+            }));
+        }
+        let nonce = HIDDEN_WINDOW_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let class_name: Vec<u16> = format!("SyscityNativeHidden-{}-{nonce}", std::process::id())
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut window_class: WNDCLASSW = zeroed_pod();
+        window_class.lpfnWndProc = Some(DefWindowProcW);
+        window_class.hInstance = instance;
+        window_class.lpszClassName = class_name.as_ptr();
+        // SAFETY: window_class points at a live NUL-terminated class name and
+        // the static DefWindowProcW callback.
+        let atom = unsafe { RegisterClassW(&window_class) };
+        if atom == 0 {
+            return Err(format!("RegisterClassW failed with error {}", unsafe { GetLastError() }));
+        }
+        let mut window = Self {
+            instance,
+            class_name,
+            hwnd: std::ptr::null_mut(),
+        };
+        let empty_title: [u16; 1] = [0];
+        // SAFETY: the class was just registered with this instance; a hidden
+        // WS_POPUP top-level window has no parent/menu and ignores lpparam.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                window.class_name.as_ptr(),
+                empty_title.as_ptr(),
+                WS_POPUP,
+                0,
+                0,
+                0,
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                instance,
+                std::ptr::null(),
+            )
+        };
+        if hwnd.is_null() {
+            let error = unsafe { GetLastError() };
+            return Err(format!("CreateWindowExW failed with error {error}"));
+        }
+        window.hwnd = hwnd;
+        Ok(window)
+    }
+
+    fn hwnd(&self) -> HWND {
+        self.hwnd
+    }
+}
+
+impl Drop for HiddenWindow {
+    fn drop(&mut self) {
+        if !self.hwnd.is_null() {
+            // SAFETY: hwnd was created by this guard and is destroyed once.
+            let destroyed = unsafe { DestroyWindow(self.hwnd) };
+            if destroyed == 0 {
+                tracing::warn!("DestroyWindow failed with error {}", unsafe { GetLastError() });
+            }
+        }
+        // SAFETY: class_name is NUL-terminated and was registered with
+        // self.instance.
+        let unregistered = unsafe { UnregisterClassW(self.class_name.as_ptr(), self.instance) };
+        if unregistered == 0 {
+            tracing::warn!("UnregisterClassW failed with error {}", unsafe { GetLastError() });
+        }
+    }
+}
+
+static HIDDEN_WINDOW_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+// ── Native window management ──────────────────────────────────────────────
+
+/// Safety cap on top-level windows read in one native list/lookup.
+const MAX_NATIVE_WINDOW_LIST: usize = 4096;
+
+/// GetWindowRect (raw outer bounds), the rectangle the legacy PowerShell
+/// window tools reported.
+fn raw_window_rect(hwnd: HWND) -> Option<Rect> {
+    let mut rect = zeroed_pod::<RECT>();
+    // SAFETY: hwnd is a caller-supplied handle and rect is a valid out pointer.
+    let ok = unsafe { GetWindowRect(hwnd, &mut rect) };
+    if ok == 0 {
+        None
+    } else {
+        Some(rect_from_win32(rect))
+    }
+}
+
+/// All top-level windows in EnumWindows z-order (including owned windows),
+/// capped at `limit`.
+fn all_top_level_hwnds(limit: usize) -> Vec<HWND> {
+    let limit = limit.max(1);
+    let mut state = EnumWindowsState { hwnds: Vec::new(), limit };
+    // SAFETY: the callback only accesses `state` during this synchronous call.
+    unsafe {
+        EnumWindows(Some(enum_windows_cb), &mut state as *mut EnumWindowsState as LPARAM);
+    }
+    state.hwnds
+}
+
+/// Refuse coordinate-bearing window operations unless per-monitor v2 DPI
+/// awareness is active.
+fn require_v2_dpi() -> Result<(), String> {
+    let diagnostics = ensure_process_dpi_awareness();
+    if diagnostics.ready {
+        Ok(())
+    } else {
+        Err(format!(
+            "per-monitor v2 DPI awareness required for physical window coordinates: {}",
+            diagnostics.detail
+        ))
+    }
+}
+
+/// List every titled top-level window in the legacy line format.
+pub fn list_native_windows() -> Result<String, String> {
+    require_v2_dpi()?;
+    // SAFETY: GetForegroundWindow takes no arguments.
+    let foreground = unsafe { GetForegroundWindow() };
+    let mut records = Vec::new();
+    for raw in all_top_level_hwnds(MAX_NATIVE_WINDOW_LIST) {
+        let title = window_title(raw);
+        if title.trim().is_empty() {
+            continue;
+        }
+        let Some(bounds) = raw_window_rect(raw) else {
+            tracing::debug!("skipping window {:?} with unreadable GetWindowRect", hwnd_to_u64(raw));
+            continue;
+        };
+        let mut pid = 0u32;
+        // SAFETY: raw is a live top-level window handle and pid is valid.
+        unsafe {
+            GetWindowThreadProcessId(raw, &mut pid);
+        }
+        let focused = !foreground.is_null() && raw == foreground;
+        // SAFETY: raw is a live window handle; state queries take no out
+        // pointers.
+        let (minimized, maximized) = unsafe { (IsIconic(raw) != 0, IsZoomed(raw) != 0) };
+        records.push(WindowListRecord {
+            hwnd: hwnd_to_u64(raw),
+            title,
+            pid,
+            bounds,
+            focused,
+            minimized,
+            maximized,
+        });
+    }
+    Ok(format_window_list(&records))
+}
+
+/// Foreground window summary in the legacy `inspect` shape.
+pub fn inspect_foreground_window() -> String {
+    // SAFETY: GetForegroundWindow takes no arguments.
+    let hwnd = unsafe { GetForegroundWindow() };
+    if hwnd.is_null() {
+        return format_inspect_output("", 0, "");
+    }
+    let title = window_title(hwnd);
+    let mut pid = 0u32;
+    // SAFETY: hwnd is a live window handle and pid is a valid out pointer.
+    unsafe {
+        GetWindowThreadProcessId(hwnd, &mut pid);
+    }
+    let process_name = if pid == 0 {
+        String::new()
+    } else {
+        process_image(pid)
+            .map(|image| process_name_from_image(&image.app_name).to_string())
+            .unwrap_or_default()
+    };
+    format_inspect_output(&title, pid, &process_name)
+}
+
+/// A resolved window target: the raw title plus the process-qualified
+/// identity that must still match when the action touches the handle.
+struct NativeWindowTarget {
+    title: String,
+    identity: WindowIdentity,
+}
+
+/// Resolve a title substring to a visible, unowned top-level window.
+///
+/// The legacy tools looked up `Get-Process`'s `MainWindowTitle`, which is the
+/// process's visible unowned main window; the same visibility/owner filter is
+/// applied here. Matching is case-insensitive substring and does not
+/// interpret PowerShell `-like` wildcards.
+fn find_window_target(name: &str) -> Result<NativeWindowTarget, String> {
+    for raw in all_top_level_hwnds(MAX_NATIVE_WINDOW_LIST) {
+        // SAFETY: raw is a live top-level window handle; these queries take no
+        // out pointers.
+        let visible = unsafe { IsWindowVisible(raw) != 0 };
+        if !visible {
+            continue;
+        }
+        // SAFETY: raw is a live window handle and GW_OWNER is a valid command.
+        let owner = unsafe { GetWindow(raw, GW_OWNER) };
+        if !owner.is_null() {
+            continue;
+        }
+        let title = window_title(raw);
+        if title.trim().is_empty() || !window_title_matches(&title, name) {
+            continue;
+        }
+        let hwnd = hwnd_to_u64(raw);
+        let Some(identity) = window_identity(hwnd) else {
+            tracing::debug!("skipping candidate window {hwnd} without a complete identity");
+            continue;
+        };
+        return Ok(NativeWindowTarget { title, identity });
+    }
+    Err("Window not found".to_string())
+}
+
+/// Re-resolve a target's identity and return its live handle.
+fn verified_hwnd(target: &NativeWindowTarget) -> Result<HWND, String> {
+    match window_identity(target.identity.hwnd) {
+        Some(current) if current.is_same_lifetime(&target.identity) => {
+            Ok(hwnd_from_u64(target.identity.hwnd))
+        }
+        _ => Err("window identity changed or disappeared".to_string()),
+    }
+}
+
+/// Attach the caller's input queue to `other_thread` for one foreground call.
+struct ThreadInputAttach {
+    other_thread: Option<u32>,
+}
+
+impl ThreadInputAttach {
+    fn attach(other_thread: u32) -> Self {
+        // SAFETY: GetCurrentThreadId takes no arguments.
+        let current = unsafe { GetCurrentThreadId() };
+        if other_thread == 0 || other_thread == current {
+            return Self { other_thread: None };
+        }
+        // SAFETY: both ids are thread ids and TRUE attaches their queues.
+        let attached = unsafe { AttachThreadInput(current, other_thread, 1) };
+        if attached == 0 {
+            tracing::debug!(
+                "AttachThreadInput({current}, {other_thread}) failed with error {}",
+                unsafe { GetLastError() }
+            );
+            Self { other_thread: None }
+        } else {
+            Self {
+                other_thread: Some(other_thread),
+            }
+        }
+    }
+}
+
+impl Drop for ThreadInputAttach {
+    fn drop(&mut self) {
+        let Some(other_thread) = self.other_thread else {
+            return;
+        };
+        // SAFETY: GetCurrentThreadId takes no arguments.
+        let current = unsafe { GetCurrentThreadId() };
+        // SAFETY: detach the same pair attached in `attach`.
+        let detached = unsafe { AttachThreadInput(current, other_thread, 0) };
+        if detached == 0 {
+            tracing::warn!(
+                "AttachThreadInput({current}, {other_thread}, FALSE) failed with error {}",
+                unsafe { GetLastError() }
+            );
+        }
+    }
+}
+
+/// Raise a verified window to the foreground, retrying through input-queue
+/// attachment when the foreground lock refuses the direct call.
+fn set_foreground(raw: HWND) -> Result<(), String> {
+    // SAFETY: clear the last-error slot before reading it on failure.
+    unsafe {
+        SetLastError(0);
+    }
+    // SAFETY: raw is a validated window handle.
+    let direct = unsafe { SetForegroundWindow(raw) };
+    if direct != 0 {
+        return Ok(());
+    }
+    let first_error = unsafe { GetLastError() };
+    // SAFETY: GetForegroundWindow takes no arguments.
+    let foreground = unsafe { GetForegroundWindow() };
+    let foreground_thread = if foreground.is_null() {
+        0
+    } else {
+        // SAFETY: foreground is a live window handle; the pid out pointer is
+        // intentionally null because only the thread id is needed.
+        unsafe { GetWindowThreadProcessId(foreground, std::ptr::null_mut()) }
+    };
+    let attachment = ThreadInputAttach::attach(foreground_thread);
+    // SAFETY: clear the last-error slot before the retry.
+    unsafe {
+        SetLastError(0);
+    }
+    // SAFETY: raw is still the verified target handle.
+    let retried = unsafe { SetForegroundWindow(raw) };
+    let retry_error = unsafe { GetLastError() };
+    drop(attachment);
+    if retried != 0 {
+        Ok(())
+    } else {
+        Err(format!(
+            "SetForegroundWindow failed with error {retry_error} (initial error {first_error})"
+        ))
+    }
+}
+
+/// Show a verified target asynchronously. `ShowWindowAsync`'s zero return
+/// documents "previously hidden", not failure, so it is logged, not rejected.
+fn show_window_async(target: &NativeWindowTarget, command: i32, verb: &str) -> Result<(), String> {
+    let raw = verified_hwnd(target)?;
+    // SAFETY: raw is a verified window handle and command is a documented
+    // SW_* constant supplied by this module.
+    let previously_visible = unsafe { ShowWindowAsync(raw, command) };
+    if previously_visible == 0 {
+        tracing::debug!(
+            "ShowWindowAsync({verb}) for window {} returned zero: previously hidden or request not queued",
+            target.identity.hwnd
+        );
+    }
+    Ok(())
+}
+
+/// Restore and foreground the window matching `name`. Returns its title.
+pub fn activate_window(name: &str) -> Result<String, String> {
+    let target = find_window_target(name)?;
+    show_window_async(&target, SW_SHOWNORMAL, "SW_SHOWNORMAL")?;
+    let raw = verified_hwnd(&target)?;
+    set_foreground(raw)?;
+    Ok(target.title)
+}
+
+/// Minimize the window matching `name`. Returns its title.
+pub fn minimize_window(name: &str) -> Result<String, String> {
+    let target = find_window_target(name)?;
+    show_window_async(&target, SW_MINIMIZE, "SW_MINIMIZE")?;
+    Ok(target.title)
+}
+
+/// Maximize the window matching `name`. Returns its title.
+pub fn maximize_window(name: &str) -> Result<String, String> {
+    let target = find_window_target(name)?;
+    show_window_async(&target, SW_MAXIMIZE, "SW_MAXIMIZE")?;
+    Ok(target.title)
+}
+
+/// Move a window without changing its size (legacy `SWP_NOSIZE`).
+pub fn move_window(name: &str, x: i32, y: i32) -> Result<String, String> {
+    require_v2_dpi()?;
+    let target = find_window_target(name)?;
+    let raw = verified_hwnd(&target)?;
+    // SAFETY: clear the last-error slot before reading it on failure.
+    unsafe {
+        SetLastError(0);
+    }
+    // SAFETY: raw is a verified window handle; hWndInsertAfter NULL and
+    // SWP_NOSIZE match the legacy SetWindowPos call.
+    let placed = unsafe { SetWindowPos(raw, std::ptr::null_mut(), x, y, 0, 0, SWP_NOSIZE) };
+    if placed == 0 {
+        return Err(format!("SetWindowPos failed with error {}", unsafe { GetLastError() }));
+    }
+    Ok(target.title)
+}
+
+/// Resize a window without moving it (legacy `SWP_NOMOVE`).
+pub fn resize_window(name: &str, width: i32, height: i32) -> Result<String, String> {
+    require_v2_dpi()?;
+    let target = find_window_target(name)?;
+    let raw = verified_hwnd(&target)?;
+    // SAFETY: clear the last-error slot before reading it on failure.
+    unsafe {
+        SetLastError(0);
+    }
+    // SAFETY: raw is a verified window handle; hWndInsertAfter NULL and
+    // SWP_NOMOVE match the legacy SetWindowPos call.
+    let placed =
+        unsafe { SetWindowPos(raw, std::ptr::null_mut(), 0, 0, width, height, SWP_NOMOVE) };
+    if placed == 0 {
+        return Err(format!("SetWindowPos failed with error {}", unsafe { GetLastError() }));
+    }
+    Ok(target.title)
+}
+
+/// Read a window's outer rectangle in physical pixels.
+pub fn get_window_geometry(name: &str) -> Result<Rect, String> {
+    require_v2_dpi()?;
+    let target = find_window_target(name)?;
+    let raw = verified_hwnd(&target)?;
+    // SAFETY: clear the last-error slot before reading it on failure.
+    unsafe {
+        SetLastError(0);
+    }
+    raw_window_rect(raw)
+        .ok_or_else(|| format!("GetWindowRect failed with error {}", unsafe { GetLastError() }))
+}
+
+/// Owns an opened process handle and closes it on drop.
+struct OwnedProcessHandle(HANDLE);
+
+impl Drop for OwnedProcessHandle {
+    fn drop(&mut self) {
+        if self.0.is_null() {
+            return;
+        }
+        // SAFETY: handle was opened by OpenProcess and is closed once.
+        let closed = unsafe { CloseHandle(self.0) };
+        if closed == 0 {
+            tracing::warn!("CloseHandle(process) failed with error {}", unsafe { GetLastError() });
+        }
+    }
+}
+
+/// Close a window: post `WM_CLOSE`, wait 500 ms, then force-terminate the
+/// verified process if it has not exited.
+///
+/// The process handle is opened before the request so termination targets the
+/// same process lifetime verified against the window identity; a recycled PID
+/// fails the generation check instead of killing an unrelated process.
+pub fn close_window(name: &str) -> Result<String, String> {
+    let target = find_window_target(name)?;
+    let _initial_hwnd = verified_hwnd(&target)?;
+    let access = PROCESS_TERMINATE | PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION;
+    // SAFETY: access is a documented process-rights mask and pid comes from
+    // the verified window identity.
+    let raw_handle = unsafe { OpenProcess(access, 0, target.identity.pid) };
+    if raw_handle.is_null() {
+        return Err(format!("OpenProcess({}) failed with error {}", target.identity.pid, unsafe {
+            GetLastError()
+        }));
+    }
+    let process = OwnedProcessHandle(raw_handle);
+    match process_generation_from_handle(process.0) {
+        Some(generation) if generation == target.identity.process_generation => {}
+        Some(_) => {
+            return Err("process generation changed after window lookup".to_string());
+        }
+        None => {
+            return Err("could not verify the process generation before closing".to_string());
+        }
+    }
+    // Re-check the window lifetime immediately before posting.
+    let raw = verified_hwnd(&target)?;
+    // SAFETY: raw is a verified window handle; WM_CLOSE takes no payload.
+    let posted = unsafe { PostMessageW(raw, WM_CLOSE, 0, 0) };
+    if posted == 0 {
+        tracing::warn!(
+            "PostMessageW(WM_CLOSE) for window {} failed with error {}; continuing with the bounded exit wait",
+            target.identity.hwnd,
+            unsafe { GetLastError() }
+        );
+    }
+    // SAFETY: process.0 is a live handle with PROCESS_SYNCHRONIZE.
+    let waited = unsafe { WaitForSingleObject(process.0, 500) };
+    match waited {
+        WAIT_OBJECT_0 => return Ok(target.title),
+        WAIT_TIMEOUT => {}
+        other => {
+            return Err(format!(
+                "WaitForSingleObject failed with wait result {other} (error {})",
+                unsafe { GetLastError() }
+            ));
+        }
+    }
+    // SAFETY: process.0 has PROCESS_TERMINATE and the generation was verified.
+    let terminated = unsafe { TerminateProcess(process.0, 1) };
+    if terminated == 0 {
+        return Err(format!("TerminateProcess failed with error {}", unsafe { GetLastError() }));
+    }
+    // SAFETY: process.0 has PROCESS_SYNCHRONIZE and is signaled on exit.
+    let reaped = unsafe { WaitForSingleObject(process.0, 2000) };
+    match reaped {
+        WAIT_OBJECT_0 => Ok(target.title),
+        WAIT_TIMEOUT => {
+            Err("process did not exit within 2000 ms after TerminateProcess".to_string())
+        }
+        other => Err(format!(
+            "WaitForSingleObject after TerminateProcess returned {other} (error {})",
+            unsafe { GetLastError() }
+        )),
+    }
+}
+
+// ── Native clipboard ──────────────────────────────────────────────────────
+
+/// `CF_UNICODETEXT` from the Win32 clipboard format table. windows-sys exposes
+/// it under the Ole feature, which this crate does not enable.
+const CF_UNICODETEXT: u32 = 13;
+const CLIPBOARD_OPEN_ATTEMPTS: usize = 20;
+const CLIPBOARD_OPEN_RETRY_DELAY: Duration = Duration::from_millis(10);
+
+/// An open clipboard that closes on drop, even on early error returns.
+struct ClipboardSession;
+
+impl ClipboardSession {
+    fn open(owner: HWND) -> Result<Self, String> {
+        let mut last_error = 0u32;
+        for attempt in 0..CLIPBOARD_OPEN_ATTEMPTS {
+            // SAFETY: owner is null or a live window handle owned by the caller.
+            let opened = unsafe { OpenClipboard(owner) };
+            if opened != 0 {
+                return Ok(Self);
+            }
+            last_error = unsafe { GetLastError() };
+            if attempt + 1 < CLIPBOARD_OPEN_ATTEMPTS {
+                thread::sleep(CLIPBOARD_OPEN_RETRY_DELAY);
+            }
+        }
+        Err(format!(
+            "OpenClipboard failed with error {last_error} after {CLIPBOARD_OPEN_ATTEMPTS} attempts"
+        ))
+    }
+}
+
+impl Drop for ClipboardSession {
+    fn drop(&mut self) {
+        // SAFETY: this guard only exists after a successful OpenClipboard.
+        let closed = unsafe { CloseClipboard() };
+        if closed == 0 {
+            tracing::warn!("CloseClipboard failed with error {}", unsafe { GetLastError() });
+        }
+    }
+}
+
+/// A `GlobalLock`ed clipboard text block that unlocks on drop.
+struct GlobalTextLock {
+    handle: HGLOBAL,
+    ptr: *const u16,
+    units: usize,
+}
+
+impl GlobalTextLock {
+    fn lock(handle: HGLOBAL) -> Result<Self, String> {
+        // SAFETY: clear the last-error slot before reading it on failure.
+        unsafe {
+            SetLastError(0);
+        }
+        // SAFETY: handle is a CF_UNICODETEXT HGLOBAL owned by the clipboard.
+        let ptr = unsafe { GlobalLock(handle) };
+        if ptr.is_null() {
+            return Err(format!("GlobalLock failed with error {}", unsafe { GetLastError() }));
+        }
+        let mut guard = Self {
+            handle,
+            ptr: ptr as *const u16,
+            units: 0,
+        };
+        // SAFETY: clear the last-error slot before reading it on failure.
+        unsafe {
+            SetLastError(0);
+        }
+        // SAFETY: handle is locked for the lifetime of `guard`.
+        let size = unsafe { GlobalSize(handle) };
+        if size == 0 {
+            return Err(format!("GlobalSize failed with error {}", unsafe { GetLastError() }));
+        }
+        guard.units = size / size_of::<u16>();
+        Ok(guard)
+    }
+
+    fn text(&self) -> String {
+        if self.units == 0 {
+            return String::new();
+        }
+        // SAFETY: GlobalLock returned a non-null pointer to at least
+        // `units * 2` readable bytes while the block remains locked.
+        let units = unsafe { std::slice::from_raw_parts(self.ptr, self.units) };
+        let len = units
+            .iter()
+            .position(|&unit| unit == 0)
+            .unwrap_or(units.len());
+        String::from_utf16_lossy(&units[..len])
+    }
+}
+
+impl Drop for GlobalTextLock {
+    fn drop(&mut self) {
+        // SAFETY: clear the last-error slot first; GlobalUnlock returns zero
+        // both when the lock count reaches zero and on failure, so docs require
+        // checking GetLastError afterwards.
+        unsafe {
+            SetLastError(0);
+        }
+        // SAFETY: balances the successful GlobalLock in `lock`.
+        let unlocked = unsafe { GlobalUnlock(self.handle) };
+        if unlocked == 0 {
+            let error = unsafe { GetLastError() };
+            if error != 0 {
+                tracing::warn!("GlobalUnlock failed with error {error}");
+            }
+        }
+    }
+}
+
+/// Owns a `GlobalAlloc` clipboard buffer until `SetClipboardData` takes it.
+struct ClipboardBuffer {
+    handle: Option<HGLOBAL>,
+}
+
+impl ClipboardBuffer {
+    fn disarm(&mut self) {
+        self.handle = None;
+    }
+}
+
+impl Drop for ClipboardBuffer {
+    fn drop(&mut self) {
+        let Some(handle) = self.handle.take() else {
+            return;
+        };
+        // SAFETY: the allocation is still owned by this process because
+        // SetClipboardData was not reached or failed.
+        let failed = unsafe { GlobalFree(handle) };
+        if !failed.is_null() {
+            tracing::warn!(
+                "GlobalFree of an unowned clipboard buffer failed with error {}",
+                unsafe { GetLastError() }
+            );
+        }
+    }
+}
+
+/// Read Unicode text from the Windows clipboard. Empty or unavailable text
+/// returns an empty string; the tool normalizes it to its empty marker.
+pub fn clipboard_read_text() -> Result<String, String> {
+    let _session = ClipboardSession::open(std::ptr::null_mut())?;
+    // SAFETY: the clipboard is open on this thread.
+    let available = unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT) };
+    if available == 0 {
+        return Ok(String::new());
+    }
+    // SAFETY: clear the last-error slot before reading it on failure.
+    unsafe {
+        SetLastError(0);
+    }
+    // SAFETY: the clipboard is open and CF_UNICODETEXT was reported available.
+    let handle = unsafe { GetClipboardData(CF_UNICODETEXT) };
+    if handle.is_null() {
+        return Err(format!("GetClipboardData(CF_UNICODETEXT) failed with error {}", unsafe {
+            GetLastError()
+        }));
+    }
+    // The clipboard owns the returned memory; only lock/unlock it, never free.
+    let locked = GlobalTextLock::lock(handle)?;
+    Ok(locked.text())
+}
+
+/// Write Unicode text to the Windows clipboard, replacing prior contents.
+pub fn clipboard_write_text(text: &str) -> Result<(), String> {
+    // EmptyClipboard clears the owner when the clipboard was opened with a
+    // NULL window, which makes SetClipboardData fail; use a hidden owner.
+    let owner = HiddenWindow::create()?;
+    let _session = ClipboardSession::open(owner.hwnd())?;
+    // SAFETY: the clipboard is open and owned by this thread's window.
+    let emptied = unsafe { EmptyClipboard() };
+    if emptied == 0 {
+        return Err(format!("EmptyClipboard failed with error {}", unsafe { GetLastError() }));
+    }
+    let units: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let bytes = units
+        .len()
+        .checked_mul(size_of::<u16>())
+        .ok_or_else(|| "clipboard text size overflow".to_string())?;
+    // SAFETY: GlobalAlloc with MOVEABLE|ZEROINIT returns a new HGLOBAL or null.
+    let raw = unsafe { GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes) };
+    if raw.is_null() {
+        return Err(format!("GlobalAlloc({bytes} bytes) failed with error {}", unsafe {
+            GetLastError()
+        }));
+    }
+    let mut buffer = ClipboardBuffer { handle: Some(raw) };
+    // SAFETY: clear the last-error slot before reading it on failure.
+    unsafe {
+        SetLastError(0);
+    }
+    // SAFETY: raw is a non-null HGLOBAL allocated above.
+    let ptr = unsafe { GlobalLock(raw) };
+    if ptr.is_null() {
+        return Err(format!("GlobalLock failed with error {}", unsafe { GetLastError() }));
+    }
+    // SAFETY: ptr refers to `bytes` writable bytes and units.len() * 2 == bytes.
+    unsafe {
+        std::ptr::copy_nonoverlapping(units.as_ptr(), ptr as *mut u16, units.len());
+    }
+    // SAFETY: clear the last-error slot first; GlobalUnlock returns zero both
+    // on reaching zero locks and on failure, distinguished via GetLastError.
+    unsafe {
+        SetLastError(0);
+    }
+    // SAFETY: balances GlobalLock above.
+    let unlocked = unsafe { GlobalUnlock(raw) };
+    if unlocked == 0 {
+        let error = unsafe { GetLastError() };
+        if error != 0 {
+            return Err(format!("GlobalUnlock failed with error {error}"));
+        }
+    }
+    // SAFETY: clear the last-error slot before reading it on failure.
+    unsafe {
+        SetLastError(0);
+    }
+    // SAFETY: raw is an unlocked GMEM_MOVEABLE HGLOBAL; the clipboard takes
+    // ownership on success and leaves ownership with the caller on failure.
+    let stored = unsafe { SetClipboardData(CF_UNICODETEXT, raw) };
+    if stored.is_null() {
+        return Err(format!("SetClipboardData(CF_UNICODETEXT) failed with error {}", unsafe {
+            GetLastError()
+        }));
+    }
+    buffer.disarm();
+    Ok(())
+}
+
+// ── Native balloon notifications ──────────────────────────────────────────
+
+const BALLOON_TIMEOUT_MS: u32 = 5000;
+const BALLOON_DISPLAY_MILLIS: u64 = 200;
+/// `WM_APP`: application-defined callback message (never pumped here).
+const NOTIFY_CALLBACK_MESSAGE: u32 = 0x8000;
+
+/// Removes the tray icon on drop, before the hidden owner window is destroyed.
+struct NotifyIconSession {
+    hwnd: HWND,
+    added: bool,
+}
+
+impl Drop for NotifyIconSession {
+    fn drop(&mut self) {
+        if !self.added {
+            return;
+        }
+        let mut data: NOTIFYICONDATAW = zeroed_pod();
+        data.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+        data.hWnd = self.hwnd;
+        data.uID = 1;
+        // SAFETY: hwnd is the live hidden window that owns the icon.
+        let removed = unsafe { Shell_NotifyIconW(NIM_DELETE, &data) };
+        if removed == 0 {
+            tracing::warn!("Shell_NotifyIconW(NIM_DELETE) failed with error {}", unsafe {
+                GetLastError()
+            });
+        }
+    }
+}
+
+/// Display a tray balloon on a hidden owner window, matching the legacy
+/// `NotifyIcon.ShowBalloonTip(5000)` lifetime.
+///
+/// Title and body are copied into the fixed `NOTIFYICONDATAW` UTF-16 fields
+/// (`szInfoTitle`: 63 code units, `szInfo`: 255 code units), truncated on a
+/// scalar boundary.
+pub fn send_balloon_notification(title: &str, message: &str) -> Result<(), String> {
+    let window = HiddenWindow::create()?;
+    // SAFETY: hInstance NULL selects the shared system information icon.
+    let icon_handle = unsafe { LoadIconW(std::ptr::null_mut(), IDI_INFORMATION) };
+    if icon_handle.is_null() {
+        return Err(format!("LoadIconW(IDI_INFORMATION) failed with error {}", unsafe {
+            GetLastError()
+        }));
+    }
+    let mut data: NOTIFYICONDATAW = zeroed_pod();
+    data.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+    data.hWnd = window.hwnd();
+    data.uID = 1;
+    data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    data.uCallbackMessage = NOTIFY_CALLBACK_MESSAGE;
+    data.hIcon = icon_handle;
+    write_utf16_field(title, &mut data.szTip);
+    // SAFETY: data is a fully initialized NOTIFYICONDATAW owned by this stack
+    // frame and the hidden window is live.
+    let added = unsafe { Shell_NotifyIconW(NIM_ADD, &data) };
+    if added == 0 {
+        return Err(format!("Shell_NotifyIconW(NIM_ADD) failed with error {}", unsafe {
+            GetLastError()
+        }));
+    }
+    let icon = NotifyIconSession {
+        hwnd: window.hwnd(),
+        added: true,
+    };
+    data.uFlags = NIF_INFO;
+    write_utf16_field(message, &mut data.szInfo);
+    write_utf16_field(title, &mut data.szInfoTitle);
+    data.Anonymous.uTimeout = BALLOON_TIMEOUT_MS;
+    data.dwInfoFlags = NIIF_INFO;
+    // SAFETY: data is the same live struct, now carrying NIF_INFO fields.
+    let modified = unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
+    if modified == 0 {
+        return Err(format!("Shell_NotifyIconW(NIM_MODIFY) failed with error {}", unsafe {
+            GetLastError()
+        }));
+    }
+    // Give the shell a moment to hand the balloon off before deleting the tray
+    // icon, matching the legacy NotifyIcon sleep before Dispose.
+    thread::sleep(Duration::from_millis(BALLOON_DISPLAY_MILLIS));
+    drop(icon);
+    Ok(())
 }
 
 // ── Cursor / hit testing ────────────────────────────────────────────────────
@@ -1015,7 +1934,10 @@ impl Drop for GdiBitmap {
     }
 }
 
-fn display_for_region(desktop: &VirtualDesktop, region: Rect) -> (Option<String>, Option<f32>) {
+pub(crate) fn display_for_region(
+    desktop: &VirtualDesktop,
+    region: Rect,
+) -> (Option<String>, Option<f32>) {
     let exact: Vec<usize> = desktop
         .geometry
         .displays
@@ -1295,22 +2217,9 @@ impl CaptureProvider for UnavailableCaptureProvider {
     }
 }
 
-/// Build the default native provider list (WGC/DXGI explicitly unavailable
-/// until implemented; GDI functional).
+/// Build the default native capture ladder: WGC → DXGI → GDI.
 pub fn default_capture_providers() -> Vec<Arc<dyn CaptureProvider>> {
-    vec![
-        Arc::new(UnavailableCaptureProvider::new(
-            CaptureBackendKind::Wgc,
-            "Windows.Graphics.Capture provider is not implemented in this build; \
-             the GDI ladder entry serves captures",
-        )),
-        Arc::new(UnavailableCaptureProvider::new(
-            CaptureBackendKind::Dxgi,
-            "DXGI Desktop Duplication provider is not implemented in this build; \
-             the GDI ladder entry serves captures",
-        )),
-        Arc::new(GdiCaptureProvider),
-    ]
+    crate::platform_windows::win32_capture::default_capture_providers()
 }
 
 /// Preferred backend for a service instance from the parsed switches.
@@ -2325,11 +3234,29 @@ struct WorkerSlot {
     cancelled: Arc<Mutex<HashSet<u64>>>,
 }
 
-fn worker_main(jobs: mpsc::Receiver<WorkerJob>, cancelled: Arc<Mutex<HashSet<u64>>>) {
-    // SAFETY: CoInitializeEx on a dedicated fresh thread; paired below with
-    // CoUninitialize when initialization succeeds.
+/// Owns a successful `CoInitializeEx` and balances it on drop.
+struct ComInitGuard {
+    initialized: bool,
+}
+
+impl Drop for ComInitGuard {
+    fn drop(&mut self) {
+        if self.initialized {
+            // SAFETY: paired with the successful CoInitializeEx that set this flag.
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
+/// Initialize COM (MTA) and the `IUIAutomation` walker on the calling thread.
+fn init_com_worker_state() -> (ComInitGuard, Result<ComWorkerState, String>) {
+    // SAFETY: CoInitializeEx on a dedicated thread; paired with CoUninitialize
+    // by the returned guard when initialization succeeds.
     let init = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
     let com_initialized = init.is_ok();
+    let guard = ComInitGuard { initialized: com_initialized };
     let automation: Result<IUIAutomation, String> = if com_initialized {
         // SAFETY: COM is initialized on this thread.
         unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }
@@ -2337,96 +3264,205 @@ fn worker_main(jobs: mpsc::Receiver<WorkerJob>, cancelled: Arc<Mutex<HashSet<u64
     } else {
         Err(format!("CoInitializeEx(MTA) failed: {init:?}"))
     };
-    let mut state: Result<ComWorkerState, String> = automation.and_then(|automation| {
+    let state = automation.and_then(|automation| {
         // SAFETY: COM interface is live on this thread.
         let walker = unsafe { automation.ControlViewWalker() }
             .map_err(|e| format!("ControlViewWalker failed: {e}"))?;
         Ok(ComWorkerState::new(walker, worker_instance_nonce()))
     });
+    (guard, state)
+}
+
+/// Map one worker request onto a response, sharing the in-process and
+/// out-of-process worker implementations.
+fn process_worker_request(
+    state: &mut Result<ComWorkerState, String>,
+    cancelled: &Arc<Mutex<HashSet<u64>>>,
+    request: &WorkerRequest,
+    deadline: Instant,
+) -> WorkerResponse {
+    match state.as_mut() {
+        Ok(worker) => match request {
+            WorkerRequest::ReadTree {
+                request_id,
+                generation,
+                target,
+                limits,
+            } => match worker.handle_read_tree(
+                target,
+                *limits,
+                *generation,
+                *request_id,
+                cancelled,
+                deadline,
+            ) {
+                Ok(look) => WorkerResponse::Look {
+                    request_id: *request_id,
+                    generation: *generation,
+                    look,
+                },
+                Err(detail) if detail == "__cancelled__" => {
+                    WorkerResponse::Cancelled { request_id: *request_id }
+                }
+                Err(detail) => WorkerResponse::Error {
+                    request_id: *request_id,
+                    generation: *generation,
+                    detail,
+                },
+            },
+            WorkerRequest::Call { request_id, generation, call } => {
+                match worker.handle_call(*generation, call, *request_id, cancelled, deadline) {
+                    Ok(response) => WorkerResponse::CallResult {
+                        request_id: *request_id,
+                        generation: *generation,
+                        response,
+                    },
+                    Err(detail) if detail == "__cancelled__" => {
+                        WorkerResponse::Cancelled { request_id: *request_id }
+                    }
+                    Err(detail) => WorkerResponse::Error {
+                        request_id: *request_id,
+                        generation: *generation,
+                        detail,
+                    },
+                }
+            }
+            WorkerRequest::Ping { request_id, generation } => WorkerResponse::Pong {
+                request_id: *request_id,
+                generation: *generation,
+            },
+            WorkerRequest::Cancel { request_id } => {
+                WorkerResponse::Cancelled { request_id: *request_id }
+            }
+        },
+        Err(detail) => match request {
+            WorkerRequest::Ping { request_id, generation } => WorkerResponse::Error {
+                request_id: *request_id,
+                generation: *generation,
+                detail: detail.clone(),
+            },
+            WorkerRequest::ReadTree { request_id, generation, .. }
+            | WorkerRequest::Call { request_id, generation, .. } => WorkerResponse::Error {
+                request_id: *request_id,
+                generation: *generation,
+                detail: detail.clone(),
+            },
+            WorkerRequest::Cancel { request_id } => {
+                WorkerResponse::Cancelled { request_id: *request_id }
+            }
+        },
+    }
+}
+
+fn worker_main(jobs: mpsc::Receiver<WorkerJob>, cancelled: Arc<Mutex<HashSet<u64>>>) {
+    let (_com_guard, mut state) = init_com_worker_state();
     while let Ok(job) = jobs.recv() {
-        let response =
-            match state.as_mut() {
-                Ok(worker) => match &job.request {
-                    WorkerRequest::ReadTree {
-                        request_id,
-                        generation,
-                        target,
-                        limits,
-                    } => match worker.handle_read_tree(
-                        target,
-                        *limits,
-                        *generation,
-                        *request_id,
-                        &cancelled,
-                        job.deadline,
-                    ) {
-                        Ok(look) => WorkerResponse::Look {
-                            request_id: *request_id,
-                            generation: *generation,
-                            look,
-                        },
-                        Err(detail) if detail == "__cancelled__" => {
-                            WorkerResponse::Cancelled { request_id: *request_id }
-                        }
-                        Err(detail) => WorkerResponse::Error {
-                            request_id: *request_id,
-                            generation: *generation,
-                            detail,
-                        },
-                    },
-                    WorkerRequest::Call { request_id, generation, call } => match worker
-                        .handle_call(*generation, call, *request_id, &cancelled, job.deadline)
-                    {
-                        Ok(response) => WorkerResponse::CallResult {
-                            request_id: *request_id,
-                            generation: *generation,
-                            response,
-                        },
-                        Err(detail) if detail == "__cancelled__" => {
-                            WorkerResponse::Cancelled { request_id: *request_id }
-                        }
-                        Err(detail) => WorkerResponse::Error {
-                            request_id: *request_id,
-                            generation: *generation,
-                            detail,
-                        },
-                    },
-                    WorkerRequest::Ping { request_id, generation } => WorkerResponse::Pong {
-                        request_id: *request_id,
-                        generation: *generation,
-                    },
-                    WorkerRequest::Cancel { request_id } => {
-                        WorkerResponse::Cancelled { request_id: *request_id }
-                    }
-                },
-                Err(detail) => match &job.request {
-                    WorkerRequest::Ping { request_id, generation } => WorkerResponse::Error {
-                        request_id: *request_id,
-                        generation: *generation,
-                        detail: detail.clone(),
-                    },
-                    WorkerRequest::ReadTree { request_id, generation, .. }
-                    | WorkerRequest::Call { request_id, generation, .. } => WorkerResponse::Error {
-                        request_id: *request_id,
-                        generation: *generation,
-                        detail: detail.clone(),
-                    },
-                    WorkerRequest::Cancel { request_id } => {
-                        WorkerResponse::Cancelled { request_id: *request_id }
-                    }
-                },
-            };
+        let response = process_worker_request(&mut state, &cancelled, &job.request, job.deadline);
         // Receiver gone means the caller timed out; the slot was replaced.
         if job.reply.send(response).is_err() {
             tracing::debug!("native UIA worker reply dropped after caller timeout");
         }
     }
-    if com_initialized {
-        // SAFETY: paired with the successful CoInitializeEx above.
-        unsafe {
-            CoUninitialize();
+}
+
+/// Run the out-of-process UIA worker loop over stdin/stdout framed JSON until
+/// stdin closes. Returns the process exit code.
+///
+/// Protocol frames on stdin/stdout use the same 4-byte big-endian length
+/// prefix and JSON messages as [`crate::platform_windows::uia_worker`]. `Cancel`
+/// frames update the shared cancellation set without producing a response;
+/// every other request produces exactly one response frame in order.
+/// Diagnostics go to stderr only so stdout stays a pure protocol stream.
+pub fn run_uia_stdio_worker() -> i32 {
+    use crate::platform_windows::uia_worker::{decode_message, encode_message, FrameDecoder};
+    use std::io::{Read, Write};
+
+    let (com_guard, mut state) = init_com_worker_state();
+    let cancelled = Arc::new(Mutex::new(HashSet::new()));
+    let cancelled_reader = Arc::clone(&cancelled);
+    let (request_tx, request_rx) = mpsc::channel::<(WorkerRequest, Instant)>();
+    let reader = thread::Builder::new()
+        .name("uia-worker-stdin".to_string())
+        .spawn(move || {
+            let stdin = std::io::stdin();
+            let mut stdin = stdin.lock();
+            let mut decoder = FrameDecoder::new();
+            let mut buffer = [0u8; 8192];
+            loop {
+                match stdin.read(&mut buffer) {
+                    Ok(0) => break,
+                    Ok(read) => match decoder.push(&buffer[..read]) {
+                        Ok(payloads) => {
+                            for payload in payloads {
+                                let request: WorkerRequest = match decode_message(&payload) {
+                                    Ok(request) => request,
+                                    Err(error) => {
+                                        eprintln!(
+                                            "syscity-uia-worker: invalid request frame: {error}"
+                                        );
+                                        return;
+                                    }
+                                };
+                                if let WorkerRequest::Cancel { request_id } = &request {
+                                    let mut set = match cancelled_reader.lock() {
+                                        Ok(set) => set,
+                                        Err(_) => {
+                                            eprintln!(
+                                                "syscity-uia-worker: cancellation lock poisoned"
+                                            );
+                                            return;
+                                        }
+                                    };
+                                    set.insert(*request_id);
+                                    continue;
+                                }
+                                let deadline = Instant::now()
+                                    + Duration::from_millis(DEFAULT_WORKER_TIMEOUT_MS);
+                                if request_tx.send((request, deadline)).is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            eprintln!("syscity-uia-worker: invalid request frame: {error}");
+                            return;
+                        }
+                    },
+                    Err(error) => {
+                        eprintln!("syscity-uia-worker: failed reading stdin: {error}");
+                        return;
+                    }
+                }
+            }
+        });
+    if let Err(error) = reader {
+        eprintln!("syscity-uia-worker: failed to start stdin reader: {error}");
+        drop(com_guard);
+        return 1;
+    }
+    let stdout = std::io::stdout();
+    let mut stdout = stdout.lock();
+    while let Ok((request, deadline)) = request_rx.recv() {
+        let response = process_worker_request(&mut state, &cancelled, &request, deadline);
+        let frame = match encode_message(&response) {
+            Ok(frame) => frame,
+            Err(error) => {
+                eprintln!("syscity-uia-worker: failed to encode response: {error}");
+                drop(stdout);
+                drop(com_guard);
+                return 1;
+            }
+        };
+        if let Err(error) = stdout.write_all(&frame).and_then(|()| stdout.flush()) {
+            eprintln!("syscity-uia-worker: failed writing stdout: {error}");
+            drop(stdout);
+            drop(com_guard);
+            return 1;
         }
     }
+    drop(stdout);
+    drop(com_guard);
+    0
 }
 
 /// Native COM MTA UIA worker transport.

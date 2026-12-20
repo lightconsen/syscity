@@ -1,14 +1,22 @@
 //! Environment switches for the native Windows backends.
 //!
-//! Native capture, input, UIA and preflight are on by default. Operators can
-//! drop back to the legacy PowerShell-tool implementations per subsystem by
-//! setting `SYSCITY_WINDOWS_NATIVE_*=0` (or `false`/`off`/`no`). The capture
-//! backend can additionally be pinned with `SYSCITY_WINDOWS_CAPTURE=gdi`,
-//! `dxgi` or `wgc`; an unknown value is ignored with a warning so a typo
-//! cannot silently disable native capture.
+//! Native capture, input, UIA, preflight, window management, clipboard and
+//! notifications are on by default. Operators can drop back to the legacy
+//! PowerShell-tool implementations per subsystem by setting
+//! `SYSCITY_WINDOWS_NATIVE_*=0` (or `false`/`off`/`no`). The capture backend
+//! can additionally be pinned with `SYSCITY_WINDOWS_CAPTURE=gdi`, `dxgi` or
+//! `wgc`; an unknown value is ignored with a warning so a typo cannot
+//! silently disable native capture.
+//!
+//! Native UIA defaults to the out-of-process worker binary
+//! (`syscity-uia-worker`), resolved from `SYSCITY_WINDOWS_UIA_WORKER` or next
+//! to the running executable. `SYSCITY_WINDOWS_UIA_INPROCESS=1` is the explicit
+//! limited fallback that runs `IUIAutomation` on an in-process MTA thread.
 //!
 //! Parsing is isolated in [`WindowsNativeSwitches::from_lookup`] so unit tests
 //! can exercise every switch without mutating process environment.
+
+use std::path::PathBuf;
 
 use crate::platform_windows::capture::CaptureBackendKind;
 
@@ -17,6 +25,11 @@ pub const CAPTURE_BACKEND_ENV: &str = "SYSCITY_WINDOWS_CAPTURE";
 pub const NATIVE_INPUT_ENV: &str = "SYSCITY_WINDOWS_NATIVE_INPUT";
 pub const NATIVE_UIA_ENV: &str = "SYSCITY_WINDOWS_NATIVE_UIA";
 pub const NATIVE_PREFLIGHT_ENV: &str = "SYSCITY_WINDOWS_NATIVE_PREFLIGHT";
+pub const NATIVE_WINDOW_MANAGEMENT_ENV: &str = "SYSCITY_WINDOWS_NATIVE_WINDOW_MGMT";
+pub const NATIVE_CLIPBOARD_ENV: &str = "SYSCITY_WINDOWS_NATIVE_CLIPBOARD";
+pub const NATIVE_NOTIFICATION_ENV: &str = "SYSCITY_WINDOWS_NATIVE_NOTIFICATION";
+pub const UIA_INPROCESS_ENV: &str = "SYSCITY_WINDOWS_UIA_INPROCESS";
+pub const UIA_WORKER_ENV: &str = "SYSCITY_WINDOWS_UIA_WORKER";
 
 /// Parsed switches for one adapter instance.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,6 +39,14 @@ pub struct WindowsNativeSwitches {
     pub native_input: bool,
     pub native_uia: bool,
     pub native_preflight: bool,
+    pub native_window_management: bool,
+    pub native_clipboard: bool,
+    pub native_notification: bool,
+    /// Explicit limited fallback: run UIA in-process on an MTA thread instead
+    /// of the out-of-process worker binary. Off by default.
+    pub uia_inprocess_fallback: bool,
+    /// Optional path override for the `syscity-uia-worker` executable.
+    pub uia_worker_program: Option<PathBuf>,
 }
 
 impl Default for WindowsNativeSwitches {
@@ -36,6 +57,11 @@ impl Default for WindowsNativeSwitches {
             native_input: true,
             native_uia: true,
             native_preflight: true,
+            native_window_management: true,
+            native_clipboard: true,
+            native_notification: true,
+            uia_inprocess_fallback: false,
+            uia_worker_program: None,
         }
     }
 }
@@ -72,6 +98,26 @@ impl WindowsNativeSwitches {
         if let Some(value) = lookup(NATIVE_PREFLIGHT_ENV) {
             switches.native_preflight = parse_bool(&value).unwrap_or(true);
         }
+        if let Some(value) = lookup(NATIVE_WINDOW_MANAGEMENT_ENV) {
+            switches.native_window_management = parse_bool(&value).unwrap_or(true);
+        }
+        if let Some(value) = lookup(NATIVE_CLIPBOARD_ENV) {
+            switches.native_clipboard = parse_bool(&value).unwrap_or(true);
+        }
+        if let Some(value) = lookup(NATIVE_NOTIFICATION_ENV) {
+            switches.native_notification = parse_bool(&value).unwrap_or(true);
+        }
+        if let Some(value) = lookup(UIA_INPROCESS_ENV) {
+            switches.uia_inprocess_fallback = parse_bool(&value).unwrap_or(false);
+        }
+        if let Some(value) = lookup(UIA_WORKER_ENV) {
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                tracing::warn!("ignoring empty {UIA_WORKER_ENV}; using worker discovery");
+            } else {
+                switches.uia_worker_program = Some(PathBuf::from(trimmed));
+            }
+        }
         switches
     }
 
@@ -83,6 +129,11 @@ impl WindowsNativeSwitches {
             native_input: false,
             native_uia: false,
             native_preflight: false,
+            native_window_management: false,
+            native_clipboard: false,
+            native_notification: false,
+            uia_inprocess_fallback: false,
+            uia_worker_program: None,
         }
     }
 }
@@ -117,6 +168,11 @@ mod tests {
         assert!(parsed.native_input);
         assert!(parsed.native_uia);
         assert!(parsed.native_preflight);
+        assert!(parsed.native_window_management);
+        assert!(parsed.native_clipboard);
+        assert!(parsed.native_notification);
+        assert!(!parsed.uia_inprocess_fallback);
+        assert_eq!(parsed.uia_worker_program, None);
         assert_eq!(parsed.capture_backend, None);
     }
 
@@ -127,11 +183,33 @@ mod tests {
             (NATIVE_INPUT_ENV, "off"),
             (NATIVE_UIA_ENV, "no"),
             (NATIVE_PREFLIGHT_ENV, "false"),
+            (NATIVE_WINDOW_MANAGEMENT_ENV, "0"),
+            (NATIVE_CLIPBOARD_ENV, "off"),
+            (NATIVE_NOTIFICATION_ENV, "false"),
         ]);
         assert!(!parsed.native_capture);
         assert!(!parsed.native_input);
         assert!(!parsed.native_uia);
         assert!(!parsed.native_preflight);
+        assert!(!parsed.native_window_management);
+        assert!(!parsed.native_clipboard);
+        assert!(!parsed.native_notification);
+    }
+
+    #[test]
+    fn uia_worker_switches_parse_explicitly() {
+        let parsed = switches(&[
+            (UIA_INPROCESS_ENV, "1"),
+            (UIA_WORKER_ENV, " C:\\tools\\syscity-uia-worker.exe "),
+        ]);
+        assert!(parsed.uia_inprocess_fallback);
+        assert_eq!(
+            parsed.uia_worker_program,
+            Some(PathBuf::from("C:\\tools\\syscity-uia-worker.exe"))
+        );
+        let defaulted = switches(&[(UIA_INPROCESS_ENV, "maybe"), (UIA_WORKER_ENV, "")]);
+        assert!(!defaulted.uia_inprocess_fallback);
+        assert_eq!(defaulted.uia_worker_program, None);
     }
 
     #[test]
@@ -164,5 +242,10 @@ mod tests {
         assert!(!legacy.native_input);
         assert!(!legacy.native_uia);
         assert!(!legacy.native_preflight);
+        assert!(!legacy.native_window_management);
+        assert!(!legacy.native_clipboard);
+        assert!(!legacy.native_notification);
+        assert!(!legacy.uia_inprocess_fallback);
+        assert_eq!(legacy.uia_worker_program, None);
     }
 }

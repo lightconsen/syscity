@@ -23,9 +23,15 @@
 //!   `WorkerGeneration` errors.
 
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::fmt;
-use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -1088,6 +1094,460 @@ impl UiaBackend for WorkerClient {
     }
 }
 
+/// One live out-of-process UIA worker, addressed by framed JSON bytes.
+pub trait WorkerProcess: Send + Sync {
+    /// Write one complete frame (4-byte length prefix plus JSON payload).
+    fn send_frame(&self, frame: &[u8]) -> Result<(), String>;
+
+    /// Wait up to `timeout` for one response payload (prefix already stripped).
+    /// `Ok(None)` means the wait elapsed before a frame arrived.
+    fn recv_frame(&self, timeout: Duration) -> Result<Option<Vec<u8>>, String>;
+
+    /// Whether the worker process is still running.
+    fn is_alive(&self) -> bool;
+
+    /// Kill and reap the worker process. Must be idempotent.
+    fn terminate(&self);
+}
+
+/// Starts fresh UIA worker processes on demand.
+pub trait WorkerProcessLauncher: Send + Sync {
+    fn launch(&self) -> Result<Arc<dyn WorkerProcess>, String>;
+
+    /// Short description used in error messages.
+    fn describe(&self) -> String;
+}
+
+/// Launches the `syscity-uia-worker` executable via stdin/stdout pipes.
+pub struct CommandWorkerLauncher {
+    program: PathBuf,
+    args: Vec<OsString>,
+}
+
+impl CommandWorkerLauncher {
+    pub fn new(program: impl Into<PathBuf>) -> Self {
+        Self {
+            program: program.into(),
+            args: Vec::new(),
+        }
+    }
+
+    pub fn with_args(mut self, args: Vec<OsString>) -> Self {
+        self.args = args;
+        self
+    }
+}
+
+impl WorkerProcessLauncher for CommandWorkerLauncher {
+    fn launch(&self) -> Result<Arc<dyn WorkerProcess>, String> {
+        let process = ChildWorkerProcess::spawn(&self.program, &self.args, &self.describe())?;
+        Ok(Arc::new(process))
+    }
+
+    fn describe(&self) -> String {
+        format!("UIA worker executable {}", self.program.display())
+    }
+}
+
+/// Locate the `syscity-uia-worker` executable.
+///
+/// An explicit override wins. Otherwise the worker is looked for next to the
+/// running executable, and, when that executable lives in Cargo's `deps`
+/// directory (integration tests), in its parent target directory. When no
+/// candidate exists the primary sibling path is returned so the spawn error
+/// names where the worker was expected.
+pub fn resolve_worker_program(
+    override_program: Option<&Path>,
+    current_exe: Option<&Path>,
+) -> PathBuf {
+    const WORKER_NAME: &str = "syscity-uia-worker.exe";
+    if let Some(program) = override_program {
+        return program.to_path_buf();
+    }
+    let Some(exe_dir) = current_exe.and_then(Path::parent) else {
+        return PathBuf::from(WORKER_NAME);
+    };
+    let primary = exe_dir.join(WORKER_NAME);
+    if primary.exists() {
+        return primary;
+    }
+    if exe_dir.file_name().is_some_and(|name| name == "deps") {
+        if let Some(target_dir) = exe_dir.parent() {
+            let sibling = target_dir.join(WORKER_NAME);
+            if sibling.exists() {
+                return sibling;
+            }
+        }
+    }
+    primary
+}
+
+/// A spawned `syscity-uia-worker` child with a background stdout reader.
+struct ChildWorkerProcess {
+    child: Mutex<Child>,
+    stdin: Mutex<Option<ChildStdin>>,
+    responses: Mutex<mpsc::Receiver<Result<Vec<u8>, String>>>,
+    terminated: AtomicBool,
+}
+
+impl ChildWorkerProcess {
+    fn spawn(program: &Path, args: &[OsString], describe: &str) -> Result<Self, String> {
+        let mut command = Command::new(program);
+        command
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
+        let mut child = command
+            .spawn()
+            .map_err(|error| format!("failed to start {describe}: {error}"))?;
+        let Some(stdin) = child.stdin.take() else {
+            terminate_child(&mut child);
+            return Err(format!("{describe} did not expose a stdin pipe"));
+        };
+        let Some(mut stdout) = child.stdout.take() else {
+            terminate_child(&mut child);
+            return Err(format!("{describe} did not expose a stdout pipe"));
+        };
+        let (sender, receiver) = mpsc::channel();
+        let reader = thread::Builder::new()
+            .name("uia-worker-stdout".to_string())
+            .spawn(move || {
+                let mut decoder = FrameDecoder::new();
+                let mut buffer = [0u8; 8192];
+                loop {
+                    match stdout.read(&mut buffer) {
+                        Ok(0) => break,
+                        Ok(read) => match decoder.push(&buffer[..read]) {
+                            Ok(frames) => {
+                                for payload in frames {
+                                    if sender.send(Ok(payload)).is_err() {
+                                        return;
+                                    }
+                                }
+                            }
+                            Err(error) => {
+                                tracing::warn!(
+                                    "[computer] UIA worker emitted an invalid frame: {error}"
+                                );
+                                if sender
+                                    .send(Err(format!(
+                                        "UIA worker emitted an invalid frame: {error}"
+                                    )))
+                                    .is_err()
+                                {
+                                    tracing::debug!(
+                                        "[computer] dropped UIA worker frame error: receiver gone"
+                                    );
+                                }
+                                return;
+                            }
+                        },
+                        Err(error) => {
+                            tracing::warn!("[computer] failed reading UIA worker stdout: {error}");
+                            if sender
+                                .send(Err(format!("failed reading UIA worker stdout: {error}")))
+                                .is_err()
+                            {
+                                tracing::debug!(
+                                    "[computer] dropped UIA worker read error: receiver gone"
+                                );
+                            }
+                            return;
+                        }
+                    }
+                }
+            })
+            .map_err(|error| {
+                terminate_child(&mut child);
+                format!("failed to start UIA worker stdout reader: {error}")
+            })?;
+        // The reader exits on EOF once the child closes stdout; detach it.
+        drop(reader);
+        Ok(Self {
+            child: Mutex::new(child),
+            stdin: Mutex::new(Some(stdin)),
+            responses: Mutex::new(receiver),
+            terminated: AtomicBool::new(false),
+        })
+    }
+}
+
+impl WorkerProcess for ChildWorkerProcess {
+    fn send_frame(&self, frame: &[u8]) -> Result<(), String> {
+        let mut guard = match self.stdin.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => {
+                tracing::warn!("[computer] UIA worker stdin lock poisoned");
+                poisoned.into_inner()
+            }
+        };
+        let Some(stdin) = guard.as_mut() else {
+            return Err("UIA worker stdin is closed".to_string());
+        };
+        stdin
+            .write_all(frame)
+            .and_then(|()| stdin.flush())
+            .map_err(|error| format!("failed writing to UIA worker stdin: {error}"))
+    }
+
+    fn recv_frame(&self, timeout: Duration) -> Result<Option<Vec<u8>>, String> {
+        let receiver = match self.responses.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => {
+                tracing::warn!("[computer] UIA worker response lock poisoned");
+                poisoned.into_inner()
+            }
+        };
+        match receiver.recv_timeout(timeout) {
+            Ok(item) => item.map(Some),
+            Err(mpsc::RecvTimeoutError::Timeout) => Ok(None),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                Err("UIA worker process closed stdout".to_string())
+            }
+        }
+    }
+
+    fn is_alive(&self) -> bool {
+        if self.terminated.load(Ordering::SeqCst) {
+            return false;
+        }
+        let mut guard = match self.child.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => {
+                tracing::warn!("[computer] UIA worker child lock poisoned");
+                poisoned.into_inner()
+            }
+        };
+        match guard.try_wait() {
+            Ok(None) => true,
+            Ok(Some(_)) => false,
+            Err(error) => {
+                tracing::warn!("[computer] failed to inspect UIA worker process: {error}");
+                false
+            }
+        }
+    }
+
+    fn terminate(&self) {
+        if self.terminated.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        match self.stdin.lock() {
+            Ok(mut stdin) => {
+                drop(stdin.take());
+            }
+            Err(poisoned) => {
+                tracing::warn!("[computer] UIA worker stdin lock poisoned during shutdown");
+                drop(poisoned.into_inner().take());
+            }
+        }
+        let mut guard = match self.child.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => {
+                tracing::warn!("[computer] UIA worker child lock poisoned during shutdown");
+                poisoned.into_inner()
+            }
+        };
+        terminate_child(&mut guard);
+    }
+}
+
+/// Best-effort kill and reap for a worker child; failures are logged, never
+/// silently dropped.
+fn terminate_child(child: &mut Child) {
+    match child.try_wait() {
+        Ok(Some(_)) => return,
+        Ok(None) => {}
+        Err(error) => {
+            tracing::warn!("[computer] failed to inspect UIA worker process: {error}");
+        }
+    }
+    if let Err(error) = child.kill() {
+        tracing::warn!("[computer] failed to kill UIA worker process: {error}");
+    }
+    if let Err(error) = child.wait() {
+        tracing::warn!("[computer] failed to reap UIA worker process: {error}");
+    }
+}
+
+/// Out-of-process UIA transport. One worker process is kept alive across
+/// requests and replaced after a timeout, crash, or protocol violation.
+pub struct ProcessUiaTransport {
+    launcher: Arc<dyn WorkerProcessLauncher>,
+    timeout_ms: u64,
+    round_trip_lock: Mutex<()>,
+    slot: Mutex<Option<Arc<dyn WorkerProcess>>>,
+}
+
+impl ProcessUiaTransport {
+    pub fn with_command(program: impl Into<PathBuf>, timeout_ms: u64) -> Self {
+        let launcher: Arc<dyn WorkerProcessLauncher> =
+            Arc::new(CommandWorkerLauncher::new(program));
+        Self::with_launcher(launcher, timeout_ms)
+    }
+
+    pub fn with_launcher(launcher: Arc<dyn WorkerProcessLauncher>, timeout_ms: u64) -> Self {
+        Self {
+            launcher,
+            timeout_ms,
+            round_trip_lock: Mutex::new(()),
+            slot: Mutex::new(None),
+        }
+    }
+
+    pub fn has_worker(&self) -> bool {
+        let slot = match self.slot.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => {
+                tracing::warn!("[computer] UIA transport slot lock poisoned");
+                poisoned.into_inner()
+            }
+        };
+        slot.as_ref().is_some_and(|process| process.is_alive())
+    }
+
+    /// Terminate any live worker; the next round trip launches a fresh one.
+    pub fn shutdown(&self) {
+        self.discard_worker();
+    }
+
+    fn discard_worker(&self) {
+        let process = {
+            let mut slot = match self.slot.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => {
+                    tracing::warn!("[computer] UIA transport slot lock poisoned");
+                    poisoned.into_inner()
+                }
+            };
+            slot.take()
+        };
+        if let Some(process) = process {
+            process.terminate();
+        }
+    }
+
+    /// Return a live worker, launching a replacement when the old one exited.
+    fn ensure_worker(&self) -> Result<Arc<dyn WorkerProcess>, UiaBackendError> {
+        let mut slot = match self.slot.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => {
+                tracing::warn!("[computer] UIA transport slot lock poisoned");
+                poisoned.into_inner()
+            }
+        };
+        if let Some(existing) = slot.as_ref() {
+            if existing.is_alive() {
+                return Ok(Arc::clone(existing));
+            }
+            tracing::warn!("[computer] UIA worker process exited; restarting it");
+            if let Some(dead) = slot.take() {
+                dead.terminate();
+            }
+        }
+        let launched = self.launcher.launch().map_err(|detail| {
+            UiaBackendError::Unavailable(format!("{}: {detail}", self.launcher.describe()))
+        })?;
+        *slot = Some(Arc::clone(&launched));
+        Ok(launched)
+    }
+}
+
+impl WorkerTransport for ProcessUiaTransport {
+    fn round_trip(
+        &self,
+        request: &WorkerRequest,
+        timeout_ms: u64,
+    ) -> Result<Option<WorkerResponse>, UiaBackendError> {
+        let _serial = self.round_trip_lock.lock().map_err(|_| {
+            UiaBackendError::Protocol("UIA transport round-trip lock poisoned".to_string())
+        })?;
+        let timeout = Duration::from_millis(timeout_ms.max(1).min(self.timeout_ms.max(1)));
+        let process = self.ensure_worker()?;
+        let frame = encode_message(request)
+            .map_err(|error| UiaBackendError::Protocol(format!("encode request: {error}")))?;
+        if let Err(detail) = process.send_frame(&frame) {
+            self.discard_worker();
+            return Err(UiaBackendError::Unavailable(detail));
+        }
+        let deadline = Instant::now() + timeout;
+        let now = Instant::now();
+        if now >= deadline {
+            self.discard_worker();
+            return Err(UiaBackendError::Timeout);
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        match process.recv_frame(remaining) {
+            Ok(Some(payload)) => {
+                let decoded: Result<WorkerResponse, _> = decode_message(&payload);
+                let response = match decoded {
+                    Ok(response) => response,
+                    Err(error) => {
+                        self.discard_worker();
+                        return Err(UiaBackendError::Protocol(format!(
+                            "decode worker response: {error}"
+                        )));
+                    }
+                };
+                if response.request_id() != request.request_id() {
+                    self.discard_worker();
+                    return Err(UiaBackendError::Protocol(format!(
+                        "response request {} does not match request {}",
+                        response.request_id(),
+                        request.request_id()
+                    )));
+                }
+                Ok(Some(response))
+            }
+            Ok(None) => {
+                self.discard_worker();
+                Err(UiaBackendError::Timeout)
+            }
+            Err(detail) => {
+                self.discard_worker();
+                Err(UiaBackendError::Unavailable(detail))
+            }
+        }
+    }
+
+    fn notify(&self, request: &WorkerRequest) -> Result<(), UiaBackendError> {
+        if !matches!(request, WorkerRequest::Cancel { .. }) {
+            return Ok(());
+        }
+        let process = {
+            let slot = match self.slot.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => {
+                    tracing::warn!("[computer] UIA transport slot lock poisoned");
+                    poisoned.into_inner()
+                }
+            };
+            match slot.as_ref() {
+                Some(process) if process.is_alive() => Arc::clone(process),
+                _ => return Ok(()),
+            }
+        };
+        let frame = encode_message(request)
+            .map_err(|error| UiaBackendError::Protocol(format!("encode cancel: {error}")))?;
+        process
+            .send_frame(&frame)
+            .map_err(UiaBackendError::Unavailable)
+    }
+}
+
+impl Drop for ProcessUiaTransport {
+    fn drop(&mut self) {
+        self.discard_worker();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1754,5 +2214,510 @@ mod tests {
             .expect("invoke after restart");
         assert!(outcome.accepted);
         assert_eq!(outcome.generation, 2);
+    }
+}
+
+#[cfg(test)]
+mod process_tests {
+    use super::*;
+    use crate::platform_windows::root::WindowIdentity;
+    use crate::platform_windows::uia::{
+        LookTarget, RawLook, TreeLimits, UiaBackend, UiaCall, UiaCallOp, UiaCallResponse,
+    };
+    use std::collections::VecDeque;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::{Condvar, Mutex};
+
+    #[derive(Debug, Clone, Copy)]
+    enum FakeBehavior {
+        Auto,
+        OffsetGeneration(u64),
+        OffsetRequestId(u64),
+        Malformed,
+        Hang,
+        ExitOnSend,
+    }
+
+    struct FakeWorker {
+        sent: Mutex<Vec<WorkerRequest>>,
+        behaviors: Mutex<VecDeque<FakeBehavior>>,
+        ready: Mutex<VecDeque<Result<Vec<u8>, String>>>,
+        ready_cv: Condvar,
+        alive: AtomicBool,
+        terminated: AtomicBool,
+    }
+
+    impl FakeWorker {
+        fn new(behaviors: Vec<FakeBehavior>) -> Self {
+            Self {
+                sent: Mutex::new(Vec::new()),
+                behaviors: Mutex::new(behaviors.into()),
+                ready: Mutex::new(VecDeque::new()),
+                ready_cv: Condvar::new(),
+                alive: AtomicBool::new(true),
+                terminated: AtomicBool::new(false),
+            }
+        }
+
+        fn sent(&self) -> Vec<WorkerRequest> {
+            self.sent.lock().expect("sent lock").clone()
+        }
+
+        fn was_terminated(&self) -> bool {
+            self.terminated.load(Ordering::SeqCst)
+        }
+    }
+
+    fn payload_of(response: &WorkerResponse) -> Vec<u8> {
+        let frame = encode_message(response).expect("encode response");
+        decode_frame(&frame).expect("strip response prefix")
+    }
+
+    fn auto_response(
+        request: &WorkerRequest,
+        generation_offset: u64,
+        request_id_offset: u64,
+    ) -> Option<WorkerResponse> {
+        match request {
+            WorkerRequest::ReadTree { request_id, generation, .. } => {
+                let generation = generation.wrapping_add(generation_offset);
+                Some(WorkerResponse::Look {
+                    request_id: request_id.wrapping_add(request_id_offset),
+                    generation,
+                    look: RawLook {
+                        worker_generation: generation,
+                        look_id: None,
+                        roots: Vec::new(),
+                        truncated: false,
+                        window_title: None,
+                    },
+                })
+            }
+            WorkerRequest::Call { request_id, generation, .. } => {
+                Some(WorkerResponse::CallResult {
+                    request_id: request_id.wrapping_add(request_id_offset),
+                    generation: generation.wrapping_add(generation_offset),
+                    response: UiaCallResponse::Ack,
+                })
+            }
+            WorkerRequest::Ping { request_id, generation } => Some(WorkerResponse::Pong {
+                request_id: request_id.wrapping_add(request_id_offset),
+                generation: generation.wrapping_add(generation_offset),
+            }),
+            WorkerRequest::Cancel { .. } => None,
+        }
+    }
+
+    impl WorkerProcess for FakeWorker {
+        fn send_frame(&self, frame: &[u8]) -> Result<(), String> {
+            let payload = decode_frame(frame).map_err(|error| error.to_string())?;
+            let request: WorkerRequest =
+                decode_message(&payload).map_err(|error| error.to_string())?;
+            self.sent.lock().expect("sent lock").push(request.clone());
+            if matches!(request, WorkerRequest::Cancel { .. }) {
+                return Ok(());
+            }
+            let behavior = self
+                .behaviors
+                .lock()
+                .expect("behaviors lock")
+                .pop_front()
+                .unwrap_or(FakeBehavior::Auto);
+            let mut queue = self.ready.lock().expect("ready lock");
+            match behavior {
+                FakeBehavior::Auto => {
+                    if let Some(response) = auto_response(&request, 0, 0) {
+                        queue.push_back(Ok(payload_of(&response)));
+                    }
+                }
+                FakeBehavior::OffsetGeneration(offset) => {
+                    if let Some(response) = auto_response(&request, offset, 0) {
+                        queue.push_back(Ok(payload_of(&response)));
+                    }
+                }
+                FakeBehavior::OffsetRequestId(offset) => {
+                    if let Some(response) = auto_response(&request, 0, offset) {
+                        queue.push_back(Ok(payload_of(&response)));
+                    }
+                }
+                FakeBehavior::Malformed => queue.push_back(Ok(b"not-json".to_vec())),
+                FakeBehavior::Hang => {}
+                FakeBehavior::ExitOnSend => {
+                    self.alive.store(false, Ordering::SeqCst);
+                    queue.push_back(Err("UIA worker process closed stdout".to_string()));
+                }
+            }
+            drop(queue);
+            self.ready_cv.notify_all();
+            Ok(())
+        }
+
+        fn recv_frame(&self, timeout: Duration) -> Result<Option<Vec<u8>>, String> {
+            let mut queue = self.ready.lock().expect("ready lock");
+            let deadline = Instant::now() + timeout;
+            loop {
+                if let Some(item) = queue.pop_front() {
+                    return item.map(Some);
+                }
+                if !self.alive.load(Ordering::SeqCst) {
+                    return Err("UIA worker process closed stdout".to_string());
+                }
+                let now = Instant::now();
+                if now >= deadline {
+                    return Ok(None);
+                }
+                let (guard, _) = self
+                    .ready_cv
+                    .wait_timeout(queue, deadline - now)
+                    .expect("condvar wait");
+                queue = guard;
+            }
+        }
+
+        fn is_alive(&self) -> bool {
+            self.alive.load(Ordering::SeqCst) && !self.terminated.load(Ordering::SeqCst)
+        }
+
+        fn terminate(&self) {
+            if self.terminated.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            self.alive.store(false, Ordering::SeqCst);
+            self.ready_cv.notify_all();
+        }
+    }
+
+    struct FakeLauncher {
+        description: String,
+        script: Mutex<VecDeque<Result<Vec<FakeBehavior>, String>>>,
+        launches: AtomicUsize,
+        workers: Mutex<Vec<Arc<FakeWorker>>>,
+    }
+
+    impl FakeLauncher {
+        fn new() -> Self {
+            Self {
+                description: "fake UIA worker".to_string(),
+                script: Mutex::new(VecDeque::new()),
+                launches: AtomicUsize::new(0),
+                workers: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn push_worker(&self, behaviors: Vec<FakeBehavior>) {
+            self.script
+                .lock()
+                .expect("script lock")
+                .push_back(Ok(behaviors));
+        }
+
+        fn push_launch_error(&self, detail: &str) {
+            self.script
+                .lock()
+                .expect("script lock")
+                .push_back(Err(detail.to_string()));
+        }
+
+        fn launches(&self) -> usize {
+            self.launches.load(Ordering::SeqCst)
+        }
+
+        fn worker(&self, index: usize) -> Arc<FakeWorker> {
+            self.workers.lock().expect("workers lock")[index].clone()
+        }
+    }
+
+    impl WorkerProcessLauncher for FakeLauncher {
+        fn launch(&self) -> Result<Arc<dyn WorkerProcess>, String> {
+            self.launches.fetch_add(1, Ordering::SeqCst);
+            let outcome = self
+                .script
+                .lock()
+                .expect("script lock")
+                .pop_front()
+                .unwrap_or_else(|| Ok(Vec::new()));
+            match outcome {
+                Ok(behaviors) => {
+                    let worker = Arc::new(FakeWorker::new(behaviors));
+                    self.workers
+                        .lock()
+                        .expect("workers lock")
+                        .push(Arc::clone(&worker));
+                    Ok(worker)
+                }
+                Err(detail) => Err(detail),
+            }
+        }
+
+        fn describe(&self) -> String {
+            self.description.clone()
+        }
+    }
+
+    fn target() -> LookTarget {
+        LookTarget::new(WindowIdentity::new(0xbeef, 7331, 5))
+    }
+
+    fn sample_call() -> UiaCall {
+        UiaCall {
+            look_id: "ulook_x".to_string(),
+            path: vec![0, 0],
+            op: UiaCallOp::Invoke,
+        }
+    }
+
+    fn client_and_transport(
+        launcher: &Arc<FakeLauncher>,
+        timeout_ms: u64,
+    ) -> (WorkerClient, Arc<ProcessUiaTransport>) {
+        let transport = Arc::new(ProcessUiaTransport::with_launcher(launcher.clone(), timeout_ms));
+        let client = WorkerClient::new(Arc::clone(&transport) as Arc<dyn WorkerTransport>);
+        (client, transport)
+    }
+
+    #[test]
+    fn framed_requests_round_trip_and_reuse_one_worker() {
+        let launcher = Arc::new(FakeLauncher::new());
+        let (client, transport) = client_and_transport(&launcher, 200);
+
+        let look = client
+            .read_look(&target(), TreeLimits::default(), 1)
+            .expect("read tree");
+        assert_eq!(look.worker_generation, 1);
+        let response = client.call(1, &sample_call()).expect("call");
+        assert_eq!(response, UiaCallResponse::Ack);
+        client.ping().expect("ping");
+
+        assert_eq!(launcher.launches(), 1);
+        assert!(transport.has_worker());
+        let sent = launcher.worker(0).sent();
+        assert_eq!(sent.len(), 3);
+        assert!(matches!(
+            &sent[0],
+            WorkerRequest::ReadTree { generation: 1, target: sent_target, .. } if *sent_target == target()
+        ));
+        assert!(matches!(
+            &sent[1],
+            WorkerRequest::Call { generation: 1, call, .. } if *call == sample_call()
+        ));
+        assert!(matches!(sent[2], WorkerRequest::Ping { generation: 1, .. }));
+        assert!(!launcher.worker(0).was_terminated());
+    }
+
+    #[test]
+    fn timeout_kills_worker_and_next_request_respawns() {
+        let launcher = Arc::new(FakeLauncher::new());
+        launcher.push_worker(vec![FakeBehavior::Hang]);
+        let (client, transport) = client_and_transport(&launcher, 25);
+
+        let error = client.ping().expect_err("hang must time out");
+        assert_eq!(error, UiaBackendError::Timeout);
+        assert_eq!(launcher.launches(), 1);
+        assert!(launcher.worker(0).was_terminated());
+        assert!(!transport.has_worker());
+
+        client.ping().expect("respawned worker answers ping");
+        assert_eq!(launcher.launches(), 2);
+        assert!(transport.has_worker());
+        assert!(!launcher.worker(1).was_terminated());
+    }
+
+    #[test]
+    fn launch_failure_is_unavailable_and_recovers_when_binary_appears() {
+        let launcher = Arc::new(FakeLauncher::new());
+        launcher.push_launch_error("No such file or directory");
+        let (client, transport) = client_and_transport(&launcher, 100);
+
+        let error = client.ping().expect_err("missing worker");
+        match error {
+            UiaBackendError::Unavailable(detail) => {
+                assert!(detail.contains("fake UIA worker"), "{detail}");
+                assert!(detail.contains("No such file or directory"), "{detail}");
+            }
+            other => panic!("expected Unavailable, got {other:?}"),
+        }
+        assert_eq!(launcher.launches(), 1);
+        assert!(!transport.has_worker());
+
+        launcher.push_worker(Vec::new());
+        client
+            .ping()
+            .expect("worker available after launch succeeds");
+        assert_eq!(launcher.launches(), 2);
+    }
+
+    #[test]
+    fn child_exit_is_unavailable_and_respawns() {
+        let launcher = Arc::new(FakeLauncher::new());
+        launcher.push_worker(vec![FakeBehavior::ExitOnSend]);
+        let (client, transport) = client_and_transport(&launcher, 100);
+
+        let error = client.ping().expect_err("child exited");
+        match error {
+            UiaBackendError::Unavailable(detail) => {
+                assert!(detail.contains("closed stdout"), "{detail}")
+            }
+            other => panic!("expected Unavailable, got {other:?}"),
+        }
+        assert!(launcher.worker(0).was_terminated());
+        assert!(!transport.has_worker());
+
+        client.ping().expect("fresh worker after exit");
+        assert_eq!(launcher.launches(), 2);
+    }
+
+    #[test]
+    fn mismatched_request_id_kills_worker() {
+        let launcher = Arc::new(FakeLauncher::new());
+        launcher.push_worker(vec![FakeBehavior::OffsetRequestId(1)]);
+        let (client, transport) = client_and_transport(&launcher, 100);
+
+        let error = client.ping().expect_err("request id mismatch");
+        match error {
+            UiaBackendError::Protocol(detail) => {
+                assert!(detail.contains("does not match"), "{detail}")
+            }
+            other => panic!("expected Protocol, got {other:?}"),
+        }
+        assert!(launcher.worker(0).was_terminated());
+        assert!(!transport.has_worker());
+
+        client
+            .ping()
+            .expect("fresh worker after protocol violation");
+        assert_eq!(launcher.launches(), 2);
+    }
+
+    #[test]
+    fn malformed_response_frame_is_protocol_error() {
+        let launcher = Arc::new(FakeLauncher::new());
+        launcher.push_worker(vec![FakeBehavior::Malformed]);
+        let (client, transport) = client_and_transport(&launcher, 100);
+
+        let error = client.ping().expect_err("malformed json");
+        match error {
+            UiaBackendError::Protocol(detail) => {
+                assert!(detail.contains("decode worker response"), "{detail}")
+            }
+            other => panic!("expected Protocol, got {other:?}"),
+        }
+        assert!(launcher.worker(0).was_terminated());
+        assert!(!transport.has_worker());
+    }
+
+    #[test]
+    fn stale_generation_response_is_rejected_by_client() {
+        let launcher = Arc::new(FakeLauncher::new());
+        launcher.push_worker(vec![FakeBehavior::OffsetGeneration(1)]);
+        let (client, _transport) = client_and_transport(&launcher, 100);
+
+        let error = client.ping().expect_err("stale generation");
+        assert!(
+            matches!(error, UiaBackendError::WorkerGeneration { expected: 1, actual: 2 }),
+            "unexpected error: {error:?}"
+        );
+    }
+
+    #[test]
+    fn restart_advances_generation_and_rejects_old_generation_requests() {
+        let launcher = Arc::new(FakeLauncher::new());
+        launcher.push_worker(vec![FakeBehavior::Auto]);
+        let (client, transport) = client_and_transport(&launcher, 100);
+
+        assert_eq!(client.generation().expect("generation"), 1);
+        assert_eq!(client.restart().expect("restart"), 2);
+        let look = client
+            .read_look(&target(), TreeLimits::default(), 2)
+            .expect("read tree with new generation");
+        assert_eq!(look.worker_generation, 2);
+
+        let error = client
+            .read_look(&target(), TreeLimits::default(), 1)
+            .expect_err("old generation refused");
+        assert_eq!(error, UiaBackendError::WorkerGeneration { expected: 1, actual: 2 });
+        let sent = launcher.worker(0).sent();
+        assert_eq!(sent.len(), 1, "stale request must not reach the worker");
+        assert!(matches!(&sent[0], WorkerRequest::ReadTree { generation: 2, .. }));
+
+        transport.shutdown();
+        assert!(!transport.has_worker());
+        assert!(launcher.worker(0).was_terminated());
+    }
+
+    #[test]
+    fn cancel_notify_sends_frame_without_spawning_and_shutdown_cleans_up() {
+        let launcher = Arc::new(FakeLauncher::new());
+        let (client, transport) = client_and_transport(&launcher, 100);
+
+        transport
+            .notify(&WorkerRequest::Cancel { request_id: 7 })
+            .expect("cancel with no worker is a no-op");
+        assert_eq!(launcher.launches(), 0);
+        assert!(!transport.has_worker());
+
+        client.ping().expect("ping spawns worker");
+        assert_eq!(launcher.launches(), 1);
+        transport
+            .notify(&WorkerRequest::Cancel { request_id: 9 })
+            .expect("cancel reaches live worker");
+        let sent = launcher.worker(0).sent();
+        assert!(matches!(sent.last(), Some(WorkerRequest::Cancel { request_id: 9 })));
+
+        transport.shutdown();
+        assert!(!transport.has_worker());
+        assert!(launcher.worker(0).was_terminated());
+        transport.shutdown();
+        assert!(launcher.worker(0).was_terminated());
+    }
+
+    #[test]
+    fn drop_terminates_live_worker() {
+        let launcher = Arc::new(FakeLauncher::new());
+        {
+            let (client, _transport) = client_and_transport(&launcher, 100);
+            client.ping().expect("ping spawns worker");
+            assert_eq!(launcher.launches(), 1);
+            assert!(!launcher.worker(0).was_terminated());
+        }
+        assert!(launcher.worker(0).was_terminated());
+    }
+
+    #[test]
+    fn worker_program_resolution_prefers_override_then_sibling_then_deps_parent() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let override_path = temp.path().join("custom-worker.exe");
+        assert_eq!(
+            resolve_worker_program(Some(&override_path), Some(&temp.path().join("app.exe"))),
+            override_path
+        );
+
+        let bin_dir = temp.path().join("debug");
+        std::fs::create_dir_all(&bin_dir).expect("debug dir");
+        let app = bin_dir.join("syscity.exe");
+        assert_eq!(
+            resolve_worker_program(None, Some(&app)),
+            bin_dir.join("syscity-uia-worker.exe")
+        );
+
+        let sibling = bin_dir.join("syscity-uia-worker.exe");
+        std::fs::write(&sibling, b"").expect("worker placeholder");
+        assert_eq!(resolve_worker_program(None, Some(&app)), sibling);
+
+        let deps_dir = bin_dir.join("deps");
+        std::fs::create_dir_all(&deps_dir).expect("deps dir");
+        let dll_bin = deps_dir.join("integration_test.exe");
+        assert_eq!(
+            resolve_worker_program(None, Some(&dll_bin)),
+            bin_dir.join("syscity-uia-worker.exe")
+        );
+
+        let orphan_deps = temp.path().join("other").join("deps");
+        std::fs::create_dir_all(&orphan_deps).expect("orphan deps dir");
+        assert_eq!(
+            resolve_worker_program(None, Some(&orphan_deps.join("test.exe"))),
+            orphan_deps.join("syscity-uia-worker.exe")
+        );
+
+        assert_eq!(resolve_worker_program(None, None), PathBuf::from("syscity-uia-worker.exe"));
     }
 }
