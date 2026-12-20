@@ -229,6 +229,8 @@ jobs:
   build-desktop:
     name: Build Desktop Apps
     runs-on: ${{ matrix.os }}
+    # Stable OIDC subject for the Entra federated credential across all tags.
+    environment: release
     timeout-minutes: 150
     # Azure Artifact Signing authenticates with GitHub OIDC on the Windows
     # runner; contents:read stays the only repo permission needed.

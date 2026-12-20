@@ -48,10 +48,10 @@ Repository variables (non-secret resource names):
 | `AZURE_ARTIFACT_SIGNING_ACCOUNT_NAME` | Artifact Signing account name |
 | `AZURE_ARTIFACT_SIGNING_CERTIFICATE_PROFILE_NAME` | Certificate profile name (e.g. the public-trust profile) |
 
-The federated credential subject must match the ref that triggers the release
-(a tag ref such as `repo:lightconsen/syscity:ref:refs/tags/v0.3.30`, or a
-GitHub environment subject if you route releases through one). The job grants
-`id-token: write` only for this OIDC exchange.
+The `build-desktop` job runs in the GitHub `release` environment, so the
+federated credential uses the stable environment subject
+`repo:lightconsen/syscity:environment:release` (works for every release tag).
+The job grants `id-token: write` only for this OIDC exchange.
 
 **Apple (Developer ID):** see [macOS signing](#macos-signing) for what each one
 does and how to rotate it.
