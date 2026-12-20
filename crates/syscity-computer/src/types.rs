@@ -3,7 +3,7 @@
 //! These types hide platform differences (xdotool vs SendKeys vs AXUIElement)
 //! behind a unified interface used by the Agent / Planner layers.
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::Digest;
 
 use crate::element_index::ActionTarget;
@@ -294,7 +294,7 @@ impl Rect {
 /// `Absent` is an answer, not a gap: the element does not publish this
 /// property (a static label has no `enabled`), so a gate that asks "is it
 /// disabled?" is satisfied — nothing says it is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Tri {
     /// The property was read, and has this value.
@@ -302,6 +302,7 @@ pub enum Tri {
     /// The element does not publish this property.
     Absent,
     /// The read failed, or the platform does not expose the property at all.
+    #[default]
     Unknown,
 }
 
@@ -1472,6 +1473,12 @@ impl ObservationBinding {
         }
     }
 
+    /// Record the backend-local observation sequence number.
+    pub fn with_observation_seq(mut self, observation_seq: u64) -> Self {
+        self.observation_seq = observation_seq;
+        self
+    }
+
     /// Record the display geometry the observation was taken from.
     pub fn with_display(mut self, display_id: impl Into<String>, bounds: Rect, scale: f64) -> Self {
         self.display_id = Some(display_id.into());
@@ -1546,6 +1553,17 @@ pub struct PreflightRequest {
     /// The ladder rung being preflighted, when the caller knows it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rung: Option<Rung>,
+    /// Desktop session id the caller believes it owns, when the platform
+    /// tracks session ownership (Windows desktop sessions). Optional so
+    /// adapters without a session concept ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    /// Whether the session classified the target as sensitive/protected.
+    /// Canonical session-level policy still refuses sensitive targets before
+    /// preflight unless the caller opted in; native adapters use this for
+    /// their own sensitive-control gate.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sensitive: bool,
 }
 
 impl PreflightRequest {
@@ -1559,7 +1577,33 @@ impl PreflightRequest {
             current_epoch: None,
             delivery: DeliveryMode::Foreground,
             rung: None,
+            session_id: None,
+            sensitive: false,
         }
+    }
+
+    /// Attach the desktop session id the caller believes it owns.
+    pub fn with_session_id(mut self, session_id: Option<String>) -> Self {
+        self.session_id = session_id;
+        self
+    }
+
+    /// Mark this request as targeting a sensitive/protected control.
+    pub fn with_sensitive(mut self, sensitive: bool) -> Self {
+        self.sensitive = sensitive;
+        self
+    }
+
+    /// Attach the ladder rung being preflighted.
+    pub fn with_rung(mut self, rung: Rung) -> Self {
+        self.rung = Some(rung);
+        self
+    }
+
+    /// Attach the requested delivery mode.
+    pub fn with_delivery(mut self, delivery: DeliveryMode) -> Self {
+        self.delivery = delivery;
+        self
     }
 
     /// Attach the resolved target.
@@ -1608,6 +1652,9 @@ pub struct PreflightRefusal {
     pub code: String,
     /// What the caller must do before trying again.
     pub recovery: String,
+    /// Platform detail retained by native evaluators for diagnostics.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub detail: String,
     /// What was in the way, when the backend can name it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub occluder: Option<Occluder>,
@@ -1616,15 +1663,68 @@ pub struct PreflightRefusal {
     pub current_app: Option<String>,
 }
 
+/// Input accepted as a refusal code.
+///
+/// Shared callers pass a string code and recovery text. Platform-native
+/// evaluators pass a typed [`PreflightRefusalCode`] and diagnostic detail;
+/// its default recovery guidance is filled in automatically so both collapse
+/// into the canonical refusal schema.
+pub trait PreflightCodeInput {
+    /// Split into `(code, detail, recovery)`.
+    fn refusal_parts(self, message: String) -> (String, String, String);
+}
+
+impl PreflightCodeInput for PreflightRefusalCode {
+    fn refusal_parts(self, message: String) -> (String, String, String) {
+        (self.as_str().to_string(), message, self.recovery().to_string())
+    }
+}
+
+impl PreflightCodeInput for &str {
+    fn refusal_parts(self, message: String) -> (String, String, String) {
+        (self.to_string(), String::new(), message)
+    }
+}
+
+impl PreflightCodeInput for String {
+    fn refusal_parts(self, message: String) -> (String, String, String) {
+        (self, String::new(), message)
+    }
+}
+
+impl PreflightCodeInput for &String {
+    fn refusal_parts(self, message: String) -> (String, String, String) {
+        (self.clone(), String::new(), message)
+    }
+}
+
 impl PreflightRefusal {
     /// Build a refusal with its recovery guidance.
-    pub fn new(code: impl Into<String>, recovery: impl Into<String>) -> Self {
+    pub fn new<C, M>(code: C, message: M) -> Self
+    where
+        C: PreflightCodeInput,
+        M: Into<String>,
+    {
+        let (code, detail, recovery) = code.refusal_parts(message.into());
         Self {
-            code: code.into(),
-            recovery: recovery.into(),
+            code,
+            recovery,
+            detail,
             occluder: None,
             current_app: None,
         }
+    }
+
+    /// Override the recovery guidance.
+    pub fn with_recovery(mut self, recovery: impl Into<String>) -> Self {
+        self.recovery = recovery.into();
+        self
+    }
+
+    /// Attach diagnostic detail.
+    pub fn with_detail(mut self, detail: impl Into<String>) -> Self {
+        self.detail = detail.into();
+        self
     }
 
     /// Attach the occluding element, when one was identified.
@@ -1681,6 +1781,10 @@ impl PreflightRefusal {
                 "the receiving application could not be established for the allowlist; make the \
                  target explicit or resolve the allowlist failure first"
             }
+            "input_not_ready" => {
+                "confirm held-input cleanup before sending any further input; input is blocked \
+                 until cleanup succeeds"
+            }
             _ => "re-observe the screen and re-plan the action",
         }
     }
@@ -1692,7 +1796,31 @@ impl PreflightRefusal {
 
     /// A one-line explanation suitable for an `ActionResult` message.
     pub fn summary(&self) -> String {
-        let mut line = format!("{} — {}", self.code, self.recovery);
+        let mut line = if self.detail.is_empty() {
+            format!("{} — {}", self.code, self.recovery)
+        } else {
+            format!("{}: {} — {}", self.code, self.detail, self.recovery)
+        };
+        if let Some(occluder) = &self.occluder {
+            line.push_str(&format!(" (occluded by {})", occluder.summary()));
+        }
+        if let Some(app) = &self.current_app {
+            line.push_str(&format!(" (current app: {app})"));
+        }
+        line
+    }
+
+    /// The canonical `refused: ...` message for this refusal.
+    ///
+    /// A typed code's diagnostic detail is placed between the code and the
+    /// recovery guidance; legacy string-code refusals carry their text in the
+    /// recovery field, so their message keeps the original shape.
+    pub fn message(&self) -> String {
+        let mut line = if self.detail.is_empty() {
+            format!("refused: {} — {}", self.code, self.recovery)
+        } else {
+            format!("refused: {}: {} — {}", self.code, self.detail, self.recovery)
+        };
         if let Some(occluder) = &self.occluder {
             line.push_str(&format!(" (occluded by {})", occluder.summary()));
         }
@@ -1721,9 +1849,141 @@ pub enum CleanupState {
 }
 
 impl CleanupState {
+    /// Machine-readable cleanup state name, for diagnostics and evidence.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NotNeeded => "not_needed",
+            Self::Completed => "completed",
+            Self::Pending => "pending",
+            Self::Failed => "failed",
+            Self::Unknown => "unknown",
+        }
+    }
+
     /// Whether this state permits new input.
     pub fn permits_input(self) -> bool {
         matches!(self, Self::NotNeeded | Self::Completed)
+    }
+
+    /// Whether this cleanup result blocks a new input dispatch.
+    pub fn blocks_new_input(self) -> bool {
+        !self.permits_input()
+    }
+}
+
+/// A prefix of a batch that the input backend reported accepting before it
+/// stopped. Indices are zero-based; `accepted` is the leading event count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct AcceptedInputPrefix {
+    pub requested: usize,
+    pub accepted: usize,
+}
+
+impl<'de> Deserialize<'de> for AcceptedInputPrefix {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Repr {
+            Map { requested: usize, accepted: usize },
+            Text(String),
+        }
+
+        match Repr::deserialize(deserializer)? {
+            Repr::Map { requested, accepted } => Ok(Self::new(requested, accepted)),
+            Repr::Text(text) => parse_legacy_accepted_prefix(&text).ok_or_else(|| {
+                serde::de::Error::custom(format!("invalid accepted prefix: {text}"))
+            }),
+        }
+    }
+}
+
+/// Parse the legacy `"accepted/requested"` prefix string so older serialized
+/// evidence keeps loading after the canonical typed schema replaced it.
+fn parse_legacy_accepted_prefix(text: &str) -> Option<AcceptedInputPrefix> {
+    let (accepted, requested) = text.trim().split_once('/')?;
+    Some(AcceptedInputPrefix::new(
+        requested.trim().parse().ok()?,
+        accepted.trim().parse().ok()?,
+    ))
+}
+
+impl AcceptedInputPrefix {
+    pub fn new(requested: usize, accepted: usize) -> Self {
+        Self {
+            requested,
+            accepted: accepted.min(requested),
+        }
+    }
+
+    pub fn is_partial(self) -> bool {
+        self.accepted < self.requested
+    }
+}
+
+/// Legacy Windows-native refusal codes. Shared refusals use the stable string
+/// in [`PreflightRefusal::code`]; this enum keeps the platform-native
+/// evaluator's typed codes and maps them into that canonical vocabulary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PreflightRefusalCode {
+    StaleObservation,
+    FocusChanged,
+    GeometryChanged,
+    Minimized,
+    Occluded,
+    TargetMissing,
+    WrongSession,
+    SecureDesktop,
+    UipiDenied,
+    PermissionUnavailable,
+    BackendUnavailable,
+    TargetSensitive,
+    InputNotReady,
+}
+
+impl PreflightRefusalCode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::StaleObservation => "stale_observation",
+            Self::FocusChanged => "focus_changed",
+            Self::GeometryChanged => "geometry_changed",
+            Self::Minimized => "minimized",
+            Self::Occluded => "occluded",
+            Self::TargetMissing => "target_missing",
+            Self::WrongSession => "wrong_session",
+            Self::SecureDesktop => "secure_desktop",
+            Self::UipiDenied => "uipi_denied",
+            Self::PermissionUnavailable => "permission_unavailable",
+            Self::BackendUnavailable => "backend_unavailable",
+            Self::TargetSensitive => "target_sensitive",
+            Self::InputNotReady => "input_not_ready",
+        }
+    }
+
+    /// Default recovery guidance for the code.
+    pub fn recovery(self) -> &'static str {
+        PreflightRefusal::recovery_for(self.as_str())
+    }
+}
+
+impl From<PreflightRefusalCode> for String {
+    fn from(code: PreflightRefusalCode) -> Self {
+        code.as_str().to_string()
+    }
+}
+
+impl PartialEq<PreflightRefusalCode> for String {
+    fn eq(&self, other: &PreflightRefusalCode) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl PartialEq<String> for PreflightRefusalCode {
+    fn eq(&self, other: &String) -> bool {
+        self.as_str() == other.as_str()
     }
 }
 
@@ -1848,7 +2108,7 @@ impl HeldInputState {
 
 /// Evidence attached to an action result: which rung ran and what it
 /// established.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ActionEvidence {
     pub rung: Rung,
     pub effect: ActionEffect,
@@ -1857,62 +2117,176 @@ pub struct ActionEvidence {
     /// Kept apart from `effect` because the platform usually knows this and
     /// rarely knows the effect: "delivered, unverified" must not be told as
     /// "confirmed", and must not be told as "failed" either.
-    #[serde(default)]
     pub delivery: DeliveryDisposition,
     /// Whether repeating the action is safe — derived from `delivery`, unless
     /// the adapter explicitly overrides it.
-    #[serde(default)]
     pub retry: RetryDisposition,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub escalation: Option<Escalation>,
     /// Rungs that were tried and rejected, lowest first.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tried: Vec<Rung>,
     /// What the caller must change for a refused (or half-applied) action to
     /// succeed — e.g. "re-read the UI tree and use a fresh element id".
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery: Option<String>,
     /// The element that was in the way, when the platform could name it.
     ///
     /// Present when a hit test found something other than the target at the
     /// point the action would land on. This is the difference between "the
     /// click did nothing" and "the click went to the dialog on top".
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub occluder: Option<Occluder>,
     /// Held-input cleanup status for this action.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cleanup: Option<CleanupState>,
     /// Whether the action reached native dispatch. `Some(false)` means it
     /// was refused or failed before calling the backend.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dispatched: Option<bool>,
     /// Whether a side effect may have happened even though the result is
     /// uncertain. When true a caller must re-observe, never auto-retry.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mutation_may_have_occurred: Option<bool>,
     /// A prefix of input that the backend accepted before an error/timeout.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub accepted_prefix: Option<String>,
+    pub accepted_prefix: Option<AcceptedInputPrefix>,
     /// Native backend that handled the action (`x11`, `wgc`, `uia`, ...).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backend: Option<String>,
     /// Preflight refusal that stopped the action before dispatch.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preflight_refusal: Option<PreflightRefusal>,
     /// Observation binding the action was dispatched against.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observation: Option<ObservationBinding>,
     /// Session mutation epoch when the action was considered.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mutation_epoch: Option<u64>,
     /// Pending held-input cleanup that blocks further input, if any.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held_input: Option<String>,
     /// Identifier of the filesystem rollback snapshot taken before this step,
     /// when one exists. This is only a file/directory snapshot — never a UI
     /// undo claim.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rollback_snapshot_id: Option<String>,
+}
+
+impl Serialize for ActionEvidence {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        use serde::ser::SerializeMap;
+
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("rung", &self.rung)?;
+        map.serialize_entry("effect", &self.effect)?;
+        map.serialize_entry("delivery", &self.delivery)?;
+        map.serialize_entry("retry", &self.retry)?;
+        if let Some(escalation) = &self.escalation {
+            map.serialize_entry("escalation", escalation)?;
+        }
+        if !self.tried.is_empty() {
+            map.serialize_entry("tried", &self.tried)?;
+        }
+        if let Some(recovery) = &self.recovery {
+            map.serialize_entry("recovery", recovery)?;
+        }
+        if let Some(occluder) = &self.occluder {
+            map.serialize_entry("occluder", occluder)?;
+        }
+        if let Some(cleanup) = &self.cleanup {
+            map.serialize_entry("cleanup", cleanup)?;
+        }
+        if let Some(dispatched) = &self.dispatched {
+            map.serialize_entry("dispatched", dispatched)?;
+        }
+        if let Some(may) = &self.mutation_may_have_occurred {
+            map.serialize_entry("mutation_may_have_occurred", may)?;
+        }
+        if let Some(prefix) = &self.accepted_prefix {
+            map.serialize_entry("accepted_prefix", prefix)?;
+        }
+        if let Some(backend) = &self.backend {
+            map.serialize_entry("backend", backend)?;
+            // Legacy Windows-branch key; kept so existing callers that
+            // read `native_backend` keep working.
+            map.serialize_entry("native_backend", backend)?;
+        }
+        if let Some(refusal) = &self.preflight_refusal {
+            map.serialize_entry("preflight_refusal", refusal)?;
+        }
+        if let Some(observation) = &self.observation {
+            map.serialize_entry("observation", observation)?;
+        }
+        if let Some(epoch) = &self.mutation_epoch {
+            map.serialize_entry("mutation_epoch", epoch)?;
+        }
+        if let Some(held_input) = &self.held_input {
+            map.serialize_entry("held_input", held_input)?;
+        }
+        if let Some(rollback) = &self.rollback_snapshot_id {
+            map.serialize_entry("rollback_snapshot_id", rollback)?;
+        }
+        map.end()
+    }
+}
+
+#[derive(Deserialize)]
+struct ActionEvidenceWire {
+    rung: Rung,
+    effect: ActionEffect,
+    #[serde(default)]
+    delivery: DeliveryDisposition,
+    #[serde(default)]
+    retry: RetryDisposition,
+    #[serde(default)]
+    escalation: Option<Escalation>,
+    #[serde(default)]
+    tried: Vec<Rung>,
+    #[serde(default)]
+    recovery: Option<String>,
+    #[serde(default)]
+    occluder: Option<Occluder>,
+    #[serde(default)]
+    cleanup: Option<CleanupState>,
+    #[serde(default)]
+    dispatched: Option<bool>,
+    #[serde(default)]
+    mutation_may_have_occurred: Option<bool>,
+    #[serde(default)]
+    accepted_prefix: Option<AcceptedInputPrefix>,
+    #[serde(default)]
+    backend: Option<String>,
+    #[serde(default)]
+    native_backend: Option<String>,
+    #[serde(default)]
+    preflight_refusal: Option<PreflightRefusal>,
+    #[serde(default)]
+    observation: Option<ObservationBinding>,
+    #[serde(default)]
+    mutation_epoch: Option<u64>,
+    #[serde(default)]
+    held_input: Option<String>,
+    #[serde(default)]
+    rollback_snapshot_id: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for ActionEvidence {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let wire = ActionEvidenceWire::deserialize(deserializer)?;
+        Ok(Self {
+            rung: wire.rung,
+            effect: wire.effect,
+            delivery: wire.delivery,
+            retry: wire.retry,
+            escalation: wire.escalation,
+            tried: wire.tried,
+            recovery: wire.recovery,
+            occluder: wire.occluder,
+            cleanup: wire.cleanup,
+            dispatched: wire.dispatched,
+            mutation_may_have_occurred: wire.mutation_may_have_occurred,
+            accepted_prefix: wire.accepted_prefix,
+            backend: wire.backend.or(wire.native_backend),
+            preflight_refusal: wire.preflight_refusal,
+            observation: wire.observation,
+            mutation_epoch: wire.mutation_epoch,
+            held_input: wire.held_input,
+            rollback_snapshot_id: wire.rollback_snapshot_id,
+        })
+    }
 }
 
 /// Something other than the target that receives events at the action point.
@@ -2022,9 +2396,22 @@ impl ActionEvidence {
         self
     }
 
+    /// Mark whether a side effect may have occurred without a confirmed
+    /// result.
+    pub fn with_mutation_may_have_occurred(mut self, may_have: bool) -> Self {
+        self.mutation_may_have_occurred = Some(may_have);
+        self
+    }
+
+    /// Record a partial native batch prefix as `accepted/requested`.
+    pub fn with_accepted_prefix(mut self, prefix: AcceptedInputPrefix) -> Self {
+        self.accepted_prefix = Some(prefix);
+        self
+    }
+
     /// Mark an uncertain mutation: delivery is uncertain and retrying is
     /// unsafe unless the caller re-observes.
-    pub fn with_uncertain_mutation(mut self, accepted_prefix: Option<String>) -> Self {
+    pub fn with_uncertain_mutation(mut self, accepted_prefix: Option<AcceptedInputPrefix>) -> Self {
         self.delivery = DeliveryDisposition::DeliveryUncertain;
         self.retry = RetryDisposition::Unsafe;
         self.dispatched = Some(true);
@@ -2093,6 +2480,19 @@ impl ActionEvidence {
         self
     }
 
+    /// Whether this evidence says the action was dispatched or may have
+    /// mutated the target.
+    pub fn may_have_dispatched(&self) -> bool {
+        self.dispatched == Some(true)
+            || self.mutation_may_have_occurred == Some(true)
+            || matches!(
+                self.delivery,
+                DeliveryDisposition::DeliveryUncertain
+                    | DeliveryDisposition::DeliveredUnverified
+                    | DeliveryDisposition::DeliveredVerified
+            )
+    }
+
     /// Attach the observation/epoch/cleanup facts a checkpoint needs.
     pub fn with_checkpoint_state(
         mut self,
@@ -2134,6 +2534,20 @@ impl ActionEvidence {
         }
         if let Some(recovery) = &self.recovery {
             line.push_str(&format!(" recovery={recovery}"));
+        }
+        if self.dispatched == Some(true) {
+            line.push_str(" dispatched=true");
+        }
+        if let Some(cleanup) = self.cleanup {
+            if cleanup != CleanupState::NotNeeded {
+                line.push_str(&format!(" cleanup={}", cleanup.as_str()));
+            }
+        }
+        if let Some(prefix) = &self.accepted_prefix {
+            line.push_str(&format!(" accepted_prefix={}/{}", prefix.accepted, prefix.requested));
+        }
+        if let Some(refusal) = &self.preflight_refusal {
+            line.push_str(&format!(" preflight_refused={}", refusal.code));
         }
         line
     }
@@ -2234,6 +2648,33 @@ impl ActionResult {
                 obj.insert(
                     "occluder".to_string(),
                     serde_json::to_value(occluder).unwrap_or_default(),
+                );
+            }
+            obj.insert(
+                "dispatched".to_string(),
+                serde_json::json!(evidence.dispatched.unwrap_or(false)),
+            );
+            obj.insert(
+                "cleanup".to_string(),
+                serde_json::json!(evidence.cleanup.unwrap_or_default().as_str()),
+            );
+            obj.insert(
+                "mutation_may_have_occurred".to_string(),
+                serde_json::json!(evidence.mutation_may_have_occurred.unwrap_or(false)),
+            );
+            if let Some(prefix) = &evidence.accepted_prefix {
+                obj.insert("accepted_prefix".to_string(), serde_json::json!(prefix));
+            }
+            if let Some(backend) = &evidence.backend {
+                obj.insert("backend".to_string(), serde_json::json!(backend));
+                // Legacy Windows-branch key; kept so existing callers that
+                // read `native_backend` keep working.
+                obj.insert("native_backend".to_string(), serde_json::json!(backend));
+            }
+            if let Some(refusal) = &evidence.preflight_refusal {
+                obj.insert(
+                    "preflight_refusal".to_string(),
+                    serde_json::to_value(refusal).unwrap_or_default(),
                 );
             }
         }
@@ -2445,6 +2886,14 @@ pub enum PreflightCode {
     Occluded,
     TargetMissing,
     PermissionMissing,
+    Minimized,
+    WrongSession,
+    SecureDesktop,
+    UipiDenied,
+    PermissionUnavailable,
+    BackendUnavailable,
+    TargetSensitive,
+    InputNotReady,
     Error,
     Other,
 }
@@ -2458,6 +2907,14 @@ impl PreflightCode {
             Self::Occluded => "occluded",
             Self::TargetMissing => "target_missing",
             Self::PermissionMissing => "permission_missing",
+            Self::Minimized => "minimized",
+            Self::WrongSession => "wrong_session",
+            Self::SecureDesktop => "secure_desktop",
+            Self::UipiDenied => "uipi_denied",
+            Self::PermissionUnavailable => "permission_unavailable",
+            Self::BackendUnavailable => "backend_unavailable",
+            Self::TargetSensitive => "target_sensitive",
+            Self::InputNotReady => "input_not_ready",
             Self::Error => "preflight_error",
             Self::Other => "other",
         }
@@ -2471,6 +2928,14 @@ impl PreflightCode {
             "occluded" => Self::Occluded,
             "target_missing" => Self::TargetMissing,
             "permission_missing" => Self::PermissionMissing,
+            "minimized" => Self::Minimized,
+            "wrong_session" => Self::WrongSession,
+            "secure_desktop" => Self::SecureDesktop,
+            "uipi_denied" => Self::UipiDenied,
+            "permission_unavailable" => Self::PermissionUnavailable,
+            "backend_unavailable" => Self::BackendUnavailable,
+            "target_sensitive" => Self::TargetSensitive,
+            "input_not_ready" => Self::InputNotReady,
             "preflight_error" => Self::Error,
             _ => Self::Other,
         }

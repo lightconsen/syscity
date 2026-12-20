@@ -235,11 +235,28 @@ pub struct Checkpoint {
     /// as 0; a resumed run never reuses the old epoch for dispatch.
     #[serde(default)]
     pub mutation_epoch: u64,
-    /// Latest observation binding carried by the checkpoint, when published.
-    /// A resume always re-observes; the stored binding is diagnostic history,
-    /// not authority to act.
+    /// The last observation binding the run acted against.
+    ///
+    /// Kept for the handoff and diagnostics. A resume deliberately never
+    /// restores this as a live observation: the old epoch belongs to the
+    /// previous process and any action must re-observe fresh first.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observation: Option<crate::ObservationBinding>,
+    /// Epoch of the observation above, in the process that recorded it.
+    #[serde(default)]
+    pub observation_epoch: u64,
+    /// Held-input cleanup state at the checkpoint.
+    #[serde(default)]
+    pub input_cleanup: crate::CleanupState,
+    /// Whether held input was still pending when the checkpoint was written.
+    ///
+    /// A resume must resolve this explicitly before dispatching anything;
+    /// it is never treated as a clean slate just because the process died.
+    #[serde(default)]
+    pub held_input_pending: bool,
+    /// Session/run/step metadata that owns the pending input or target lock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_owner: Option<crate::platform_tools::target_lock::TargetOwner>,
     /// Native backend of the last recorded action, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backend: Option<String>,
@@ -280,6 +297,10 @@ impl Checkpoint {
             stale_observation: None,
             mutation_epoch: 0,
             observation: None,
+            observation_epoch: 0,
+            input_cleanup: crate::CleanupState::NotNeeded,
+            held_input_pending: false,
+            input_owner: None,
             backend: None,
             held_input: None,
             rollback_snapshot_id: None,
@@ -651,20 +672,26 @@ impl Checkpoint {
     pub fn resume_history(&self) -> Vec<crate::use_loop::StepRecord> {
         self.completed
             .iter()
-            .map(|step| crate::use_loop::StepRecord {
-                step: step.step,
-                action: step.action.clone(),
-                result: if step.verification == StepVerification::Failed {
-                    crate::ActionResult::error(step.result.clone())
-                } else {
-                    crate::ActionResult::success(step.result.clone())
-                },
-                verification: step.verification,
-                screenshot_before: None,
-                screenshot_after: None,
-                snapshots_taken: 0,
-                sensitive: step.sensitive,
-                aim_missed: step.aim_missed,
+            .map(|step| {
+                let refused = step.effect == Some(crate::ActionEffect::Refused)
+                    || step.result.starts_with("refused:");
+                let not_run = step.result.starts_with("not_run:");
+                let failed = step.verification == StepVerification::Failed;
+                crate::use_loop::StepRecord {
+                    step: step.step,
+                    action: step.action.clone(),
+                    result: if failed || refused || not_run {
+                        crate::ActionResult::error(step.result.clone())
+                    } else {
+                        crate::ActionResult::success(step.result.clone())
+                    },
+                    verification: step.verification,
+                    screenshot_before: None,
+                    screenshot_after: None,
+                    snapshots_taken: 0,
+                    sensitive: step.sensitive,
+                    aim_missed: step.aim_missed,
+                }
             })
             .collect()
     }
@@ -685,6 +712,13 @@ impl Checkpoint {
                 .rev()
                 .take_while(|s| s.verification != StepVerification::Verified)
                 .count(),
+            observation: self.observation.clone(),
+            observation_epoch: self.observation_epoch,
+            input_cleanup: self.input_cleanup,
+            held_input_pending: self.held_input_pending,
+            input_owner: self.input_owner.clone(),
+            run_id: Some(self.run_id.clone()),
+            session_id: self.session_id.clone(),
         }
     }
 
@@ -949,13 +983,61 @@ fn prune_finished_in(dir: &std::path::Path, max_age: std::time::Duration) -> usi
 pub struct RunCheckpointer {
     store: Arc<RunStore>,
     checkpoint: tokio::sync::Mutex<Checkpoint>,
+    run_id: String,
+}
+
+/// Runtime observation and held-input state persisted with a checkpoint.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct RunRuntimeState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observation: Option<crate::ObservationBinding>,
+    #[serde(default)]
+    pub observation_epoch: u64,
+    #[serde(default)]
+    pub input_cleanup: crate::CleanupState,
+    #[serde(default)]
+    pub held_input_pending: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_owner: Option<crate::platform_tools::target_lock::TargetOwner>,
 }
 
 impl RunCheckpointer {
     pub fn new(store: Arc<RunStore>, checkpoint: Checkpoint) -> Self {
+        let run_id = checkpoint.run_id.clone();
         Self {
             store,
             checkpoint: tokio::sync::Mutex::new(checkpoint),
+            run_id,
+        }
+    }
+
+    /// The run this checkpointer belongs to.
+    pub fn run_id(&self) -> String {
+        self.run_id.clone()
+    }
+
+    /// Persist the runtime observation binding and held-input state.
+    ///
+    /// Written after each batch and when a resume resolves pending input, so
+    /// a second restart sees the state the first one ended with. As with
+    /// [`step`](Self::step), a write failure is logged loudly, never fatal to
+    /// the action that just ran.
+    pub async fn runtime_state(&self, state: &RunRuntimeState) {
+        let snapshot = {
+            let mut checkpoint = self.checkpoint.lock().await;
+            checkpoint.observation = state.observation.clone();
+            checkpoint.observation_epoch = state.observation_epoch;
+            checkpoint.input_cleanup = state.input_cleanup;
+            checkpoint.held_input_pending = state.held_input_pending;
+            checkpoint.input_owner = state.input_owner.clone();
+            checkpoint.updated_at = chrono::Utc::now().to_rfc3339();
+            checkpoint.clone()
+        };
+        if let Err(e) = self.store.save(&snapshot).await {
+            tracing::warn!(
+                "[computer] could not checkpoint runtime state for run {}: {e}",
+                snapshot.run_id
+            );
         }
     }
 
@@ -1637,5 +1719,219 @@ mod tests {
         assert_eq!(saved.completed.len(), 2);
         assert_eq!(saved.completed[1].rollback_snapshot_id.as_deref(), Some("snap-7"));
         assert_eq!(saved.pending_held_input(), None);
+    }
+
+    #[tokio::test]
+    async fn runtime_state_round_trips_through_disk() {
+        use crate::platform_tools::target_lock::TargetOwner;
+        use crate::types::{CleanupState, ObservationBinding};
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = Arc::new(RunStore::with_dir(dir.path().to_path_buf()));
+        let checkpointer = RunCheckpointer::new(store.clone(), checkpoint("r-state"));
+        assert_eq!(checkpointer.run_id(), "r-state");
+
+        let defaults = RunRuntimeState::default();
+        assert_eq!(defaults.observation, None);
+        assert_eq!(defaults.observation_epoch, 0);
+        assert_eq!(defaults.input_cleanup, CleanupState::NotNeeded);
+        assert!(!defaults.held_input_pending);
+        assert_eq!(defaults.input_owner, None);
+
+        let mut binding = ObservationBinding::new("windows-uia");
+        binding.observation_seq = 5;
+        binding.snapshot_id = Some(5);
+        binding.window_id = Some("hwnd-0x42".to_string());
+        binding.window_number = Some(2);
+        binding.window_bounds = Some(crate::Rect::new(0, 0, 800, 600));
+        let owner = TargetOwner::local(Some("conv-1".to_string()))
+            .with_run("r-state")
+            .with_step(2);
+        let state = RunRuntimeState {
+            observation: Some(binding.clone()),
+            observation_epoch: 5,
+            input_cleanup: CleanupState::Pending,
+            held_input_pending: true,
+            input_owner: Some(owner.clone()),
+        };
+        checkpointer.runtime_state(&state).await;
+
+        let saved = store.load("r-state").await.expect("saved runtime state");
+        assert_eq!(saved.observation.as_ref(), Some(&binding));
+        assert_eq!(saved.observation_epoch, 5);
+        assert_eq!(saved.input_cleanup, CleanupState::Pending);
+        assert!(saved.held_input_pending);
+        assert_eq!(saved.input_owner.as_ref(), Some(&owner));
+
+        // A later sync after cleanup clears the pending fields on disk too.
+        checkpointer
+            .runtime_state(&RunRuntimeState::default())
+            .await;
+        let cleared = store.load("r-state").await.expect("cleared runtime state");
+        assert_eq!(cleared.observation, None);
+        assert_eq!(cleared.observation_epoch, 0);
+        assert_eq!(cleared.input_cleanup, CleanupState::NotNeeded);
+        assert!(!cleared.held_input_pending);
+        assert_eq!(cleared.input_owner, None);
+    }
+
+    #[tokio::test]
+    async fn resume_state_carries_runtime_state_and_failure_streak() {
+        use crate::platform_tools::target_lock::TargetOwner;
+        use crate::types::{ActionEffect, CleanupState, ObservationBinding};
+
+        let mut cp = checkpoint("r-resume");
+        cp.session_id = Some("s-1".to_string());
+        cp.completed.push(CompletedStep {
+            step: 1,
+            action: DesktopAction::KeyPress {
+                keys: vec!["enter".to_string()],
+            },
+            verification: StepVerification::Unverifiable,
+            result: "refused: focus_changed: other window".to_string(),
+            screenshot_before_ref: None,
+            screenshot_ref: None,
+            sensitive: false,
+            rung: Some(crate::types::Rung::Pixel),
+            effect: Some(ActionEffect::Refused),
+            aim_missed: None,
+            mutation_epoch: None,
+            backend: None,
+            observation: None,
+            cleanup: None,
+            held_input: None,
+            rollback_snapshot_id: None,
+            evidence: None,
+        });
+        cp.completed.push(CompletedStep {
+            step: 2,
+            action: DesktopAction::Type {
+                text: "tail".to_string(),
+                target: None,
+            },
+            verification: StepVerification::Unverifiable,
+            result: "not_run: batch stopped at action 1 (refused)".to_string(),
+            screenshot_before_ref: None,
+            screenshot_ref: None,
+            sensitive: true,
+            rung: None,
+            effect: None,
+            aim_missed: None,
+            mutation_epoch: None,
+            backend: None,
+            observation: None,
+            cleanup: None,
+            held_input: None,
+            rollback_snapshot_id: None,
+            evidence: None,
+        });
+        cp.completed.push(CompletedStep {
+            step: 3,
+            action: DesktopAction::Click {
+                target: ClickTarget::Coordinate(crate::Point::new(2, 3)),
+                button: MouseButton::Left,
+            },
+            verification: StepVerification::Failed,
+            result: "no visible change".to_string(),
+            screenshot_before_ref: None,
+            screenshot_ref: None,
+            sensitive: true,
+            rung: Some(crate::types::Rung::Pixel),
+            effect: None,
+            aim_missed: Some(crate::Rect::new(1, 2, 3, 4)),
+            mutation_epoch: None,
+            backend: None,
+            observation: None,
+            cleanup: None,
+            held_input: None,
+            rollback_snapshot_id: None,
+            evidence: None,
+        });
+        let mut binding = ObservationBinding::new("windows-uia");
+        binding.observation_seq = 9;
+        cp.observation = Some(binding.clone());
+        cp.observation_epoch = 9;
+        cp.input_cleanup = CleanupState::Pending;
+        cp.held_input_pending = true;
+        cp.input_owner = Some(
+            TargetOwner::local(Some("s-1".to_string()))
+                .with_run("r-resume")
+                .with_step(3),
+        );
+
+        let resume = cp.resume_state();
+        assert_eq!(resume.start_step, 4);
+        assert_eq!(resume.history.len(), 4);
+        assert!(resume.history[0].result.success, "verified action stays success");
+        assert!(!resume.history[1].result.success, "refused action is an error");
+        assert!(resume.history[1].result.message.starts_with("refused:"));
+        assert!(!resume.history[2].result.success, "not_run tail is an error");
+        assert!(!resume.history[3].result.success, "failed verification is an error");
+        assert_eq!(resume.history[2].verification, StepVerification::Unverifiable);
+        assert_eq!(resume.history[3].verification, StepVerification::Failed);
+        assert_eq!(
+            resume.history[3].aim_missed,
+            Some(crate::Rect::new(1, 2, 3, 4)),
+            "aim_missed survives the resume history"
+        );
+        assert!(resume.history[2].sensitive);
+        assert!(resume.history[0].screenshot_after.is_none());
+        assert_eq!(resume.history[0].snapshots_taken, 0);
+        assert_eq!(resume.last_verified, Some(false));
+        assert_eq!(resume.consecutive_failures, 3);
+        assert_eq!(resume.observation, Some(binding));
+        assert_eq!(resume.observation_epoch, 9);
+        assert_eq!(resume.input_cleanup, CleanupState::Pending);
+        assert!(resume.held_input_pending);
+        assert_eq!(
+            resume
+                .input_owner
+                .as_ref()
+                .and_then(|owner| owner.run_id.as_deref()),
+            Some("r-resume")
+        );
+        assert_eq!(resume.run_id.as_deref(), Some("r-resume"));
+        assert_eq!(resume.session_id.as_deref(), Some("s-1"));
+
+        let mut clean = checkpoint("r-clean");
+        clean.session_id = Some("s-1".to_string());
+        let clean_resume = clean.resume_state();
+        assert_eq!(clean_resume.start_step, 1);
+        assert_eq!(clean_resume.last_verified, Some(true));
+        assert_eq!(clean_resume.consecutive_failures, 0);
+        assert_eq!(clean_resume.observation, None);
+        assert_eq!(clean_resume.observation_epoch, 0);
+        assert_eq!(clean_resume.input_cleanup, CleanupState::NotNeeded);
+        assert!(!clean_resume.held_input_pending);
+        assert_eq!(clean_resume.input_owner, None);
+    }
+
+    #[test]
+    fn an_old_checkpoint_without_runtime_fields_loads_defaults() {
+        let cp = checkpoint("r-old");
+        assert_eq!(cp.observation, None);
+        assert_eq!(cp.observation_epoch, 0);
+        assert_eq!(cp.input_cleanup, crate::types::CleanupState::NotNeeded);
+        assert!(!cp.held_input_pending);
+        assert_eq!(cp.input_owner, None);
+
+        let mut json = serde_json::to_value(&cp).expect("serialize");
+        let object = json.as_object_mut().expect("checkpoint object");
+        for key in [
+            "observation",
+            "observation_epoch",
+            "input_cleanup",
+            "held_input_pending",
+            "input_owner",
+        ] {
+            object.remove(key);
+        }
+        let loaded: Checkpoint =
+            serde_json::from_value(json).expect("checkpoint without runtime fields loads");
+        assert_eq!(loaded.observation, None);
+        assert_eq!(loaded.observation_epoch, 0);
+        assert_eq!(loaded.input_cleanup, crate::types::CleanupState::NotNeeded);
+        assert!(!loaded.held_input_pending);
+        assert_eq!(loaded.input_owner, None);
     }
 }

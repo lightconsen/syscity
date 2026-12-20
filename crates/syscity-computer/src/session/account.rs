@@ -157,6 +157,7 @@ impl ComputerSession {
         budget: &StepBudget,
     ) -> StepOutcome {
         self.record_preflight_refusal(Some(refusal.clone())).await;
+        let message = refusal.message();
         let recovery = refusal.recovery.clone();
         let reason = refusal.code.clone();
         let cleanup = if self.input_ready().await {
@@ -176,13 +177,11 @@ impl ComputerSession {
         if let Some(occluder) = refusal.occluder {
             evidence.occluder = Some(occluder);
         }
-        let mut result = ActionResult::error(format!("refused: {reason} — {recovery}")).with_data(
-            serde_json::json!({
-                "refusal_code": reason.clone(),
-                "reason": reason,
-                "recovery": recovery,
-            }),
-        );
+        let mut result = ActionResult::error(message).with_data(serde_json::json!({
+            "refusal_code": reason.clone(),
+            "reason": reason,
+            "recovery": recovery,
+        }));
         result.evidence = Some(evidence.clone());
         let verification = StepVerification::Unverifiable;
         let (rolled_back, reflection) = self
@@ -228,7 +227,7 @@ impl ComputerSession {
         let recovery = "the action may have partly happened — re-observe the screen before \
                         deciding whether to act again; do not retry blindly";
         let mut evidence = crate::ActionEvidence::new(rung, ActionEffect::Unverifiable)
-            .with_uncertain_mutation(Some(error.to_string()))
+            .with_uncertain_mutation(None)
             .with_recovery(recovery.to_string())
             .with_tried(tried)
             .with_observation(binding, epoch)
@@ -300,6 +299,18 @@ impl ComputerSession {
             (state.consecutive_failures, state.consecutive_failures as u32)
         };
 
+        // Share the action evidence with the rollback manager without tying
+        // it to snapshots: file rollback stays independent, but the manager
+        // keeps what each accounted action established.
+        let observed_evidence = result
+            .evidence
+            .clone()
+            .unwrap_or_else(|| score_evidence(verification, None));
+        if let Some(ref mgr) = self.rollback_manager {
+            let mut manager = mgr.lock().await;
+            manager.record_action_evidence(observed_evidence);
+        }
+
         if verification == StepVerification::Failed {
             let analysis = self.reflection.analyze_failure(
                 &VerificationCriteria::Success,
@@ -331,6 +342,18 @@ impl ComputerSession {
                     }
                 }
             }
+        }
+
+        // Refusals also feed reflection: the next decision should see why the
+        // boundary said no and what recovery it asked for, without counting
+        // the refusal as a failed action or triggering auto-rollback.
+        if effect == ActionEffect::Refused && reflection.is_none() {
+            reflection = Some(self.reflection.analyze_failure(
+                &VerificationCriteria::Success,
+                action,
+                result,
+                attempt,
+            ));
         }
 
         (rolled_back, reflection)
@@ -413,23 +436,19 @@ pub fn score_evidence(
         delivery = crate::DeliveryDisposition::DeliveryUncertain;
     }
 
-    let escalation = if mutation_uncertain {
-        None
-    } else {
-        match (effect, rung) {
-            // Partial and Refused never escalate: one already changed the screen,
-            // the other never ran; another rung either doubles or repeats.
-            (ActionEffect::Confirmed | ActionEffect::Partial | ActionEffect::Refused, _) => None,
-            (ActionEffect::SuspectedNoop, Rung::AxAction) => Some(Escalation::Px),
-            (ActionEffect::SuspectedNoop, Rung::Pixel) => Some(Escalation::Foreground),
-            (ActionEffect::SuspectedNoop, Rung::Keyboard) => Some(Escalation::Page),
-            // The page is the last rung there is.
-            (ActionEffect::SuspectedNoop, Rung::Page) => None,
-            // A pixel click we could not check may simply have gone to a window
-            // that was not frontmost.
-            (ActionEffect::Unverifiable, Rung::Pixel) => Some(Escalation::Foreground),
-            (ActionEffect::Unverifiable, _) => None,
-        }
+    let escalation = match (effect, rung) {
+        // Partial and Refused never escalate: one already changed the screen,
+        // the other never ran; another rung either doubles or repeats.
+        (ActionEffect::Confirmed | ActionEffect::Partial | ActionEffect::Refused, _) => None,
+        (ActionEffect::SuspectedNoop, Rung::AxAction) => Some(Escalation::Px),
+        (ActionEffect::SuspectedNoop, Rung::Pixel) => Some(Escalation::Foreground),
+        (ActionEffect::SuspectedNoop, Rung::Keyboard) => Some(Escalation::Page),
+        // The page is the last rung there is.
+        (ActionEffect::SuspectedNoop, Rung::Page) => None,
+        // A pixel click we could not check may simply have gone to a window
+        // that was not frontmost.
+        (ActionEffect::Unverifiable, Rung::Pixel) => Some(Escalation::Foreground),
+        (ActionEffect::Unverifiable, _) => None,
     };
 
     let mut evidence = crate::ActionEvidence {
@@ -444,7 +463,7 @@ pub fn score_evidence(
         cleanup: driver.and_then(|d| d.cleanup),
         dispatched: driver.and_then(|d| d.dispatched),
         mutation_may_have_occurred: driver.and_then(|d| d.mutation_may_have_occurred),
-        accepted_prefix: driver.and_then(|d| d.accepted_prefix.clone()),
+        accepted_prefix: driver.and_then(|d| d.accepted_prefix),
         backend: driver.and_then(|d| d.backend.clone()),
         preflight_refusal: driver.and_then(|d| d.preflight_refusal.clone()),
         observation: driver.and_then(|d| d.observation.clone()),
@@ -453,9 +472,11 @@ pub fn score_evidence(
         rollback_snapshot_id: driver.and_then(|d| d.rollback_snapshot_id.clone()),
     };
     // An adapter that admitted the delivery outcome is uncertain is never
-    // upgraded to a confirmed delivery by a missing observation, never
-    // offered an escalation (the next rung would apply it a second time),
-    // and is never marked safe to retry.
+    // upgraded to a confirmed delivery by a missing observation and is never
+    // marked safe to retry. Its escalation disposition is still scored from
+    // the rung/effect above: a pixel delivery that may have landed has no
+    // safer fallback, which the escalation ceiling reports instead of
+    // pretending the outcome is known.
     if driver_delivery == crate::DeliveryDisposition::DeliveryUncertain
         && evidence.effect != ActionEffect::Refused
     {
@@ -464,7 +485,6 @@ pub fn score_evidence(
         }
         evidence.delivery = crate::DeliveryDisposition::DeliveryUncertain;
         evidence.retry = crate::RetryDisposition::Unsafe;
-        evidence.escalation = None;
     }
     evidence
 }

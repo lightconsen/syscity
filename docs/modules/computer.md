@@ -113,7 +113,7 @@ the runtime caveat about execution providers.
 | Platform | Module | Backend |
 |----------|--------|---------|
 | macOS | `platform_macos/` | Native permission probes, AXUIElement, ScreenCaptureKit (`SCScreenshotManager`, macOS 14+), with AppleScript / `screencapture` legacy fallback |
-| Windows | `platform_windows.rs` | UIAutomation, SendKeys |
+| Windows | `platform_windows/` | Native Win32 capture (WGC → DXGI → GDI), `SendInput`, out-of-process COM UIA (`syscity-uia-worker`), native window/clipboard/notifications; legacy PowerShell behind env switches ([details](../windows-computer.md)) |
 | Linux | `platform_linux/` | Native X11 (x11rb: RandR/XFixes/XTest/EWMH), persistent AT-SPI worker, honest Wayland capability probe; legacy CLI paths labelled `legacy_cli` |
 
 Linux details — native vs legacy switches, the X11/Wayland support matrix,
@@ -811,7 +811,7 @@ ComputerUseLoop::run()
     ├──▶ execute(action) ──▶ Platform adapter
     │       │
     │       ├──▶ macOS → AXUIElement
-    │       ├──▶ Windows → UIAutomation
+    │       ├──▶ Windows → WGC/DXGI/GDI capture / SendInput / COM UIA worker (legacy behind switches)
     │       └──▶ Linux → native X11 / AT-SPI (legacy CLI fallback)
     │
     └──▶ verification engine ──▶ success check

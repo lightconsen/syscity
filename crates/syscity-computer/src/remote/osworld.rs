@@ -1337,6 +1337,8 @@ mod tests {
             current_epoch: None,
             delivery: crate::DeliveryMode::Foreground,
             rung: None,
+            session_id: None,
+            sensitive: false,
         }
     }
 

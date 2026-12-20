@@ -1,6 +1,7 @@
 //! The per-app boundary: which app an action names, and whether it may act.
 
 use super::*;
+use crate::types::Point;
 
 /// A per-app boundary refusal with its stable machine-readable code.
 #[derive(Debug, Clone)]
@@ -12,6 +13,17 @@ pub(super) struct ScopeRefusal {
 impl ScopeRefusal {
     fn new(code: &'static str, reason: impl Into<String>) -> Self {
         Self { code, reason: reason.into() }
+    }
+
+    /// Classify a reason produced by the identity-aware allowlist checks.
+    fn from_identity_reason(reason: String) -> Self {
+        let code =
+            if reason.contains("could not be established") || reason.contains("could not say") {
+                crate::app_scope::ALLOWLIST_UNRESOLVED
+            } else {
+                crate::app_scope::ALLOWLIST_DENIED
+            };
+        Self::new(code, reason)
     }
 }
 
@@ -72,7 +84,105 @@ impl ComputerSession {
         // Every part that claims an app passed. What is left is the part that
         // claims nothing — and that is answered by asking who would receive
         // the event, not by refusing on the absence of a claim.
+        if self.adapter.supports_app_identity() {
+            for (app, identity) in self.claimed_target_identities(action).await {
+                if let Some(reason) = self
+                    .config
+                    .allow_apps
+                    .refusal_for_identity(app.as_deref(), identity.as_ref())
+                {
+                    return Some(ScopeRefusal::from_identity_reason(reason));
+                }
+            }
+            // Identity may also exist for actions with no resolved target
+            // (window/process operations) where the app name came from a claim.
+            if self.claimed_target_identities(action).await.is_empty() {
+                for claim in self.claimed_apps(action).await {
+                    if let Claim::App(app) = claim {
+                        let identity = self.adapter.active_app_identity();
+                        if let Some(reason) = self
+                            .config
+                            .allow_apps
+                            .refusal_for_identity(Some(&app), identity.as_ref())
+                        {
+                            return Some(ScopeRefusal::from_identity_reason(reason));
+                        }
+                    }
+                }
+            }
+        }
         self.unattributed_receivers(action).await
+    }
+
+    /// Resolved app and platform identity for every named screen target in
+    /// `action`. Coordinate targets belong to `unattributed_receivers`.
+    pub(super) async fn claimed_target_identities(
+        &self,
+        action: &DesktopAction,
+    ) -> Vec<(Option<String>, Option<crate::app_scope::AppTargetIdentity>)> {
+        let targets: Vec<&ClickTarget> = match action {
+            DesktopAction::Drag { from, to } => vec![from, to],
+            DesktopAction::Click { target, .. }
+            | DesktopAction::DoubleClick { target, .. }
+            | DesktopAction::Hover { target }
+            | DesktopAction::Scroll { target, .. } => vec![target],
+            DesktopAction::Type { target: Some(target), .. } => vec![target],
+            _ => Vec::new(),
+        };
+        let mut resolved = Vec::new();
+        for target in targets {
+            if matches!(target, ClickTarget::Coordinate(_)) {
+                continue;
+            }
+            match self.adapter.resolve_target(target).await {
+                Ok(action_target) => {
+                    let identity = self.adapter.target_identity(Some(&action_target));
+                    let app = self
+                        .app_of_target(target)
+                        .await
+                        .or_else(|| identity.as_ref().and_then(|i| i.app.clone()));
+                    resolved.push((app, identity));
+                }
+                Err(_) => resolved.push((None, None)),
+            }
+        }
+        resolved
+    }
+
+    async fn unnamed_receiver_identities(
+        &self,
+        action: &DesktopAction,
+    ) -> Vec<Option<crate::app_scope::AppTargetIdentity>> {
+        let mut receivers = Vec::new();
+        let mut push_point = |point: Point| {
+            receivers.push(self.adapter.application_identity_at(point));
+        };
+        match action {
+            DesktopAction::Click { target, .. }
+            | DesktopAction::DoubleClick { target, .. }
+            | DesktopAction::Hover { target }
+            | DesktopAction::Scroll { target, .. } => {
+                if let ClickTarget::Coordinate(point) = target {
+                    push_point(*point);
+                }
+            }
+            DesktopAction::Type { target, .. } => match target {
+                None => receivers.push(self.adapter.active_app_identity()),
+                Some(ClickTarget::Coordinate(point)) => push_point(*point),
+                Some(_) => {}
+            },
+            DesktopAction::KeyPress { .. } => receivers.push(self.adapter.active_app_identity()),
+            DesktopAction::Drag { from, to } => {
+                for target in [from, to] {
+                    if let ClickTarget::Coordinate(point) = target {
+                        push_point(*point);
+                    }
+                }
+            }
+            DesktopAction::PointerMove { to } => push_point(*to),
+            _ => {}
+        }
+        receivers
     }
 
     /// The app each part of `action` claims, where it claims one.
@@ -130,6 +240,21 @@ impl ComputerSession {
         &self,
         action: &DesktopAction,
     ) -> Option<ScopeRefusal> {
+        if self.adapter.supports_app_identity() {
+            let identities = self.unnamed_receiver_identities(action).await;
+            if !identities.is_empty() {
+                for identity in identities {
+                    if let Some(reason) = self
+                        .config
+                        .allow_apps
+                        .refusal_for_identity(None, identity.as_ref())
+                    {
+                        return Some(ScopeRefusal::from_identity_reason(reason));
+                    }
+                }
+                return None;
+            }
+        }
         let mut receivers: Vec<Option<String>> = Vec::new();
         let mut unnamed_parts = 0usize;
         match action {
@@ -227,7 +352,8 @@ impl ComputerSession {
         if self.config.allow_apps.is_empty() {
             return None;
         }
-        let receiving = match (rung, action) {
+        let identity_aware = self.adapter.supports_app_identity();
+        let (receiving, receiving_identity) = match (rung, action) {
             (Rung::Pixel, DesktopAction::Click { target, .. })
             | (Rung::Pixel, DesktopAction::DoubleClick { target, .. })
             | (Rung::Pixel, DesktopAction::Scroll { target, .. })
@@ -267,11 +393,41 @@ impl ComputerSession {
                         ),
                     ));
                 };
-                self.adapter.application_at(point).await
+                let receiving = self.adapter.application_at(point).await;
+                // Element identity may vanish between preflight and fallback;
+                // a point identity still proves which executable draws there.
+                let identity = if identity_aware {
+                    self.adapter.target_identity(Some(&resolved)).or_else(|| {
+                        self.adapter.application_identity_at(point)
+                    })
+                } else {
+                    None
+                };
+                (receiving, identity)
             }
-            (Rung::Keyboard, _) => self.adapter.active_app().await,
+            (Rung::Keyboard, _) => {
+                let identity = if identity_aware {
+                    self.adapter.active_app_identity()
+                } else {
+                    None
+                };
+                (self.adapter.active_app().await, identity)
+            }
             _ => return None,
         };
+        if identity_aware {
+            if let Some(reason) = self
+                .config
+                .allow_apps
+                .refusal_for_identity(receiving.as_deref(), receiving_identity.as_ref())
+            {
+                return Some(ScopeRefusal::from_identity_reason(format!(
+                    "the {rung:?} fallback would deliver this action outside the [computer] \
+                     allow_apps list: {reason}"
+                )));
+            }
+            return None;
+        }
         let Some(receiving) = receiving else {
             return Some(ScopeRefusal::new(
                 crate::app_scope::ALLOWLIST_UNRESOLVED,

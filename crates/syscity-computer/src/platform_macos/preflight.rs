@@ -769,6 +769,8 @@ mod tests {
             current_epoch: Some(4),
             delivery: DeliveryMode::Foreground,
             rung: Some(rung),
+            session_id: None,
+            sensitive: false,
         }
     }
 
@@ -1106,6 +1108,8 @@ mod tests {
                 current_epoch: Some(9),
                 delivery: DeliveryMode::Foreground,
                 rung: Some(Rung::Pixel),
+                session_id: None,
+                sensitive: false,
             };
             assert_eq!(
                 evaluate_preflight(&req, &all_granted(), &probe, None).unwrap(),
@@ -1256,6 +1260,8 @@ mod tests {
             current_epoch: Some(0),
             delivery: DeliveryMode::Foreground,
             rung: None,
+            session_id: None,
+            sensitive: false,
         };
         let started = std::time::Instant::now();
         let fresh = adapter
@@ -1343,6 +1349,8 @@ mod tests {
             binding: Some(normalized),
             expected_epoch: 0,
             current_epoch: Some(0),
+            session_id: None,
+            sensitive: false,
             delivery: DeliveryMode::Foreground,
             rung: Some(Rung::Pixel),
         };

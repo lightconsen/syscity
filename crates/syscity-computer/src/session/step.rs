@@ -175,6 +175,13 @@ impl ComputerSession {
                     .held_for(&self.owner)
                     .is_some_and(|held| held.blocks_input());
             if ledger_blocked {
+                if matches!(self.adapter.cleanup_state(), CleanupState::Failed) {
+                    // The adapter already failed to release the held input;
+                    // do not retry cleanup from inside a new action.
+                    return Ok(self
+                        .input_not_ready_outcome(action, Rung::AxAction, Vec::new(), 0, &budget)
+                        .await);
+                }
                 self.cleanup_held_input().await;
             } else {
                 // The adapter itself reports input not ready (for example a
@@ -187,6 +194,9 @@ impl ComputerSession {
                         self.owner,
                         error
                     );
+                    return Ok(self
+                        .input_not_ready_outcome(action, Rung::AxAction, Vec::new(), 0, &budget)
+                        .await);
                 }
             }
             if !self.input_ready().await {
@@ -411,6 +421,31 @@ impl ComputerSession {
                         .await)
                 }
             };
+            // Provider-side protected/password identity is the second refusal
+            // layer: even when tree heuristics miss the control, the adapter's
+            // accessibility facts still mark it sensitive.
+            if !sensitive_target {
+                sensitive_target =
+                    match crate::budget::within(
+                        &budget,
+                        "the provider protected-target check",
+                        self.provider_protected_target(&action),
+                    )
+                    .await
+                    {
+                        Ok(flag) => flag,
+                        Err(e) => return Ok(self
+                            .refused_outcome(
+                                action,
+                                &e.to_string(),
+                                "the step ran out of time before it could act — raise the step \
+                                 budget or retry",
+                                snapshots_taken,
+                                &budget,
+                            )
+                            .await),
+                    };
+            }
 
             attempted = Some(rung);
 
@@ -419,17 +454,32 @@ impl ComputerSession {
             // explicit opt-in (a person's confirmation); otherwise refuse
             // before any dispatch.
             if sensitive_target && !self.config.allow_sensitive_targets {
-                let reason = "the action targets a control the sensitive-UI scan flagged \
+                let reason = "the action targets a control flagged as sensitive or protected \
                               (password / payment / destructive confirmation)";
                 let recovery = "ask the user to confirm this specific action and approve it \
                                 (or opt in with allow_sensitive_targets); the action was not sent";
+                let refusal = crate::PreflightRefusal::new(
+                    crate::PreflightRefusalCode::TargetSensitive,
+                    reason,
+                )
+                .with_recovery(recovery);
                 let mut evidence = crate::ActionEvidence::new(rung, ActionEffect::Refused)
                     .with_delivery(crate::DeliveryDisposition::NotDelivered)
                     .with_recovery(recovery.to_string())
-                    .with_tried(tried.clone());
+                    .with_tried(tried.clone())
+                    .with_preflight_refusal(refusal.clone())
+                    .with_dispatched(false);
                 evidence.escalation = None;
                 let mut result = ActionResult::error(format!("refused: {reason} — {recovery}"));
                 result.evidence = Some(evidence.clone());
+                self.note_preflight_refusal(&refusal, &mut result).await;
+                self.note_preflight_outcome_with(
+                    &crate::PreflightVerdict::Refused(refusal),
+                    0,
+                    &mut result,
+                    None,
+                )
+                .await;
                 let (rolled_back, reflection) = self
                     .account(
                         &action,
@@ -679,7 +729,23 @@ impl ComputerSession {
             // Preflight: check, without dispatching, that the observation the
             // action was planned against still holds. A refusal never reaches
             // dispatch, and a proceed is the only path to `dispatch`.
-            let check = self.check_preflight(&action, rung, &budget).await;
+            //
+            // An action admitted as part of a batch was validated against one
+            // shared observation before the batch began; it does not ask the
+            // adapter again, only checks the batch's recorded refusal and live
+            // input readiness.
+            let preflight_start = std::time::Instant::now();
+            let batch_preflight = self.take_batch_preflight(&action).await;
+            let batch_meta = batch_preflight.as_ref().map(|b| b.meta());
+            let check = match batch_preflight.as_ref() {
+                Some(batch) => {
+                    let elapsed_ms = preflight_start.elapsed().as_millis() as u64;
+                    self.check_batch_preflight(batch, elapsed_ms).await
+                }
+                None => self.check_preflight(&action, rung, &budget).await,
+            };
+            let preflight_elapsed = check.elapsed_ms;
+            let preflight_verdict = check.verdict.clone();
             if let Some(refusal) = check.refused().cloned() {
                 self.record_preflight_refusal(Some(refusal.clone())).await;
                 let epoch = self.mutation_epoch().await;
@@ -693,7 +759,15 @@ impl ComputerSession {
                     .with_observation(check.binding.clone(), epoch)
                     .with_dispatched(false)
                     .with_cleanup(cleanup);
-                let result = Self::preflight_refusal_result(&check, &refusal, &evidence);
+                let mut result = Self::preflight_refusal_result(&check, &refusal, &evidence);
+                self.note_preflight_refusal(&refusal, &mut result).await;
+                self.note_preflight_outcome_with(
+                    &preflight_verdict,
+                    preflight_elapsed,
+                    &mut result,
+                    batch_meta,
+                )
+                .await;
                 let (rolled_back, reflection) = self
                     .account(
                         &action,
@@ -716,7 +790,7 @@ impl ComputerSession {
                 let mut timing = StepTiming {
                     perceive_ms,
                     safety_ms,
-                    dispatch_ms: None,
+                    dispatch_ms: Some(0),
                     event_driven_settle: false,
                     ..Default::default()
                 };
@@ -825,10 +899,7 @@ impl ComputerSession {
                 let result = self.dispatch(&action, rung, &budget).await;
                 drop(authority_lease);
                 match result {
-                    Ok(result) => {
-                        self.complete_held_input().await;
-                        Ok(result)
-                    }
+                    Ok(result) => Ok(result),
                     Err(e) if is_uncertain_mutation_error(&e) => {
                         let backend_name = binding.as_ref().and_then(|b| b.backend.clone());
                         self.record_held_input(backend_name, binding.clone(), None, None)
@@ -940,6 +1011,15 @@ impl ComputerSession {
                     // A rung that could not run is not a failed action: the
                     // next rung is exactly the answer.
                     tracing::info!("rung {:?} unavailable: {}", rung, e);
+                    let cleanup = self.cleanup_after_failure("rung dispatch error").await;
+                    if cleanup.blocks_new_input() {
+                        tracing::warn!(
+                            "held-input cleanup after rung {:?} error is {}; input is blocked \
+                             until resolved",
+                            rung,
+                            cleanup.as_str()
+                        );
+                    }
                     // Background delivery was asked for and the platform said
                     // no. Escalating would deliver the same action in the
                     // foreground — the one thing that must not happen here.
@@ -1016,10 +1096,49 @@ impl ComputerSession {
                     driver_evidence.dispatched = Some(true);
                 }
                 if driver_evidence.cleanup.is_none() {
-                    driver_evidence.cleanup = Some(CleanupState::Completed);
+                    driver_evidence.cleanup = Some(if isolation.is_isolated() {
+                        CleanupState::Completed
+                    } else {
+                        CleanupState::NotNeeded
+                    });
+                }
+                if driver_evidence
+                    .cleanup
+                    .is_some_and(|cleanup| !cleanup.blocks_new_input())
+                {
+                    self.complete_held_input().await;
+                }
+            }
+            if driver_evidence
+                .cleanup
+                .is_some_and(|cleanup| cleanup.blocks_new_input())
+            {
+                let cleaned = self
+                    .cleanup_after_failure("action left held input pending")
+                    .await;
+                driver_evidence.cleanup = Some(cleaned);
+                if cleaned.blocks_new_input() {
+                    driver_evidence.effect = ActionEffect::Unverifiable;
+                    driver_evidence.escalation = None;
+                    driver_evidence.recovery = Some(
+                        "held-input cleanup is still pending or failed; resolve it and \
+                         re-observe before any further input"
+                            .to_string(),
+                    );
+                    tracing::warn!(
+                        "held-input cleanup remains {} after action; reporting unverifiable",
+                        cleaned.as_str()
+                    );
                 }
             }
             result.evidence = Some(driver_evidence.clone());
+            self.note_preflight_outcome_with(
+                &preflight_verdict,
+                preflight_elapsed,
+                &mut result,
+                batch_meta,
+            )
+            .await;
 
             // Settle, then capture the state verification compares against.
             let settle_start = std::time::Instant::now();
@@ -1091,6 +1210,19 @@ impl ComputerSession {
                 evidence.effect = hint.effect;
                 evidence.escalation = None;
                 evidence.recovery = hint.recovery;
+            }
+            if evidence
+                .cleanup
+                .is_some_and(|cleanup| cleanup.blocks_new_input())
+            {
+                evidence.effect = ActionEffect::Unverifiable;
+                evidence.escalation = None;
+                evidence.retry = crate::RetryDisposition::Unsafe;
+                if evidence.recovery.is_none() {
+                    evidence.recovery = Some(
+                        "resolve held-input cleanup and re-observe before retrying".to_string(),
+                    );
+                }
             }
 
             let keep_going = !last_rung

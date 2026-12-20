@@ -64,6 +64,7 @@ mod verify;
 mod tests;
 
 pub use account::score_evidence;
+pub use preflight::{batch_lane, BatchAdmission};
 // `judge_read_back`, `READ_BACK_TIMEOUT` and the OCR read-back itself only
 // exist with the `vision` feature; a bare re-export of a gated item is an
 // unresolved import in a `--no-default-features` build (the Windows cross
@@ -140,15 +141,29 @@ struct SessionState {
     mutation_epoch: u64,
     /// Latest observation binding recorded by the adapter.
     observation: Option<ObservationBinding>,
+    /// Latest observation binding retained for diagnostics and checkpoints,
+    /// even after a mutation epoch advance invalidates the active binding.
+    retained_observation: Option<ObservationBinding>,
     /// The last observation binding the adapter published, used to recognise
     /// a fresh observation and remember the epoch it was recorded at.
     last_binding: Option<crate::ObservationBinding>,
-    /// Epoch at which `last_binding` was observed.
+    /// Count of distinct observation bindings recorded for this session.
+    /// Advances whenever the published binding changes; used by observation
+    /// checkpoints, batch diagnostics and the public epoch accessor.
     observation_epoch: u64,
+    /// Mutation epoch at which the current observation binding was first
+    /// seen. A dispatch that mutates the desktop advances `mutation_epoch`
+    /// past this value, making an action planned against the old binding
+    /// stale even when the backend's observation sequence is unchanged.
+    binding_mutation_epoch: u64,
     /// Input this session may still hold down.
     held_input: HeldInputState,
     /// Last preflight refusal, for diagnostics and checkpointing.
     last_preflight_refusal: Option<PreflightRefusal>,
+    /// The admitted batch plan currently driving the loop's actions.
+    batch_plan: Option<preflight::BatchPlan>,
+    /// The most recent batch admission result, for diagnostics.
+    batch_admission: Option<preflight::BatchAdmission>,
 }
 
 /// The control a `hover` probe left the pointer resting on.

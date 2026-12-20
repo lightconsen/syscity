@@ -214,6 +214,45 @@ pub struct LoopResult {
     pub message: String,
 }
 
+/// Where a batch stopped and what made it stop.
+///
+/// The loop records every planned action, including the `not_run` tail after
+/// a refusal, failure or uncertain dispatch. This is the stable summary a
+/// caller can read without parsing each record's result payload.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BatchStop {
+    /// Zero-based index within the batch of the action that stopped it.
+    pub index: usize,
+    /// `refused`, `failed`, `delivery_uncertain`, `error` or `screenshot_requested`.
+    pub reason: String,
+    /// Number of trailing actions recorded as `not_run`.
+    pub not_run: usize,
+}
+
+impl LoopResult {
+    /// The first batch stop recorded in this run's history, if any.
+    pub fn batch_stop(&self) -> Option<BatchStop> {
+        self.history.iter().find_map(|record| {
+            let data = record.result.data.as_ref()?;
+            let stop = data.get("batch_stop")?;
+            serde_json::from_value::<BatchStop>(stop.clone()).ok()
+        })
+    }
+}
+
+/// Attach the batch stop metadata to the record whose action stopped a batch.
+fn note_batch_stop(result: &mut ActionResult, index: usize, reason: &str, not_run: usize) {
+    let stop = BatchStop {
+        index,
+        reason: reason.to_string(),
+        not_run,
+    };
+    let data = result.data.get_or_insert_with(|| serde_json::json!({}));
+    if let Some(object) = data.as_object_mut() {
+        object.insert("batch_stop".to_string(), serde_json::to_value(stop).unwrap_or_default());
+    }
+}
+
 /// The state a resumed loop starts from.
 ///
 /// A run cut off by a restart has already taken real actions; the loop must
@@ -232,6 +271,23 @@ pub struct LoopResume {
     pub last_verified: Option<bool>,
     /// Consecutive failures at the checkpoint.
     pub consecutive_failures: usize,
+    /// Observation binding the previous process acted against.
+    ///
+    /// Diagnostic only: the resumed loop never installs this as a live
+    /// observation. Any new action must bind to a fresh capture first.
+    pub observation: Option<crate::ObservationBinding>,
+    /// Epoch of that previous observation, in its own process. Never reused.
+    pub observation_epoch: u64,
+    /// Held-input cleanup state at the checkpoint.
+    pub input_cleanup: crate::CleanupState,
+    /// Whether held input was still pending when the run stopped.
+    pub held_input_pending: bool,
+    /// Session/run/step metadata of the pending input or target lock.
+    pub input_owner: Option<crate::platform_tools::target_lock::TargetOwner>,
+    /// The run id being resumed, when known.
+    pub run_id: Option<String>,
+    /// The conversation/session id of the resumed run, when known.
+    pub session_id: Option<String>,
 }
 
 /// The canonical Computer Use orchestrator.
@@ -270,6 +326,8 @@ pub struct ComputerUseLoop {
     perception_hub: Option<Arc<PerceptionHub>>,
     /// Durable posture sink forwarded to the session (run checkpoints).
     posture_sink: Option<Arc<dyn crate::session::PostureSink>>,
+    /// Where runtime observation and held-input state is checkpointed.
+    checkpointer: Option<Arc<crate::run_store::RunCheckpointer>>,
 }
 
 /// Stops the background perception capture task when the loop ends, however
@@ -309,6 +367,27 @@ impl ComputerUseLoop {
             resume_posture: None,
             perception_hub: None,
             posture_sink: None,
+            checkpointer: None,
+        }
+    }
+
+    /// Persist runtime observation and held-input state after each batch.
+    pub fn with_checkpointer(
+        mut self,
+        checkpointer: Arc<crate::run_store::RunCheckpointer>,
+    ) -> Self {
+        self.checkpointer = Some(checkpointer);
+        self
+    }
+
+    /// Snapshot the session's observation/cleanup state into the checkpoint.
+    async fn sync_runtime_checkpoint(&self) {
+        if let Some(checkpointer) = self.checkpointer.as_ref() {
+            let state = self
+                .session
+                .runtime_checkpoint_state(Some(checkpointer.run_id()))
+                .await;
+            checkpointer.runtime_state(&state).await;
         }
     }
 
@@ -607,6 +686,53 @@ impl ComputerUseLoop {
         }
 
         let mut step = resume.start_step;
+
+        // A resumed run does not trust the old process's observation epoch or
+        // claims that input is clean. Pending held input needs explicit
+        // cleanup and a readiness check before any decision or dispatch.
+        let pending_input = resume.held_input_pending
+            || resume.input_cleanup.blocks_new_input()
+            || resume.input_owner.is_some();
+        if pending_input {
+            tracing::warn!(
+                "[computer] resuming run with held-input pending (state={}, owner={:?}); \
+                 attempting explicit cleanup before any action",
+                resume.input_cleanup.as_str(),
+                resume.input_owner
+            );
+            let binding = self.session.current_observation().await;
+            let cleaned = self.adapter.cleanup_input(binding.as_ref()).await;
+            let ready = cleaned
+                .as_ref()
+                .is_ok_and(|state| !state.blocks_new_input())
+                && self.adapter.input_ready()
+                && !self.adapter.cleanup_state().blocks_new_input();
+            if !ready {
+                if let Err(error) = &cleaned {
+                    tracing::warn!("[computer] resume input cleanup failed: {error}");
+                }
+                tracing::warn!(
+                    "[computer] resume cleanup did not restore input readiness; \
+                     refusing to plan or dispatch until an operator resolves held input"
+                );
+                self.sync_runtime_checkpoint().await;
+                let final_screenshot = self.fallback_screenshot().await;
+                return Ok(LoopResult {
+                    success: false,
+                    steps_taken: step,
+                    history,
+                    final_screenshot,
+                    message: "Held input is still pending from the interrupted run; cleanup \
+                              did not restore input readiness. Resolve held input (release \
+                              buttons/keys) and resume again."
+                        .to_string(),
+                });
+            }
+            tracing::info!("[computer] resume input cleanup completed; input is ready");
+            // Clear the old observation epoch: the resumed run must observe
+            // fresh, and the checkpoint should say so.
+            self.sync_runtime_checkpoint().await;
+        }
         while step < self.config.max_steps {
             // Check execution controller for pause / resume / step / cancel.
             if let Some(ref ctrl) = self.execution_controller {
@@ -906,10 +1032,33 @@ impl ComputerUseLoop {
         // `step` is the loop's counter and only moves once per iteration; a
         // batch's actions are numbered from it so the history stays sorted.
         let total = actions.len();
+        // A batch is admitted as a whole before its first action dispatches:
+        // one observation binding, one desktop-input lane, every action
+        // preflighted. Screenshot is a request for the next capture, not an
+        // input action, so admission covers the input prefix before it.
+        let batch_end = if total > 1 {
+            actions
+                .iter()
+                .position(|action| matches!(action, DesktopAction::Screenshot { .. }))
+                .unwrap_or(total)
+        } else {
+            0
+        };
+        if batch_end > 0 {
+            let admission = self.session.admit_batch(&actions[..batch_end]).await;
+            if !admission.admitted {
+                tracing::info!(
+                    "[computer] batch admission refused at index {:?}: {:?}",
+                    admission.refused_index,
+                    admission.detail
+                );
+            }
+        }
+
         let mut ran = 0usize;
-        for (index, action) in actions.into_iter().enumerate() {
+        let mut stop: Option<(usize, &'static str)> = None;
+        for (index, action) in actions.iter().cloned().enumerate() {
             let record_step = step + ran;
-            ran += 1;
             let is_last = index + 1 == total;
             // Whether this action refused. A refusal is not a verification
             // failure, so `last_verified` cannot carry it; the batch still has
@@ -931,12 +1080,21 @@ impl ComputerUseLoop {
                     Some(r) => format!("({}, {}) {}x{}", r.x, r.y, r.width, r.height),
                     None => "the whole screen".to_string(),
                 };
+                let mut screenshot_result = ActionResult::success(format!(
+                    "the next capture will cover {coverage}; nothing was changed on the screen"
+                ));
+                if total > 1 && index + 1 < total {
+                    note_batch_stop(
+                        &mut screenshot_result,
+                        index,
+                        "screenshot_requested",
+                        total - index - 1,
+                    );
+                }
                 history.push(StepRecord {
                     step: record_step,
                     action: action.clone(),
-                    result: ActionResult::success(format!(
-                        "the next capture will cover {coverage}; nothing was changed on the screen"
-                    )),
+                    result: screenshot_result,
                     verification: StepVerification::Unverifiable,
                     screenshot_before: Some(screenshot.clone()),
                     screenshot_after: None,
@@ -944,15 +1102,21 @@ impl ComputerUseLoop {
                     sensitive: false,
                     aim_missed: None,
                 });
+                ran += 1;
                 // Asking to look is not a failure, and it is not a success
                 // either. Neither counter should move, or a model that asked
                 // for a close-up before acting would arrive at its first
                 // action already flagged as having failed once.
                 *last_verified = None;
                 *last_error = None;
+                if index + 1 < total {
+                    stop = Some((index, "screenshot_requested"));
+                }
                 break;
             }
 
+            ran += 1;
+            let mut stop_reason: Option<&'static str> = None;
             // Act → settle → verify, in the session. Snapshots before the
             // step, three-state verification after it, failure accounting,
             // auto-rollback and reflection all happen there — the loop only
@@ -989,17 +1153,29 @@ impl ComputerUseLoop {
                     // the rest of the batch was planned on a screen it did not
                     // produce.
                     let action_failed = !outcome.result.success;
+                    let evidence = outcome
+                        .evidence
+                        .as_ref()
+                        .or(outcome.result.evidence.as_ref());
                     // A refusal is `Unverifiable` on purpose — nothing was
                     // delivered, so nothing failed, and a run of refusals must
                     // not trip the rollback threshold. But it *ends the batch*
                     // all the same: everything after it was planned on the
                     // screen the refused action was supposed to produce.
-                    // Reading `last_verified` alone cannot see this, because a
-                    // refusal leaves it `None`.
-                    refused = outcome
-                        .evidence
-                        .as_ref()
-                        .is_some_and(|e| e.effect == crate::ActionEffect::Refused);
+                    refused = evidence.is_some_and(|e| e.effect == crate::ActionEffect::Refused);
+                    // An uncertain dispatch or held-input cleanup that still
+                    // blocks input also ends the batch: continuing would stack
+                    // native input on a state nobody can honestly describe.
+                    let uncertain = evidence.is_some_and(|e| {
+                        e.delivery == crate::DeliveryDisposition::DeliveryUncertain
+                            || e.cleanup.is_some_and(|cleanup| cleanup.blocks_new_input())
+                            || (e.mutation_may_have_occurred == Some(true)
+                                && !matches!(
+                                    e.delivery,
+                                    crate::DeliveryDisposition::DeliveredVerified
+                                        | crate::DeliveryDisposition::NotDelivered
+                                ))
+                    });
                     // Read before the outcome is taken apart: the diff is the
                     // only thing that knows where the change happened, and
                     // this record outlives it.
@@ -1015,14 +1191,29 @@ impl ComputerUseLoop {
                         *last_verified = Some(false);
                         *last_error = Some(outcome.result.message.clone());
                     }
+                    if uncertain {
+                        *last_verified = Some(false);
+                        *last_error = Some(outcome.result.message.clone());
+                    }
                     if outcome.rolled_back {
                         tracing::warn!("step rolled back automatically");
                     }
+                    if refused {
+                        stop_reason = Some("refused");
+                    } else if uncertain {
+                        stop_reason = Some("delivery_uncertain");
+                    } else if action_failed || verification == StepVerification::Failed {
+                        stop_reason = Some("failed");
+                    }
 
+                    let mut result = outcome.result;
+                    if let Some(reason) = stop_reason.filter(|_| total > 1) {
+                        note_batch_stop(&mut result, index, reason, total - index - 1);
+                    }
                     history.push(StepRecord {
                         step: record_step,
                         action,
-                        result: outcome.result,
+                        result,
                         verification,
                         // The frame the decision was made against. Kept on
                         // the record because the replay timeline pairs it
@@ -1040,11 +1231,15 @@ impl ComputerUseLoop {
                     *consecutive_failures = self.session.record_error(&e.to_string()).await;
                     *last_verified = Some(false);
                     *last_error = Some(e.to_string());
-
+                    stop_reason = Some("error");
+                    let mut result = ActionResult::error(e.to_string());
+                    if total > 1 {
+                        note_batch_stop(&mut result, index, "error", total - index - 1);
+                    }
                     history.push(StepRecord {
                         step: record_step,
                         action,
-                        result: ActionResult::error(e.to_string()),
+                        result,
                         // The action itself errored: that is a failure, not an
                         // absent check.
                         verification: StepVerification::Failed,
@@ -1058,14 +1253,57 @@ impl ComputerUseLoop {
                 }
             }
 
-            // A failed action ends the batch: everything after it was planned
-            // on the screen it was supposed to produce. A refused one ends it
-            // for the same reason, and it is checked separately because a
-            // refusal deliberately leaves `last_verified` unset.
-            if *last_verified == Some(false) || refused {
+            // A failed, refused or uncertain action ends the batch: everything
+            // after it was planned on a state it was supposed to produce.
+            if stop_reason.is_none() && (*last_verified == Some(false) || refused) {
+                stop_reason = Some(if refused { "refused" } else { "failed" });
+                if let Some(record) = history.last_mut().filter(|_| total > 1) {
+                    note_batch_stop(
+                        &mut record.result,
+                        index,
+                        stop_reason.unwrap_or("failed"),
+                        total - index - 1,
+                    );
+                }
+            }
+            if let Some(reason) = stop_reason {
+                stop = Some((index, reason));
                 break;
             }
         }
+
+        // Every action after the stopping one is recorded as `not_run`: it
+        // was planned on a screen that did not come to pass, so no native
+        // dispatch is attempted for it. An admitted batch that finished all
+        // actions has no stop entry. Single-action steps never admit.
+        if let Some((stopped_at, reason)) = stop {
+            for (offset, action) in actions.iter().enumerate().skip(stopped_at + 1) {
+                let record_step = step + ran;
+                ran += 1;
+                let mut result = ActionResult::error(format!(
+                    "not_run: batch stopped at action {stopped_at} ({reason})"
+                ));
+                result.data = Some(serde_json::json!({
+                    "not_run": true,
+                    "action_index": offset,
+                    "batch_stopped_at": stopped_at,
+                    "stopped_reason": reason,
+                }));
+                history.push(StepRecord {
+                    step: record_step,
+                    action: action.clone(),
+                    result,
+                    verification: StepVerification::Unverifiable,
+                    screenshot_before: None,
+                    screenshot_after: None,
+                    snapshots_taken: 0,
+                    sensitive: false,
+                    aim_missed: None,
+                });
+            }
+        }
+        self.session.clear_batch_admission().await;
+        self.sync_runtime_checkpoint().await;
         ran
     }
 
@@ -1914,12 +2152,13 @@ mod tests {
 
         assert_eq!(
             result.history.len(),
+            2,
+            "the refused click and the not_run type are both recorded"
+        );
+        assert_eq!(
+            adapter.dispatched.load(Ordering::SeqCst),
             1,
-            "the type after the refused click was not run: {:?}",
-            result.history[1..]
-                .iter()
-                .map(|r| &r.action)
-                .collect::<Vec<_>>()
+            "the type after the refused click was not dispatched"
         );
         let record = &result.history[0];
         assert!(record.result.message.contains("refused"), "{:?}", record.result.message);
@@ -1927,6 +2166,23 @@ mod tests {
             record.verification,
             StepVerification::Unverifiable,
             "a refusal is not a verification failure"
+        );
+        assert!(result.history[1].result.message.contains("not_run"));
+        assert_eq!(
+            result.history[1]
+                .result
+                .data
+                .as_ref()
+                .and_then(|d| d["not_run"].as_bool()),
+            Some(true)
+        );
+        assert_eq!(
+            result.batch_stop(),
+            Some(BatchStop {
+                index: 0,
+                reason: "refused".to_string(),
+                not_run: 1,
+            })
         );
     }
 
@@ -2229,9 +2485,23 @@ mod tests {
             .await
             .expect("a run");
 
-        assert_eq!(result.history.len(), 1, "batch stopped after the error result");
+        assert_eq!(
+            result.history.len(),
+            2,
+            "the stopping action and the not_run tail are both recorded"
+        );
         assert_eq!(adapter.executed.load(Ordering::SeqCst), 1);
         assert!(!result.history[0].result.success);
+        assert!(result.history[1].result.message.contains("not_run"));
+        assert_eq!(
+            result.history[1]
+                .result
+                .data
+                .as_ref()
+                .and_then(|d| d["not_run"].as_bool()),
+            Some(true)
+        );
+        assert_eq!(result.batch_stop().map(|stop| stop.index), Some(0));
     }
 
     /// A failed step's reflection must survive past StepOutcome into the
@@ -2263,5 +2533,606 @@ mod tests {
             "reflection must be kept on the recorded result: {}",
             record.result.message
         );
+    }
+
+    struct LoopProbeState {
+        binding: Option<crate::types::ObservationBinding>,
+        verdicts: std::collections::VecDeque<crate::types::PreflightVerdict>,
+        requests: Vec<crate::types::PreflightRequest>,
+        executed: Vec<DesktopAction>,
+        results: std::collections::VecDeque<ActionResult>,
+        input_ready: bool,
+        cleanup: crate::types::CleanupState,
+        cleanup_succeeds: bool,
+        cleanup_calls: usize,
+    }
+
+    struct LoopProbeAdapter {
+        state: std::sync::Mutex<LoopProbeState>,
+    }
+
+    impl LoopProbeAdapter {
+        fn new() -> Self {
+            Self {
+                state: std::sync::Mutex::new(LoopProbeState {
+                    binding: None,
+                    verdicts: std::collections::VecDeque::new(),
+                    requests: Vec::new(),
+                    executed: Vec::new(),
+                    results: std::collections::VecDeque::new(),
+                    input_ready: true,
+                    cleanup: crate::types::CleanupState::NotNeeded,
+                    cleanup_succeeds: false,
+                    cleanup_calls: 0,
+                }),
+            }
+        }
+
+        fn with_binding(mut self, binding: crate::types::ObservationBinding) -> Self {
+            self.state.get_mut().expect("loop probe state").binding = Some(binding);
+            self
+        }
+
+        fn push_verdict(&self, verdict: crate::types::PreflightVerdict) {
+            self.state
+                .lock()
+                .expect("loop probe state")
+                .verdicts
+                .push_back(verdict);
+        }
+
+        fn push_result(&self, result: ActionResult) {
+            self.state
+                .lock()
+                .expect("loop probe state")
+                .results
+                .push_back(result);
+        }
+
+        fn set_pending_input(
+            &self,
+            input_ready: bool,
+            cleanup: crate::types::CleanupState,
+            cleanup_succeeds: bool,
+        ) {
+            let mut state = self.state.lock().expect("loop probe state");
+            state.input_ready = input_ready;
+            state.cleanup = cleanup;
+            state.cleanup_succeeds = cleanup_succeeds;
+        }
+
+        fn requests(&self) -> Vec<crate::types::PreflightRequest> {
+            self.state
+                .lock()
+                .expect("loop probe state")
+                .requests
+                .clone()
+        }
+
+        fn executed(&self) -> Vec<DesktopAction> {
+            self.state
+                .lock()
+                .expect("loop probe state")
+                .executed
+                .clone()
+        }
+
+        fn cleanup_calls(&self) -> usize {
+            self.state.lock().expect("loop probe state").cleanup_calls
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::ComputerAdapter for LoopProbeAdapter {
+        async fn screenshot(&self, _region: Option<crate::Rect>) -> crate::Result<Screenshot> {
+            Ok(Screenshot::test_frame("loop-probe"))
+        }
+
+        async fn read_ui_tree(&self, _app: Option<&str>) -> crate::Result<Vec<crate::UiElement>> {
+            Ok(Vec::new())
+        }
+
+        async fn execute(&self, action: DesktopAction) -> crate::Result<ActionResult> {
+            let mut state = self.state.lock().expect("loop probe state");
+            state.executed.push(action);
+            Ok(state
+                .results
+                .pop_front()
+                .unwrap_or_else(|| ActionResult::success("loop probe executed")))
+        }
+
+        async fn wait_for(
+            &self,
+            _condition: crate::WaitCondition,
+            _timeout: std::time::Duration,
+        ) -> crate::Result<bool> {
+            Ok(true)
+        }
+
+        fn observation_binding(&self) -> Option<crate::types::ObservationBinding> {
+            self.state.lock().expect("loop probe state").binding.clone()
+        }
+
+        async fn preflight(
+            &self,
+            request: &crate::types::PreflightRequest,
+        ) -> crate::Result<crate::types::PreflightVerdict> {
+            let mut state = self.state.lock().expect("loop probe state");
+            state.requests.push(request.clone());
+            Ok(state
+                .verdicts
+                .pop_front()
+                .unwrap_or(crate::types::PreflightVerdict::Proceed))
+        }
+
+        async fn cleanup_input(
+            &self,
+            _binding: Option<&crate::types::ObservationBinding>,
+        ) -> crate::Result<crate::types::CleanupState> {
+            let mut state = self.state.lock().expect("loop probe state");
+            state.cleanup_calls += 1;
+            if state.cleanup_succeeds {
+                state.cleanup = crate::types::CleanupState::Completed;
+                state.input_ready = true;
+                Ok(state.cleanup)
+            } else {
+                state.cleanup = crate::types::CleanupState::Failed;
+                state.input_ready = false;
+                Err(crate::ComputerError::ToolFailed("held input cleanup failed".to_string()))
+            }
+        }
+
+        fn input_ready(&self) -> bool {
+            self.state.lock().expect("loop probe state").input_ready
+        }
+
+        fn cleanup_state(&self) -> crate::types::CleanupState {
+            self.state.lock().expect("loop probe state").cleanup
+        }
+
+        async fn display_geometry(&self) -> crate::Result<crate::DisplayGeometry> {
+            Ok(crate::DisplayGeometry::new(vec![
+                crate::DisplayInfo::new(0, 0, 1280, 720).primary()
+            ]))
+        }
+    }
+
+    fn batch_click(x: i32, y: i32) -> DesktopAction {
+        DesktopAction::Click {
+            target: crate::ClickTarget::Coordinate(crate::Point::new(x, y)),
+            button: crate::MouseButton::Left,
+        }
+    }
+
+    fn blind_type(text: &str) -> DesktopAction {
+        DesktopAction::Type {
+            text: text.to_string(),
+            target: None,
+        }
+    }
+
+    fn deterministic_loop(adapter: Arc<dyn ComputerAdapter>) -> ComputerUseLoop {
+        let mut loop_ = ComputerUseLoop::new(adapter).with_config(LoopConfig {
+            verify_after_each: false,
+            settle_delay_ms: 0,
+            ..LoopConfig::default()
+        });
+        loop_.session_config.settle = crate::session::SettleConfig {
+            initial_delay_ms: 0,
+            poll_interval_ms: 0,
+            max_rounds: 1,
+            stable_threshold: 0.5,
+            min_window_ms: 0,
+        };
+        loop_.session_config.conversation_id = "conv-loop".to_string();
+        loop_.rebuild_session();
+        loop_
+    }
+
+    #[tokio::test]
+    async fn batch_refusal_at_first_action_marks_tail_not_run_without_dispatch() {
+        let adapter = Arc::new(LoopProbeAdapter::new().with_binding(
+            crate::types::ObservationBinding::new("windows-uia").with_observation_seq(1),
+        ));
+        adapter.push_verdict(crate::types::PreflightVerdict::Refused(
+            crate::types::PreflightRefusal::new(
+                crate::types::PreflightRefusalCode::FocusChanged,
+                "another window took focus",
+            ),
+        ));
+        let loop_ = deterministic_loop(adapter.clone());
+        let actions = vec![
+            batch_click(10, 10),
+            blind_type("first"),
+            batch_click(20, 20),
+        ];
+        let mut calls = 0usize;
+        let result = loop_
+            .run("batch of three", |_state| {
+                calls += 1;
+                let decision = if calls == 1 {
+                    LoopDecision::Batch(actions.clone())
+                } else {
+                    LoopDecision::Done {
+                        message: "batch stopped".to_string(),
+                    }
+                };
+                async move { Ok(decision) }
+            })
+            .await
+            .expect("loop result");
+
+        assert_eq!(adapter.requests().len(), 1, "admission refused at once");
+        assert!(adapter.executed().is_empty(), "no action was dispatched");
+        assert_eq!(result.history.len(), 3);
+        let first = &result.history[0];
+        assert!(!first.result.success);
+        assert!(first.result.message.starts_with("refused: focus_changed:"));
+        let data = first.result.data.as_ref().expect("refusal data");
+        assert_eq!(data["refusal_code"], "focus_changed");
+        assert_eq!(data["refusal_requires_reobserve"], true);
+        assert_eq!(data["preflight"]["verdict"], "refuse");
+        assert_eq!(data["preflight"]["batch_index"], 0);
+        assert_eq!(data["preflight"]["batch_lane"], "desktop-input");
+        assert_eq!(data["preflight"]["batch_observation_epoch"], 1);
+        assert_eq!(data["preflight"]["observation_epoch"], 1);
+        let evidence = first.result.evidence.as_ref().expect("refusal evidence");
+        assert_eq!(evidence.effect, crate::ActionEffect::Refused);
+        assert_eq!(evidence.delivery, crate::types::DeliveryDisposition::NotDelivered);
+        assert_eq!(evidence.retry, crate::types::RetryDisposition::Safe);
+        assert_eq!(evidence.dispatched, Some(false));
+        assert_eq!(
+            evidence.preflight_refusal.as_ref().map(|r| r.code.as_str()),
+            Some(crate::types::PreflightRefusalCode::FocusChanged.as_str())
+        );
+        for (offset, record) in result.history[1..].iter().enumerate() {
+            assert!(!record.result.success);
+            assert!(record.result.message.starts_with("not_run:"));
+            assert_eq!(record.verification, StepVerification::Unverifiable);
+            let data = record.result.data.as_ref().expect("not_run data");
+            assert_eq!(data["not_run"], true);
+            assert_eq!(data["action_index"], offset + 1);
+            assert_eq!(data["batch_stopped_at"], 0);
+            assert_eq!(data["stopped_reason"], "refused");
+        }
+        assert_eq!(
+            result.batch_stop(),
+            Some(BatchStop {
+                index: 0,
+                reason: "refused".to_string(),
+                not_run: 2,
+            })
+        );
+        assert!(loop_.session.batch_admission().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn batch_refusal_at_second_action_keeps_first_dispatch_and_marks_tail() {
+        let adapter = Arc::new(LoopProbeAdapter::new().with_binding(
+            crate::types::ObservationBinding::new("windows-uia").with_observation_seq(2),
+        ));
+        adapter.push_verdict(crate::types::PreflightVerdict::Proceed);
+        adapter.push_verdict(crate::types::PreflightVerdict::Refused(
+            crate::types::PreflightRefusal::new(
+                crate::types::PreflightRefusalCode::FocusChanged,
+                "other window focused",
+            ),
+        ));
+        let loop_ = deterministic_loop(adapter.clone());
+        let first_action = batch_click(10, 10);
+        let actions = vec![
+            first_action.clone(),
+            batch_click(20, 20),
+            blind_type("never"),
+        ];
+        let mut calls = 0usize;
+        let result = loop_
+            .run("second action refused", |_state| {
+                calls += 1;
+                let decision = if calls == 1 {
+                    LoopDecision::Batch(actions.clone())
+                } else {
+                    LoopDecision::Done {
+                        message: "batch stopped".to_string(),
+                    }
+                };
+                async move { Ok(decision) }
+            })
+            .await
+            .expect("loop result");
+
+        assert_eq!(adapter.requests().len(), 2, "admission preflighted the prefix before refusing");
+        assert_eq!(adapter.executed(), vec![first_action]);
+        assert_eq!(result.history.len(), 3);
+
+        let first = &result.history[0];
+        assert!(first.result.success);
+        let first_data = first.result.data.as_ref().expect("first preflight data");
+        assert_eq!(first_data["preflight"]["verdict"], "proceed");
+        assert_eq!(first_data["preflight"]["batch_index"], 0);
+        assert_eq!(first_data["preflight"]["batch_lane"], "desktop-input");
+        assert_eq!(first_data["preflight"]["batch_observation_epoch"], 1);
+
+        let second = &result.history[1];
+        assert!(!second.result.success);
+        assert!(second.result.message.starts_with("refused: focus_changed:"));
+        let second_data = second.result.data.as_ref().expect("refusal data");
+        assert_eq!(second_data["refusal_code"], "focus_changed");
+        assert_eq!(second_data["preflight"]["verdict"], "refuse");
+        assert_eq!(second_data["preflight"]["batch_index"], 1);
+        assert_eq!(second_data["batch_stop"]["index"], 1);
+        assert_eq!(second_data["batch_stop"]["reason"], "refused");
+        assert_eq!(second_data["batch_stop"]["not_run"], 1);
+        let evidence = second.result.evidence.as_ref().expect("refusal evidence");
+        assert_eq!(evidence.effect, crate::ActionEffect::Refused);
+        assert_eq!(evidence.delivery, crate::types::DeliveryDisposition::NotDelivered);
+        assert_eq!(evidence.retry, crate::types::RetryDisposition::Safe);
+        assert_eq!(evidence.dispatched, Some(false));
+
+        let tail = &result.history[2];
+        assert!(!tail.result.success);
+        assert!(tail.result.message.contains("not_run"));
+        let tail_data = tail.result.data.as_ref().expect("not_run data");
+        assert_eq!(tail_data["action_index"], 2);
+        assert_eq!(tail_data["batch_stopped_at"], 1);
+        assert_eq!(tail_data["stopped_reason"], "refused");
+        assert_eq!(
+            result.batch_stop(),
+            Some(BatchStop {
+                index: 1,
+                reason: "refused".to_string(),
+                not_run: 1,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn uncertain_dispatch_stops_batch_without_replay_and_unsafe_retry() {
+        let adapter = Arc::new(LoopProbeAdapter::new());
+        let mut uncertain = ActionResult::error("dispatch outcome unknown");
+        uncertain.evidence = Some(
+            crate::types::ActionEvidence::new(
+                crate::types::Rung::Pixel,
+                crate::types::ActionEffect::Unverifiable,
+            )
+            .with_delivery(crate::types::DeliveryDisposition::DeliveryUncertain)
+            .with_dispatched(true)
+            .with_mutation_may_have_occurred(true)
+            .with_accepted_prefix(crate::types::AcceptedInputPrefix::new(4, 2)),
+        );
+        adapter.push_result(uncertain);
+        let loop_ = deterministic_loop(adapter.clone());
+        let first_action = batch_click(30, 30);
+        let actions = vec![first_action.clone(), blind_type("not replayed")];
+        let mut calls = 0usize;
+        let result = loop_
+            .run("uncertain dispatch", |_state| {
+                calls += 1;
+                let decision = if calls == 1 {
+                    LoopDecision::Batch(actions.clone())
+                } else {
+                    LoopDecision::Done {
+                        message: "uncertain recorded".to_string(),
+                    }
+                };
+                async move { Ok(decision) }
+            })
+            .await
+            .expect("loop result");
+
+        assert_eq!(adapter.requests().len(), 2, "whole prefix preflighted at admission");
+        assert_eq!(adapter.executed(), vec![first_action], "no replay after uncertain dispatch");
+        assert_eq!(result.history.len(), 2);
+        let first = &result.history[0];
+        assert!(!first.result.success);
+        assert_eq!(first.result.message, "dispatch outcome unknown");
+        let evidence = first.result.evidence.as_ref().expect("evidence");
+        assert_eq!(evidence.effect, crate::types::ActionEffect::Unverifiable);
+        assert_eq!(evidence.delivery, crate::types::DeliveryDisposition::DeliveryUncertain);
+        assert_eq!(evidence.retry, crate::types::RetryDisposition::Unsafe);
+        assert_eq!(evidence.dispatched, Some(true));
+        assert_eq!(evidence.mutation_may_have_occurred, Some(true));
+        assert_eq!(evidence.accepted_prefix, Some(crate::types::AcceptedInputPrefix::new(4, 2)));
+        assert_eq!(evidence.escalation, Some(crate::types::Escalation::Foreground));
+        let first_data = first.result.data.as_ref().expect("batch stop data");
+        assert_eq!(first_data["batch_stop"]["index"], 0);
+        assert_eq!(first_data["batch_stop"]["reason"], "delivery_uncertain");
+        assert_eq!(first_data["batch_stop"]["not_run"], 1);
+        assert_eq!(first_data["preflight"]["batch_index"], 0);
+
+        let tail = &result.history[1];
+        assert!(!tail.result.success);
+        assert!(tail.result.message.starts_with("not_run:"));
+        let tail_data = tail.result.data.as_ref().expect("not_run data");
+        assert_eq!(tail_data["action_index"], 1);
+        assert_eq!(tail_data["batch_stopped_at"], 0);
+        assert_eq!(tail_data["stopped_reason"], "delivery_uncertain");
+        assert_eq!(
+            result.batch_stop(),
+            Some(BatchStop {
+                index: 0,
+                reason: "delivery_uncertain".to_string(),
+                not_run: 1,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn resume_with_pending_input_refuses_before_deciding_and_persists_state() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Arc::new(crate::run_store::RunStore::with_dir(dir.path().to_path_buf()));
+        let checkpoint = crate::run_store::Checkpoint::new(
+            "run-resume",
+            "resume pending input",
+            &LoopConfig::default(),
+        );
+        let checkpointer =
+            Arc::new(crate::run_store::RunCheckpointer::new(store.clone(), checkpoint));
+        let adapter = Arc::new(LoopProbeAdapter::new());
+        adapter.set_pending_input(false, crate::types::CleanupState::Pending, false);
+        let loop_ = deterministic_loop(adapter.clone()).with_checkpointer(checkpointer);
+        let resume = LoopResume {
+            start_step: 4,
+            observation: Some(
+                crate::types::ObservationBinding::new("windows-uia").with_observation_seq(9),
+            ),
+            observation_epoch: 9,
+            input_cleanup: crate::types::CleanupState::Pending,
+            held_input_pending: true,
+            input_owner: Some(
+                crate::platform_tools::target_lock::TargetOwner::local(Some(
+                    "conv-loop".to_string(),
+                ))
+                .with_run("run-resume")
+                .with_step(3),
+            ),
+            run_id: Some("run-resume".to_string()),
+            session_id: Some("conv-loop".to_string()),
+            ..Default::default()
+        };
+        let loop_ = loop_.with_resume(resume);
+        let decided = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let decided_by_decider = decided.clone();
+        let result = loop_
+            .run("resume pending input", move |_state| {
+                decided_by_decider.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async move {
+                    Ok(LoopDecision::Done {
+                        message: "must not be called".to_string(),
+                    })
+                }
+            })
+            .await
+            .expect("resume refusal result");
+
+        assert_eq!(decided.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(adapter.cleanup_calls(), 1);
+        assert!(adapter.executed().is_empty());
+        assert!(adapter.requests().is_empty());
+        assert!(!result.success);
+        assert!(result.message.contains("Held input is still pending"));
+        assert_eq!(result.steps_taken, 4);
+        assert!(result.history.is_empty());
+
+        let saved = store.load("run-resume").await.expect("saved checkpoint");
+        assert!(saved.observation.is_none(), "old observation is never restored");
+        assert_eq!(saved.observation_epoch, 0);
+        assert_eq!(saved.input_cleanup, crate::types::CleanupState::Failed);
+        assert!(saved.held_input_pending);
+        let owner = saved.input_owner.as_ref().expect("pending owner");
+        assert_eq!(owner.session_id.as_deref(), Some("conv-loop"));
+        assert_eq!(owner.run_id.as_deref(), Some("run-resume"));
+        assert_eq!(owner.step_index, Some(0));
+        assert_eq!(loop_.session.observation_epoch().await, 0);
+        assert!(loop_.session.current_observation().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn resume_pending_cleanup_success_requires_fresh_observation_and_skips_replay() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Arc::new(crate::run_store::RunStore::with_dir(dir.path().to_path_buf()));
+        let checkpoint = crate::run_store::Checkpoint::new(
+            "run-fresh",
+            "resume fresh observation",
+            &LoopConfig::default(),
+        );
+        let checkpointer =
+            Arc::new(crate::run_store::RunCheckpointer::new(store.clone(), checkpoint));
+        let fresh_binding =
+            crate::types::ObservationBinding::new("windows-uia").with_observation_seq(3);
+        let adapter = Arc::new(LoopProbeAdapter::new().with_binding(fresh_binding.clone()));
+        adapter.set_pending_input(false, crate::types::CleanupState::Pending, true);
+        let loop_ = deterministic_loop(adapter.clone()).with_checkpointer(checkpointer);
+        let prior = StepRecord {
+            step: 1,
+            action: batch_click(1, 1),
+            result: ActionResult::success("previous run step"),
+            verification: StepVerification::Verified,
+            screenshot_before: None,
+            screenshot_after: None,
+            snapshots_taken: 0,
+            sensitive: false,
+            aim_missed: None,
+        };
+        let resume = LoopResume {
+            history: vec![prior],
+            start_step: 2,
+            observation: Some(
+                crate::types::ObservationBinding::new("windows-uia").with_observation_seq(99),
+            ),
+            observation_epoch: 9,
+            input_cleanup: crate::types::CleanupState::Pending,
+            held_input_pending: true,
+            input_owner: Some(
+                crate::platform_tools::target_lock::TargetOwner::local(Some(
+                    "conv-loop".to_string(),
+                ))
+                .with_run("run-fresh")
+                .with_step(1),
+            ),
+            run_id: Some("run-fresh".to_string()),
+            session_id: Some("conv-loop".to_string()),
+            ..Default::default()
+        };
+        let loop_ = loop_.with_resume(resume);
+        let fresh_action = batch_click(5, 5);
+        let mut decisions = 0usize;
+        let mut seen: Vec<(usize, usize)> = Vec::new();
+        let result = loop_
+            .run("resume fresh observation", |state| {
+                decisions += 1;
+                seen.push((state.step, state.history.len()));
+                let decision = if decisions == 1 {
+                    LoopDecision::Action(fresh_action.clone())
+                } else {
+                    LoopDecision::Done {
+                        message: "fresh action done".to_string(),
+                    }
+                };
+                async move { Ok(decision) }
+            })
+            .await
+            .expect("loop result");
+
+        assert_eq!(decisions, 2);
+        assert_eq!(seen, vec![(2, 1), (3, 2)], "decision saw prior history but not a replay");
+        assert_eq!(adapter.cleanup_calls(), 1);
+        assert_eq!(
+            adapter.executed(),
+            vec![fresh_action.clone()],
+            "the resumed prior step is never replayed"
+        );
+        let requests = adapter.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0].binding.as_ref(),
+            Some(&fresh_binding),
+            "the fresh action recorded the fresh observation"
+        );
+        assert!(result.success);
+        assert_eq!(result.steps_taken, 3);
+        assert_eq!(result.history.len(), 2);
+        assert_eq!(result.history[0].step, 1);
+        assert_eq!(result.history[0].result.message, "previous run step");
+        assert_eq!(result.history[1].step, 2);
+        assert_eq!(result.history[1].action, fresh_action);
+        assert!(result.history[1].result.success);
+        assert_eq!(
+            result.history[1]
+                .result
+                .data
+                .as_ref()
+                .and_then(|d| d["preflight"]["observation_epoch"].as_u64()),
+            Some(1)
+        );
+
+        let saved = store.load("run-fresh").await.expect("saved checkpoint");
+        assert_eq!(saved.observation.as_ref(), Some(&fresh_binding));
+        assert_eq!(saved.observation_epoch, 1);
+        assert_eq!(saved.input_cleanup, crate::types::CleanupState::Completed);
+        assert!(!saved.held_input_pending);
+        assert!(saved.input_owner.is_none());
+        assert_eq!(loop_.session.observation_epoch().await, 1);
+        assert_eq!(loop_.session.current_observation().await.as_ref(), Some(&fresh_binding));
     }
 }

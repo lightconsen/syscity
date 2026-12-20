@@ -364,7 +364,9 @@ async fn run_loop(
     // held-input state must reach disk before each native dispatch so a
     // cancelled or killed worker cannot resume into a held gesture.
     if let Some(checkpointer) = checkpointer.as_ref() {
-        computer_loop = computer_loop.with_posture_sink(checkpointer.clone());
+        computer_loop = computer_loop
+            .with_posture_sink(checkpointer.clone())
+            .with_checkpointer(checkpointer.clone());
     }
     if let Some(posture) = resume_posture {
         computer_loop = computer_loop.with_resume_posture(posture);

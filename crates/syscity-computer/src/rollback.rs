@@ -77,6 +77,13 @@ pub struct RollbackManager {
     snapshots: Vec<Snapshot>,
     /// Directory where backup copies are stored.
     backup_dir: PathBuf,
+    /// Action evidence recorded alongside file snapshots.
+    ///
+    /// File rollback and action evidence are independent: a rollback restores
+    /// files without erasing what the run established, and an action with no
+    /// snapshots still records evidence. Keeping the two side by side lets a
+    /// resume or handoff see both what was touched and what was observed.
+    action_evidence: Vec<crate::ActionEvidence>,
 }
 
 impl RollbackManager {
@@ -104,6 +111,7 @@ impl RollbackManager {
         Ok(Self {
             snapshots: Vec::new(),
             backup_dir,
+            action_evidence: Vec::new(),
         })
     }
 
@@ -117,6 +125,7 @@ impl RollbackManager {
         Self {
             snapshots: Vec::new(),
             backup_dir,
+            action_evidence: Vec::new(),
         }
     }
 
@@ -126,6 +135,16 @@ impl RollbackManager {
     /// it, never desktop UI undo.
     pub fn last_snapshot_id(&self) -> Option<String> {
         self.snapshots.last().map(Snapshot::id)
+    }
+
+    /// Record what one action established, independent of file snapshots.
+    pub fn record_action_evidence(&mut self, evidence: crate::ActionEvidence) {
+        self.action_evidence.push(evidence);
+    }
+
+    /// The action evidence recorded so far, oldest first.
+    pub fn action_evidence(&self) -> &[crate::ActionEvidence] {
+        &self.action_evidence
     }
 
     /// Snapshot a single file before modifying it.
@@ -302,7 +321,7 @@ impl RollbackManager {
 $description = '{}'
 Checkpoint-Computer -Description $description -RestorePointType 'MODIFY_SETTINGS' -ErrorAction Stop
 "#,
-            description.replace('"', "\"").replace('\'', "''")
+            description.replace('\'', "''")
         );
 
         let output = tokio::process::Command::new("powershell")
@@ -768,5 +787,42 @@ mod tests {
             backup_path: PathBuf::from("/tmp/backup.txt"),
         };
         assert_eq!(snapshot_desc(&snap), "file '/tmp/test.txt'");
+    }
+
+    #[tokio::test]
+    async fn action_evidence_is_independent_of_file_snapshots_and_rollback() {
+        use crate::types::{ActionEffect, DeliveryDisposition, Rung};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("test.txt");
+        tokio::fs::write(&file, "original").await.unwrap();
+
+        let mut mgr = RollbackManager::with_backup_dir(tmp.path().join("backups"));
+        assert!(mgr.action_evidence().is_empty());
+
+        let confirmed = crate::ActionEvidence::new(Rung::Pixel, ActionEffect::Confirmed)
+            .with_delivery(DeliveryDisposition::DeliveredVerified)
+            .with_dispatched(true);
+        mgr.record_action_evidence(confirmed.clone());
+        assert_eq!(mgr.snapshot_count(), 0, "evidence does not require a snapshot");
+        assert_eq!(mgr.action_evidence(), std::slice::from_ref(&confirmed));
+
+        mgr.snapshot_file(&file).await.unwrap();
+        assert_eq!(mgr.snapshot_count(), 1);
+        tokio::fs::write(&file, "modified").await.unwrap();
+
+        let refused = crate::ActionEvidence::new(Rung::AxAction, ActionEffect::Refused)
+            .with_delivery(DeliveryDisposition::NotDelivered);
+        mgr.record_action_evidence(refused.clone());
+
+        mgr.rollback().await.unwrap();
+        let content = tokio::fs::read_to_string(&file).await.unwrap();
+        assert_eq!(content, "original", "file rollback still restores the file");
+        assert_eq!(mgr.snapshot_count(), 0);
+        assert_eq!(
+            mgr.action_evidence(),
+            &[confirmed, refused],
+            "rollback restores files without erasing action evidence"
+        );
     }
 }

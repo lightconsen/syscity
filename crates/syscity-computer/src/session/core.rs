@@ -191,6 +191,7 @@ impl ComputerSession {
             let mut state = self.state.lock().await;
             state.mutation_epoch = state.mutation_epoch.max(mutation_epoch);
             state.observation = None;
+            state.retained_observation = None;
             state.last_preflight_refusal = None;
             match held_input {
                 Some(held) if held.blocks_input() => {
@@ -225,8 +226,31 @@ impl ComputerSession {
     }
 
     /// Record the adapter's latest observation binding.
+    ///
+    /// A changed binding advances the observation epoch so a dispatch planned
+    /// against the old observation can be refused. Passing `None` clears the
+    /// remembered observation without advancing past the mutation epoch.
     pub async fn record_observation(&self, binding: Option<ObservationBinding>) {
-        self.state.lock().await.observation = binding;
+        let mut state = self.state.lock().await;
+        match binding {
+            Some(binding) => {
+                let changed = state
+                    .last_binding
+                    .as_ref()
+                    .is_none_or(|current| current != &binding);
+                if changed {
+                    state.observation_epoch = state.observation_epoch.saturating_add(1);
+                    state.binding_mutation_epoch = state.mutation_epoch;
+                    state.last_binding = Some(binding.clone());
+                }
+                state.observation = Some(binding.clone());
+                state.retained_observation = Some(binding);
+            }
+            None => {
+                state.observation = None;
+                state.retained_observation = None;
+            }
+        }
     }
 
     /// Refresh the recorded observation from the adapter.
@@ -239,16 +263,18 @@ impl ComputerSession {
         let binding = self.adapter.observation_binding();
         let mut state = self.state.lock().await;
         state.observation = binding.clone();
+        state.retained_observation = binding.clone();
         match &binding {
             Some(published) => {
                 if state.last_binding.as_ref() != Some(published) {
                     state.last_binding = Some(published.clone());
-                    state.observation_epoch = state.mutation_epoch;
+                    state.observation_epoch = state.observation_epoch.saturating_add(1);
+                    state.binding_mutation_epoch = state.mutation_epoch;
                 }
             }
             None => {
                 state.last_binding = None;
-                state.observation_epoch = state.mutation_epoch;
+                state.binding_mutation_epoch = state.mutation_epoch;
             }
         }
         binding
@@ -357,12 +383,18 @@ impl ComputerSession {
                 CleanupState::Unknown
             }
         };
-        let accepted = self
-            .authority
-            .finish_cleanup(&self.owner, backend.as_deref(), outcome);
-        if !accepted && outcome == CleanupState::Completed {
-            tracing::warn!("authority rejected cleanup confirmation from {}", self.owner);
-        }
+        self.apply_cleanup_outcome(backend, outcome).await;
+        outcome
+    }
+
+    /// Synchronise the session and authority held-input ledgers with a
+    /// cleanup outcome, then persist the resulting safety posture.
+    pub(super) async fn apply_cleanup_outcome(
+        &self,
+        backend: Option<String>,
+        outcome: CleanupState,
+    ) {
+        let has_authority_entry = self.authority.held_for(&self.owner).is_some();
         {
             let mut state = self.state.lock().await;
             match outcome {
@@ -375,8 +407,15 @@ impl ComputerSession {
                 other => state.held_input.mark_blocked(other),
             }
         }
+        if has_authority_entry {
+            let accepted = self
+                .authority
+                .finish_cleanup(&self.owner, backend.as_deref(), outcome);
+            if !accepted && outcome == CleanupState::Completed {
+                tracing::warn!("authority rejected cleanup confirmation from {}", self.owner);
+            }
+        }
         self.persist_posture().await;
-        outcome
     }
 
     /// Confirm that a completed dispatch released the input it was holding.
