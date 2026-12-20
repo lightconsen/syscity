@@ -4,7 +4,19 @@
 use super::*;
 
 impl ComputerSession {
+    /// Build a session with its own desktop authority by default.
+    ///
+    /// Sessions that act on the same shared desktop should be attached to the
+    /// same [`DesktopAuthority`] (the gateway and run executor wire
+    /// [`DesktopAuthority::global`]); independent sessions and tests stay
+    /// isolated so one session's held-input ledger cannot block another.
     pub fn new(adapter: Arc<dyn ComputerAdapter>) -> Self {
+        static NEXT_OWNER: AtomicU64 = AtomicU64::new(1);
+        let owner = format!(
+            "session-{}-{}",
+            std::process::id(),
+            NEXT_OWNER.fetch_add(1, Ordering::Relaxed)
+        );
         let verifier = VerificationEngine::new(adapter.clone());
         Self {
             adapter,
@@ -16,7 +28,32 @@ impl ComputerSession {
             snapshots: SnapshotCache::new(4),
             page: None,
             perception: std::sync::RwLock::new(None),
+            owner,
+            authority: DesktopAuthority::new(),
+            posture_sink: None,
         }
+    }
+
+    /// Attach a durable posture sink (a run checkpoint, in production).
+    pub fn with_posture_sink(mut self, sink: Arc<dyn PostureSink>) -> Self {
+        self.posture_sink = Some(sink);
+        self
+    }
+
+    /// Stable owner identity of this session.
+    pub fn owner(&self) -> &str {
+        &self.owner
+    }
+
+    /// Use an explicit authority boundary (tests / embedded drivers).
+    pub fn with_desktop_authority(mut self, authority: DesktopAuthority) -> Self {
+        self.authority = authority;
+        self
+    }
+
+    /// The authority boundary this session uses.
+    pub fn desktop_authority(&self) -> &DesktopAuthority {
+        &self.authority
     }
 
     /// Attach a push-based perception hub for event-driven settling.
@@ -93,6 +130,15 @@ impl ComputerSession {
         &self.snapshots
     }
 
+    /// Identifier of the last filesystem snapshot taken before a step, if any.
+    pub async fn last_rollback_snapshot_id(&self) -> Option<String> {
+        self.state.lock().await.last_rollback_snapshot_id.clone()
+    }
+
+    pub(super) async fn set_last_rollback_snapshot_id(&self, id: Option<String>) {
+        self.state.lock().await.last_rollback_snapshot_id = id;
+    }
+
     /// Current step counter.
     pub async fn step(&self) -> usize {
         self.state.lock().await.step
@@ -114,9 +160,296 @@ impl ComputerSession {
     }
 
     /// Reset counters and memory. Called when a new task starts.
+    ///
+    /// Preserves the mutation epoch and any pending held-input cleanup: a new
+    /// task must never relabel an old mutation as fresh or unblock input that
+    /// has not been confirmed released.
     pub async fn reset(&self) {
         let mut state = self.state.lock().await;
-        *state = SessionState::default();
+        let epoch = state.mutation_epoch;
+        let held = std::mem::take(&mut state.held_input);
+        *state = SessionState {
+            mutation_epoch: epoch,
+            held_input: held,
+            ..SessionState::default()
+        };
+    }
+
+    // ── Observation, mutation epoch and held input ────────────────────────
+
+    /// Restore safety posture from a checkpoint when resuming.
+    ///
+    /// The epoch never moves backwards, any prior observation is discarded so
+    /// the resuming process must observe afresh, and pending held input stays
+    /// blocking until confirmed cleaned up.
+    pub async fn adopt_resume_posture(
+        &self,
+        mutation_epoch: u64,
+        held_input: Option<HeldInputState>,
+    ) {
+        let held_to_record = {
+            let mut state = self.state.lock().await;
+            state.mutation_epoch = state.mutation_epoch.max(mutation_epoch);
+            state.observation = None;
+            state.retained_observation = None;
+            state.last_preflight_refusal = None;
+            match held_input {
+                Some(held) if held.blocks_input() => {
+                    state.held_input = held.clone();
+                    Some(held)
+                }
+                _ => {
+                    state.held_input = HeldInputState::default();
+                    None
+                }
+            }
+        };
+        if let Some(held) = held_to_record {
+            self.authority.record_held(
+                &self.owner,
+                held.backend.as_deref(),
+                held.observation.clone(),
+                held.keys.first().cloned(),
+                held.buttons.first().cloned(),
+            );
+        }
+    }
+
+    /// Current mutation epoch.
+    pub async fn mutation_epoch(&self) -> u64 {
+        self.state.lock().await.mutation_epoch
+    }
+
+    /// Latest observation binding, when the adapter publishes one.
+    pub async fn observation_binding(&self) -> Option<ObservationBinding> {
+        self.state.lock().await.observation.clone()
+    }
+
+    /// Record the adapter's latest observation binding.
+    ///
+    /// A changed binding advances the observation epoch so a dispatch planned
+    /// against the old observation can be refused. Passing `None` clears the
+    /// remembered observation without advancing past the mutation epoch.
+    pub async fn record_observation(&self, binding: Option<ObservationBinding>) {
+        let mut state = self.state.lock().await;
+        match binding {
+            Some(binding) => {
+                let changed = state
+                    .last_binding
+                    .as_ref()
+                    .is_none_or(|current| current != &binding);
+                if changed {
+                    state.observation_epoch = state.observation_epoch.saturating_add(1);
+                    state.binding_mutation_epoch = state.mutation_epoch;
+                    state.last_binding = Some(binding.clone());
+                }
+                state.observation = Some(binding.clone());
+                state.retained_observation = Some(binding);
+            }
+            None => {
+                state.observation = None;
+                state.retained_observation = None;
+            }
+        }
+    }
+
+    /// Refresh the recorded observation from the adapter.
+    ///
+    /// A backend that stops publishing a binding clears the old one rather
+    /// than letting a stale observation remain current. Also tracks the
+    /// observation epoch at which a new binding was first seen so a dispatch
+    /// that mutates the screen invalidates observations taken before it.
+    pub async fn sync_observation(&self) -> Option<ObservationBinding> {
+        let binding = self.adapter.observation_binding();
+        let mut state = self.state.lock().await;
+        state.observation = binding.clone();
+        state.retained_observation = binding.clone();
+        match &binding {
+            Some(published) => {
+                if state.last_binding.as_ref() != Some(published) {
+                    state.last_binding = Some(published.clone());
+                    state.observation_epoch = state.observation_epoch.saturating_add(1);
+                    state.binding_mutation_epoch = state.mutation_epoch;
+                }
+            }
+            None => {
+                state.last_binding = None;
+                state.binding_mutation_epoch = state.mutation_epoch;
+            }
+        }
+        binding
+    }
+
+    /// Increment the mutation epoch before a potentially mutating dispatch.
+    pub async fn advance_mutation_epoch(&self) -> u64 {
+        let mut state = self.state.lock().await;
+        state.mutation_epoch = state.mutation_epoch.saturating_add(1);
+        state.observation = None;
+        state.mutation_epoch
+    }
+
+    /// Whether new input may be delivered.
+    pub async fn input_ready(&self) -> bool {
+        let own_ready = {
+            let state = self.state.lock().await;
+            state.held_input.permits_input()
+        };
+        own_ready && self.adapter.input_ready() && self.authority.input_ready()
+    }
+
+    /// Pending held-input state for this session, if any.
+    pub async fn pending_cleanup(&self) -> Option<HeldInputState> {
+        let state = self.state.lock().await;
+        state
+            .held_input
+            .blocks_input()
+            .then(|| state.held_input.clone())
+    }
+
+    /// Record input as held before a potentially interrupted gesture.
+    pub async fn record_held_input(
+        &self,
+        backend: Option<String>,
+        binding: Option<ObservationBinding>,
+        key: Option<String>,
+        button: Option<String>,
+    ) {
+        let backend_str = backend.clone();
+        let authority_key = key.clone();
+        let authority_button = button.clone();
+        let mut state = self.state.lock().await;
+        state
+            .held_input
+            .record_held(Some(self.owner.clone()), backend, key, button);
+        state.held_input.observation = binding.clone();
+        drop(state);
+        self.authority.record_held(
+            &self.owner,
+            backend_str.as_deref(),
+            binding,
+            authority_key,
+            authority_button,
+        );
+        self.persist_posture().await;
+    }
+
+    /// Write the current safety posture to the attached sink, if any.
+    ///
+    /// Callers drop the session state lock before awaiting: the sink may
+    /// write a checkpoint file.
+    async fn persist_posture(&self) {
+        let Some(sink) = self.posture_sink.clone() else {
+            return;
+        };
+        let posture = {
+            let state = self.state.lock().await;
+            SessionPosture {
+                mutation_epoch: state.mutation_epoch,
+                observation: state.observation.clone(),
+                backend: state.held_input.backend.clone(),
+                held_input: state
+                    .held_input
+                    .blocks_input()
+                    .then(|| state.held_input.clone()),
+            }
+        };
+        sink.persist_posture(posture).await;
+    }
+
+    /// Attempt cleanup of held input. Only confirmed cleanup unblocks input;
+    /// failure or an adapter error leaves the ledger blocked.
+    pub async fn cleanup_held_input(&self) -> CleanupState {
+        let (held, backend, binding) = {
+            let state = self.state.lock().await;
+            (
+                state.held_input.clone(),
+                state.held_input.backend.clone(),
+                state.held_input.observation.clone(),
+            )
+        };
+        if !held.blocks_input()
+            && !self
+                .authority
+                .held_for(&self.owner)
+                .is_some_and(|h| h.blocks_input())
+        {
+            return CleanupState::NotNeeded;
+        }
+        let outcome = match self.adapter.cleanup_input(binding.as_ref()).await {
+            Ok(CleanupState::Completed) | Ok(CleanupState::NotNeeded) => CleanupState::Completed,
+            Ok(other) => other,
+            Err(e) => {
+                tracing::warn!("held-input cleanup failed for {}: {}", self.owner, e);
+                CleanupState::Unknown
+            }
+        };
+        self.apply_cleanup_outcome(backend, outcome).await;
+        outcome
+    }
+
+    /// Synchronise the session and authority held-input ledgers with a
+    /// cleanup outcome, then persist the resulting safety posture.
+    pub(super) async fn apply_cleanup_outcome(
+        &self,
+        backend: Option<String>,
+        outcome: CleanupState,
+    ) {
+        let has_authority_entry = self.authority.held_for(&self.owner).is_some();
+        {
+            let mut state = self.state.lock().await;
+            match outcome {
+                CleanupState::Completed | CleanupState::NotNeeded => {
+                    state.held_input = HeldInputState {
+                        cleanup: CleanupState::Completed,
+                        ..HeldInputState::default()
+                    };
+                }
+                other => state.held_input.mark_blocked(other),
+            }
+        }
+        if has_authority_entry {
+            let accepted = self
+                .authority
+                .finish_cleanup(&self.owner, backend.as_deref(), outcome);
+            if !accepted && outcome == CleanupState::Completed {
+                tracing::warn!("authority rejected cleanup confirmation from {}", self.owner);
+            }
+        }
+        self.persist_posture().await;
+    }
+
+    /// Confirm that a completed dispatch released the input it was holding.
+    ///
+    /// Called only after a native dispatch returned normally. A cancelled or
+    /// timed-out dispatch never reaches here, so its held-input record stays
+    /// pending until cleanup is confirmed.
+    pub async fn complete_held_input(&self) {
+        let backend = {
+            let mut state = self.state.lock().await;
+            if !state.held_input.blocks_input() {
+                return;
+            }
+            let backend = state.held_input.backend.clone();
+            state.held_input.mark_completed();
+            backend
+        };
+        if !self
+            .authority
+            .finish_cleanup(&self.owner, backend.as_deref(), CleanupState::Completed)
+        {
+            tracing::warn!("authority rejected held-input completion from {}", self.owner);
+        }
+        self.persist_posture().await;
+    }
+
+    /// Record a preflight refusal for diagnostics and checkpointing.
+    pub async fn record_preflight_refusal(&self, refusal: Option<PreflightRefusal>) {
+        self.state.lock().await.last_preflight_refusal = refusal;
+    }
+
+    /// Last preflight refusal, if one was recorded.
+    pub async fn last_preflight_refusal(&self) -> Option<PreflightRefusal> {
+        self.state.lock().await.last_preflight_refusal.clone()
     }
 
     // ── Pinned notes ──────────────────────────────────────────────────────

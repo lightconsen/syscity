@@ -1484,6 +1484,61 @@ impl From<&ExecutionBackendConfig> for crate::tools::process_runner::ExecutionBa
     }
 }
 
+/// TLS / WSS boundary for remote gateway access.
+///
+/// Local loopback deployments need neither setting. Any non-loopback bind
+/// requires native TLS (`cert_path` + `key_path`) because plaintext HTTP/WS
+/// from remote clients exposes the bearer token and the whole control plane.
+/// A deployment that terminates TLS in a reverse proxy (Caddy, nginx,
+/// Cloudflare Tunnel) instead keeps the gateway on loopback and sets
+/// `behind_tls_proxy = true`; requests then must carry
+/// `X-Forwarded-Proto: https` and are refused otherwise.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct TlsConfig {
+    /// PEM certificate chain for the native TLS listener.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert_path: Option<std::path::PathBuf>,
+    /// PEM private key (PKCS#8, PKCS#1 or SEC1) matching `cert_path`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_path: Option<std::path::PathBuf>,
+    /// TLS is terminated by a reverse proxy in front of a loopback bind.
+    #[serde(default)]
+    pub behind_tls_proxy: bool,
+}
+
+impl TlsConfig {
+    /// Whether a native cert/key pair was requested.
+    pub fn native_enabled(&self) -> bool {
+        self.cert_path.is_some() || self.key_path.is_some()
+    }
+
+    /// Validate the TLS configuration shape without reading files.
+    pub fn validate(&self) -> Result<(), String> {
+        match (&self.cert_path, &self.key_path) {
+            (None, None) => {}
+            (Some(cert), Some(key)) => {
+                if cert.as_os_str().is_empty() || key.as_os_str().is_empty() {
+                    return Err("cert_path and key_path must not be empty".to_string());
+                }
+                if self.behind_tls_proxy {
+                    return Err("set either cert_path/key_path (native TLS listener) or \
+                         behind_tls_proxy = true, not both"
+                        .to_string());
+                }
+            }
+            _ => {
+                return Err(
+                    "native TLS needs both cert_path and key_path (PEM certificate chain and \
+                     private key)"
+                        .to_string(),
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Security configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -1564,6 +1619,9 @@ pub struct SecurityConfig {
     /// almost never what someone means, and the failure is silent otherwise.
     #[serde(default)]
     pub allow_non_loopback_without_auth: bool,
+    /// TLS/WSS boundary for remote clients. See [`TlsConfig`].
+    #[serde(default)]
+    pub tls: TlsConfig,
 
     /// Cap on simultaneous WebSocket connections to `/ws`.
     ///
@@ -1756,6 +1814,15 @@ pub struct AgentTokenEntry {
     /// explicitly (`scopes = ["chat", "read"]`).
     #[serde(default = "default_agent_token_scopes")]
     pub scopes: Vec<String>,
+    /// Optional expiry as an RFC 3339 timestamp (e.g. `2030-01-01T00:00:00Z`).
+    ///
+    /// Absent means no expiry, matching tokens written before this field
+    /// existed. A malformed value is refused at config validation and fails
+    /// closed (expired) at authentication, never open. An expired entry stays
+    /// in the table so the token still cannot fall through to a broader
+    /// credential with the same string.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
 }
 
 impl Default for AgentTokenEntry {
@@ -1765,11 +1832,36 @@ impl Default for AgentTokenEntry {
             principal: String::new(),
             agent_id: String::new(),
             scopes: default_agent_token_scopes(),
+            expires_at: None,
         }
     }
 }
 
 impl AgentTokenEntry {
+    /// The parsed expiry, if configured. `Err` means the configured value is
+    /// not a valid RFC 3339 timestamp and is treated as expired.
+    pub fn expiry(&self) -> Result<Option<chrono::DateTime<chrono::Utc>>, String> {
+        let Some(raw) = self.expires_at.as_deref().map(str::trim) else {
+            return Ok(None);
+        };
+        if raw.is_empty() {
+            return Ok(None);
+        }
+        chrono::DateTime::parse_from_rfc3339(raw)
+            .map(|dt| Some(dt.with_timezone(&chrono::Utc)))
+            .map_err(|e| format!("invalid RFC 3339 expires_at {raw:?}: {e}"))
+    }
+
+    /// Whether the credential may authenticate at `now`. Fails closed when
+    /// the expiry cannot be parsed; an expiry exactly at `now` is expired.
+    pub fn is_active_at(&self, now: chrono::DateTime<chrono::Utc>) -> bool {
+        match self.expiry() {
+            Ok(None) => true,
+            Ok(Some(expires)) => now < expires,
+            Err(_) => false,
+        }
+    }
+
     /// The principal name to authenticate as: the declared one, or the table
     /// label when it was left empty.
     pub fn principal_or_label(&self, label: &str) -> String {
@@ -1929,6 +2021,7 @@ impl Default for SecurityConfig {
             device_scopes: default_device_scopes(),
             allowed_ws_origins: Vec::new(),
             allow_non_loopback_without_auth: false,
+            tls: TlsConfig::default(),
             max_ws_connections: default_max_ws_connections(),
             rate_limit: RateLimitConfig::default(),
             security_headers: true,
@@ -2372,6 +2465,31 @@ impl GatewayConfig {
                 "computer.remote_control.port",
                 "Remote control port cannot be 0".to_string(),
             );
+        }
+
+        // Headless is an explicit opt-in isolation target (private Xvfb on
+        // Linux). When enabled its display settings must be usable, otherwise
+        // the failure would surface only when the adapter is built.
+        if self.computer.headless.enabled {
+            let headless = &self.computer.headless;
+            if headless.display.trim().is_empty() {
+                return invalid(
+                    "computer.headless.display",
+                    "Headless display must not be empty (for example \":99\")".to_string(),
+                );
+            }
+            if headless.width == 0 || headless.height == 0 {
+                return invalid(
+                    "computer.headless.width",
+                    "Headless display width and height must be greater than 0".to_string(),
+                );
+            }
+            if headless.depth == 0 || headless.depth > 32 {
+                return invalid(
+                    "computer.headless.depth",
+                    "Headless display depth must be between 1 and 32".to_string(),
+                );
+            }
         }
 
         Ok(())
@@ -2937,6 +3055,36 @@ max_file_bytes = 4096
         let mut config = GatewayConfig::default();
         config.port = 0;
         assert!(config.validate().is_err(), "port 0 must be refused");
+    }
+
+    #[test]
+    fn validate_refuses_unusable_enabled_headless_settings() {
+        let mut config = GatewayConfig::default();
+        config.computer.headless.enabled = true;
+        config
+            .validate()
+            .expect("default headless settings are valid");
+
+        config.computer.headless.display = "   ".to_string();
+        let err = config.validate().expect_err("empty headless display");
+        assert!(err.to_string().contains("computer.headless.display"), "{err}");
+        config.computer.headless.display = ":99".to_string();
+
+        config.computer.headless.width = 0;
+        let err = config.validate().expect_err("zero width");
+        assert!(err.to_string().contains("computer.headless.width"), "{err}");
+        config.computer.headless.width = 1920;
+
+        config.computer.headless.height = 0;
+        let err = config.validate().expect_err("zero height");
+        assert!(err.to_string().contains("computer.headless.width"), "{err}");
+        config.computer.headless.height = 1080;
+
+        for depth in [0u8, 33] {
+            config.computer.headless.depth = depth;
+            let err = config.validate().expect_err("invalid depth");
+            assert!(err.to_string().contains("computer.headless.depth"), "{err}");
+        }
     }
 
     /// Regression: the auto-generated default config written by the desktop
@@ -3739,6 +3887,7 @@ shared_token = "abc"
                 principal: String::new(),
                 agent_id: "alpha".into(),
                 scopes: default_agent_token_scopes(),
+                expires_at: None,
             },
         );
         config.security.agent_tokens.insert(
@@ -3748,6 +3897,7 @@ shared_token = "abc"
                 principal: "robert".into(),
                 agent_id: "beta".into(),
                 scopes: default_agent_token_scopes(),
+                expires_at: None,
             },
         );
 

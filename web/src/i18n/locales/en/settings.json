@@ -25,6 +25,8 @@
   "ConnectionSettings.remoteTokenLabel": "Token (the remote gateway's shared token, or an agent token)",
   "ConnectionSettings.tlsLabel": "Use TLS (https / wss)",
   "ConnectionSettings.tokenBlankHint": "leave blank if the gateway is unauthenticated",
+  "ConnectionSettings.errInvalidBase": "Enter a valid gateway URL (for example https://gateway.example:18080).",
+  "ConnectionSettings.errInsecureBase": "Remote gateway connections require HTTPS/WSS (https://). Plaintext http:// is only allowed for loopback.",
   "ConnectionSettings.savedReloading": "Saved — reloading to apply the connection…",
   "ConnectionSettings.savedRestart": "Saved — restart the app to apply the new connection.",
   "ConnectionSettings.saving": "Saving…",

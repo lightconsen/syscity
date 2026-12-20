@@ -80,6 +80,14 @@ impl ComputerSession {
             None => self.step_budget(),
         };
         let mutating = is_screen_mutating_action(&action);
+        // Isolated targets (SSH remote, OSWorld VM, Xvfb headless) are held to
+        // the same governance even for effectful actions that do not change
+        // the screen: approval provenance, held-input tracking, admission,
+        // preflight and mutation-epoch advancement. Locally, non-mutating
+        // actions keep their historical direct-dispatch path.
+        let isolation = self.adapter.isolation_target();
+        let effectful = action.needs_input_lock();
+        let guarded = mutating || (isolation.is_isolated() && effectful);
         // A baseline is only worth taking when the step will compare against
         // it. In a batch, only the last action is observed.
         let watch_screen = mutating && observed;
@@ -109,21 +117,121 @@ impl ComputerSession {
                     .await)
             }
         };
-        if let Some(reason) = app_refusal {
+        if let Some(refusal) = app_refusal {
+            let recovery = "act only on the apps on the [computer] allow_apps list, or ask the \
+                            operator to add this one — the action was not sent";
             return Ok(self
-                .refused_outcome(
+                .coded_refusal_outcome(
                     action,
-                    &reason,
-                    "act only on the apps on the [computer] allow_apps list, or ask the operator \
-                     to add this one — the action was not sent",
+                    refusal.code,
+                    &refusal.reason,
+                    recovery,
+                    Rung::AxAction,
+                    Vec::new(),
+                    None,
+                    None,
                     0,
                     &budget,
                 )
                 .await);
         }
 
+        // An isolated target may only be driven with approval provenance.
+        // Empty `approved_by` means the session was built outside an approved
+        // call; effectful actions on a remote/VM/headless target must not
+        // therefore become a way around the approval gate.
+        if isolation.is_isolated() && effectful && self.config.approved_by.trim().is_empty() {
+            let binding = self.observation_binding().await;
+            let epoch = self.mutation_epoch().await;
+            let refusal = PreflightRefusal::new(
+                "isolation_approval_required",
+                format!(
+                    "acting on the isolated target ({}) requires approval provenance; run \
+                     through an approved computer tool or run before touching it",
+                    isolation.label()
+                ),
+            );
+            return Ok(self
+                .preflight_refused_outcome(
+                    action,
+                    Rung::AxAction,
+                    refusal,
+                    Vec::new(),
+                    binding,
+                    epoch,
+                    0,
+                    &budget,
+                )
+                .await);
+        }
+
+        // Held input from an interrupted/cancelled gesture blocks new input
+        // until cleanup is confirmed. Try cleanup once; if it still is not
+        // confirmed, refuse before snapshots or dispatch.
+        if guarded && !self.input_ready().await {
+            let ledger_blocked = self.pending_cleanup().await.is_some()
+                || self
+                    .authority
+                    .held_for(&self.owner)
+                    .is_some_and(|held| held.blocks_input());
+            if ledger_blocked {
+                if matches!(self.adapter.cleanup_state(), CleanupState::Failed) {
+                    // The adapter already failed to release the held input;
+                    // do not retry cleanup from inside a new action.
+                    return Ok(self
+                        .input_not_ready_outcome(action, Rung::AxAction, Vec::new(), 0, &budget)
+                        .await);
+                }
+                self.cleanup_held_input().await;
+            } else {
+                // The adapter itself reports input not ready (for example a
+                // native backend with a retained gesture) even though this
+                // session's ledger is clear. Ask the adapter to release it
+                // once before refusing the action.
+                if let Err(error) = self.adapter.cleanup_input(None).await {
+                    tracing::warn!(
+                        "adapter held-input cleanup before dispatch failed for {}: {}",
+                        self.owner,
+                        error
+                    );
+                    return Ok(self
+                        .input_not_ready_outcome(action, Rung::AxAction, Vec::new(), 0, &budget)
+                        .await);
+                }
+            }
+            if !self.input_ready().await {
+                let binding = self.observation_binding().await;
+                let epoch = self.mutation_epoch().await;
+                let refusal = if ledger_blocked {
+                    PreflightRefusal::new(
+                        "held_input_pending",
+                        "held input from an earlier interrupted gesture has not been confirmed \
+                         released; confirm cleanup before acting",
+                    )
+                } else {
+                    PreflightRefusal::new(
+                        crate::platform_linux::preflight::STALE_OBSERVATION,
+                        "held input from an earlier action is still pending; cleanup did not \
+                         confirm input_ready before dispatch — the action was not sent",
+                    )
+                };
+                return Ok(self
+                    .preflight_refused_outcome(
+                        action,
+                        Rung::AxAction,
+                        refusal,
+                        Vec::new(),
+                        binding,
+                        epoch,
+                        0,
+                        &budget,
+                    )
+                    .await);
+            }
+        }
+
         // Filesystem snapshots, so a step that wrecks something can be undone.
-        let snapshots_taken = match crate::budget::within(
+        let (snapshots_taken, rollback_snapshot_id) = match crate::budget::within(
             &budget,
             "the pre-action filesystem snapshot",
             self.snapshot_before(),
@@ -147,6 +255,8 @@ impl ComputerSession {
         if snapshots_taken > 0 {
             self.push_snapshot_count(snapshots_taken).await;
         }
+        self.set_last_rollback_snapshot_id(rollback_snapshot_id.clone())
+            .await;
 
         let ladder = match crate::budget::within(
             &budget,
@@ -311,6 +421,31 @@ impl ComputerSession {
                         .await)
                 }
             };
+            // Provider-side protected/password identity is the second refusal
+            // layer: even when tree heuristics miss the control, the adapter's
+            // accessibility facts still mark it sensitive.
+            if !sensitive_target {
+                sensitive_target =
+                    match crate::budget::within(
+                        &budget,
+                        "the provider protected-target check",
+                        self.provider_protected_target(&action),
+                    )
+                    .await
+                    {
+                        Ok(flag) => flag,
+                        Err(e) => return Ok(self
+                            .refused_outcome(
+                                action,
+                                &e.to_string(),
+                                "the step ran out of time before it could act — raise the step \
+                                 budget or retry",
+                                snapshots_taken,
+                                &budget,
+                            )
+                            .await),
+                    };
+            }
 
             attempted = Some(rung);
 
@@ -319,17 +454,32 @@ impl ComputerSession {
             // explicit opt-in (a person's confirmation); otherwise refuse
             // before any dispatch.
             if sensitive_target && !self.config.allow_sensitive_targets {
-                let reason = "the action targets a control the sensitive-UI scan flagged \
+                let reason = "the action targets a control flagged as sensitive or protected \
                               (password / payment / destructive confirmation)";
                 let recovery = "ask the user to confirm this specific action and approve it \
                                 (or opt in with allow_sensitive_targets); the action was not sent";
+                let refusal = crate::PreflightRefusal::new(
+                    crate::PreflightRefusalCode::TargetSensitive,
+                    reason,
+                )
+                .with_recovery(recovery);
                 let mut evidence = crate::ActionEvidence::new(rung, ActionEffect::Refused)
                     .with_delivery(crate::DeliveryDisposition::NotDelivered)
                     .with_recovery(recovery.to_string())
-                    .with_tried(tried.clone());
+                    .with_tried(tried.clone())
+                    .with_preflight_refusal(refusal.clone())
+                    .with_dispatched(false);
                 evidence.escalation = None;
                 let mut result = ActionResult::error(format!("refused: {reason} — {recovery}"));
                 result.evidence = Some(evidence.clone());
+                self.note_preflight_refusal(&refusal, &mut result).await;
+                self.note_preflight_outcome_with(
+                    &crate::PreflightVerdict::Refused(refusal),
+                    0,
+                    &mut result,
+                    None,
+                )
+                .await;
                 let (rolled_back, reflection) = self
                     .account(
                         &action,
@@ -351,6 +501,7 @@ impl ComputerSession {
                     sensitive_target: true,
                     reflection,
                     snapshots_taken,
+                    rollback_snapshot_id: rollback_snapshot_id.clone(),
                     rolled_back,
                     settle_ms: None,
                     budget: Some(budget.summary()),
@@ -364,7 +515,7 @@ impl ComputerSession {
             // first. Only a positive "something else is there" refuses; an
             // unanswered hit test is not clearance, but it is not a refusal
             // either, and must not block an action nobody could check.
-            if rung == Rung::Pixel {
+            if rung == Rung::Pixel && !self.adapter.preflight_handles_occlusion() {
                 let occlusion =
                     match crate::budget::within(
                         &budget,
@@ -408,6 +559,7 @@ impl ComputerSession {
                         sensitive_target: false,
                         reflection,
                         snapshots_taken,
+                        rollback_snapshot_id: rollback_snapshot_id.clone(),
                         rolled_back,
                         settle_ms: None,
                         budget: Some(budget.summary()),
@@ -449,40 +601,21 @@ impl ComputerSession {
                         .await)
                 }
             };
-            if let Some(reason) = border_refusal {
-                let mut evidence = crate::ActionEvidence::new(rung, ActionEffect::Refused)
-                    .with_delivery(crate::DeliveryDisposition::NotDelivered)
-                    .with_recovery(reason.clone())
-                    .with_tried(tried.clone());
-                evidence.escalation = None;
-                let mut result = ActionResult::error(format!("refused: {reason}"));
-                result.evidence = Some(evidence.clone());
-                let (rolled_back, reflection) = self
-                    .account(
-                        &action,
-                        &result,
-                        StepVerification::Unverifiable,
-                        ActionEffect::Refused,
+            if let Some(refusal) = border_refusal {
+                return Ok(self
+                    .coded_refusal_outcome(
+                        action,
+                        refusal.code,
+                        &refusal.reason,
+                        &refusal.reason,
+                        rung,
+                        tried.clone(),
+                        None,
+                        None,
+                        snapshots_taken,
+                        &budget,
                     )
-                    .await;
-                return Ok(StepOutcome {
-                    action,
-                    result,
-                    verification: StepVerification::Unverifiable,
-                    evidence: Some(evidence),
-                    state_after: None,
-                    screenshot_before: None,
-                    diff: None,
-                    sensitive_before: Vec::new(),
-                    sensitive_after: self.sensitive_findings().await,
-                    sensitive_target: false,
-                    reflection,
-                    snapshots_taken,
-                    rolled_back,
-                    settle_ms: None,
-                    budget: Some(budget.summary()),
-                    timing: StepTiming::default(),
-                });
+                    .await);
             }
 
             // Safety gate, seq-bound: with a perception hub attached, a frame
@@ -563,15 +696,330 @@ impl ComputerSession {
             }
             safety_ms = Some(safety_start.elapsed().as_millis() as u64);
 
+            // Provider-declared protected controls are refused before any
+            // observation or preflight work, regardless of the heuristic
+            // sensitive-UI opt-in.
+            if action.needs_input_lock() {
+                if let Some(element) = self.protected_target(&action).await {
+                    let refusal = PreflightRefusal::for_code(
+                        crate::platform_linux::preflight::PROTECTED_CONTROL,
+                    );
+                    let what = match element.label.as_deref().filter(|l| !l.is_empty()) {
+                        Some(label) => format!("{} {:?}", element.role, label),
+                        None => element.role.clone(),
+                    };
+                    let reason = format!("the target {what} is a protected control");
+                    return Ok(self
+                        .coded_refusal_outcome(
+                            action,
+                            &refusal.code,
+                            &reason,
+                            &refusal.recovery,
+                            rung,
+                            tried.clone(),
+                            None,
+                            None,
+                            snapshots_taken,
+                            &budget,
+                        )
+                        .await);
+                }
+            }
+
+            // Preflight: check, without dispatching, that the observation the
+            // action was planned against still holds. A refusal never reaches
+            // dispatch, and a proceed is the only path to `dispatch`.
+            //
+            // An action admitted as part of a batch was validated against one
+            // shared observation before the batch began; it does not ask the
+            // adapter again, only checks the batch's recorded refusal and live
+            // input readiness.
+            let preflight_start = std::time::Instant::now();
+            let batch_preflight = self.take_batch_preflight(&action).await;
+            let batch_meta = batch_preflight.as_ref().map(|b| b.meta());
+            let check = match batch_preflight.as_ref() {
+                Some(batch) => {
+                    let elapsed_ms = preflight_start.elapsed().as_millis() as u64;
+                    self.check_batch_preflight(batch, elapsed_ms).await
+                }
+                None => self.check_preflight(&action, rung, &budget).await,
+            };
+            let preflight_elapsed = check.elapsed_ms;
+            let preflight_verdict = check.verdict.clone();
+            if let Some(refusal) = check.refused().cloned() {
+                self.record_preflight_refusal(Some(refusal.clone())).await;
+                let epoch = self.mutation_epoch().await;
+                let cleanup = if self.input_ready().await {
+                    CleanupState::NotNeeded
+                } else {
+                    CleanupState::Pending
+                };
+                let evidence = Self::preflight_refusal_evidence(rung, &refusal, &tried)
+                    .with_preflight_refusal(refusal.clone())
+                    .with_observation(check.binding.clone(), epoch)
+                    .with_dispatched(false)
+                    .with_cleanup(cleanup);
+                let mut result = Self::preflight_refusal_result(&check, &refusal, &evidence);
+                self.note_preflight_refusal(&refusal, &mut result).await;
+                self.note_preflight_outcome_with(
+                    &preflight_verdict,
+                    preflight_elapsed,
+                    &mut result,
+                    batch_meta,
+                )
+                .await;
+                let (rolled_back, reflection) = self
+                    .account(
+                        &action,
+                        &result,
+                        StepVerification::Unverifiable,
+                        ActionEffect::Refused,
+                    )
+                    .await;
+                // A refusal is not a verification failure, so it never moves
+                // the rollback counter — but it is a step the model should
+                // see reflected on, so its root cause is recorded too.
+                let reflection = reflection.or_else(|| {
+                    Some(self.reflection.analyze_failure(
+                        &VerificationCriteria::Success,
+                        &action,
+                        &result,
+                        0,
+                    ))
+                });
+                let mut timing = StepTiming {
+                    perceive_ms,
+                    safety_ms,
+                    dispatch_ms: Some(0),
+                    event_driven_settle: false,
+                    ..Default::default()
+                };
+                check.fill_timing(&mut timing);
+                return Ok(StepOutcome {
+                    action,
+                    result,
+                    verification: StepVerification::Unverifiable,
+                    evidence: Some(evidence),
+                    state_after: None,
+                    screenshot_before: None,
+                    diff: None,
+                    sensitive_before: sensitive_before.clone(),
+                    sensitive_after: self.sensitive_findings().await,
+                    sensitive_target,
+                    reflection,
+                    snapshots_taken,
+                    rollback_snapshot_id: rollback_snapshot_id.clone(),
+                    rolled_back,
+                    settle_ms: None,
+                    budget: Some(budget.summary()),
+                    timing,
+                });
+            }
+            let preflight_check = Some(check);
+
+            // Perception and preflight can spend the last of the budget. A
+            // dispatch started with none left is cancelled before it reaches
+            // the adapter — that is a refusal, not an uncertain delivery.
+            if budget.is_exhausted() {
+                last_error = Some(ComputerError::BudgetExhausted(format!(
+                    "the step spent its {} ms before rung {rung:?} could dispatch",
+                    budget.total().map(|t| t.as_millis()).unwrap_or_default()
+                )));
+                break;
+            }
+
             let dispatch_start = std::time::Instant::now();
-            let dispatch_result = self.dispatch(&action, rung, &budget).await;
+            let mut dispatch_observation: Option<ObservationBinding> = None;
+            let mut dispatch_epoch: Option<u64> = None;
+            let mut dispatch_backend: Option<String> = None;
+
+            // The pre-dispatch checks can spend the last of the budget. Do not
+            // open admission or call into the backend with no time left:
+            // nothing was dispatched, so this is a budget refusal, not an
+            // uncertain mutation.
+            let dispatch_result = if budget.is_exhausted() {
+                Err(ComputerError::BudgetExhausted(format!(
+                    "the step spent its {} ms before rung {rung:?} could dispatch",
+                    budget.total().map(|t| t.as_millis()).unwrap_or_default()
+                )))
+            } else if guarded {
+                // Admission: one mutating owner plus cross-process desktop
+                // serialization for the duration of this dispatch. A busy
+                // desktop is a refusal before any native call.
+                let timeout = budget
+                    .cap(std::time::Duration::from_secs(5))
+                    .max(std::time::Duration::from_millis(1));
+                let authority_lease = match self
+                    .authority
+                    .acquire(
+                        crate::authority::AuthorityRequest::mutating(
+                            self.owner.clone(),
+                            Vec::new(),
+                        )
+                        .with_timeout(timeout),
+                    )
+                    .await
+                {
+                    Ok(lease) => lease,
+                    Err(e) => {
+                        let refusal = e.as_preflight_refusal();
+                        let binding = self.observation_binding().await;
+                        let epoch = self.mutation_epoch().await;
+                        return Ok(self
+                            .preflight_refused_outcome(
+                                action,
+                                rung,
+                                refusal,
+                                tried.clone(),
+                                binding,
+                                epoch,
+                                snapshots_taken,
+                                &budget,
+                            )
+                            .await);
+                    }
+                };
+
+                // Observation/preflight already ran immediately above; the
+                // binding it validated is the one this dispatch is judged on.
+                let binding = preflight_check.as_ref().and_then(|c| c.binding.clone());
+                dispatch_observation = binding.clone();
+                dispatch_backend = binding.as_ref().and_then(|b| b.backend.clone());
+
+                // Any potentially mutating dispatch advances the epoch, even
+                // when the backend later reports an error.
+                let epoch = self.advance_mutation_epoch().await;
+                dispatch_epoch = Some(epoch);
+                // Record the gesture as possibly holding input before calling
+                // into the backend. If this future is cancelled, times out or
+                // unwinds mid-gesture, the record stays pending and blocks new
+                // input until cleanup is confirmed.
+                self.record_held_input(dispatch_backend.clone(), binding.clone(), None, None)
+                    .await;
+                let result = self.dispatch(&action, rung, &budget).await;
+                drop(authority_lease);
+                match result {
+                    Ok(result) => Ok(result),
+                    Err(e) if is_uncertain_mutation_error(&e) => {
+                        let backend_name = binding.as_ref().and_then(|b| b.backend.clone());
+                        self.record_held_input(backend_name, binding.clone(), None, None)
+                            .await;
+                        let mut outcome = self
+                            .uncertain_mutation_outcome(
+                                action,
+                                rung,
+                                e,
+                                dispatch_backend.clone(),
+                                binding,
+                                epoch,
+                                tried.clone(),
+                                snapshots_taken,
+                                &budget,
+                            )
+                            .await;
+                        let data = outcome
+                            .result
+                            .data
+                            .get_or_insert_with(|| serde_json::json!({}));
+                        if let Some(obj) = data.as_object_mut() {
+                            obj.insert("uncertain".to_string(), serde_json::json!(true));
+                            if let Some(check) = preflight_check.as_ref() {
+                                obj.insert("preflight".to_string(), check.data_json());
+                            }
+                        }
+                        if let Some(check) = preflight_check.as_ref() {
+                            check.fill_timing(&mut outcome.timing);
+                        }
+                        return Ok(outcome);
+                    }
+                    Err(e) => {
+                        self.complete_held_input().await;
+                        Err(e)
+                    }
+                }
+            } else {
+                self.dispatch(&action, rung, &budget).await
+            };
             dispatch_ms = Some(dispatch_start.elapsed().as_millis() as u64);
             let result = match dispatch_result {
                 Ok(result) => result,
                 Err(e) => {
+                    // A dispatch that may have reached the system and timed out
+                    // (or failed without saying it never ran) is uncertain, not
+                    // a rung that did not run: retrying or escalating it can
+                    // double the effect. Report it honestly and stop.
+                    if action_has_side_effects(&action) && error_may_have_dispatched(&e) {
+                        tracing::warn!("rung {:?} outcome is uncertain: {}", rung, e);
+                        let msg = e.to_string();
+                        let recovery = format!(
+                            "the action's delivery outcome is uncertain ({msg}); it may have \
+                             taken effect — re-observe the screen before acting again, and do \
+                             not retry automatically"
+                        );
+                        let mut evidence =
+                            crate::ActionEvidence::new(rung, ActionEffect::Unverifiable)
+                                .with_delivery(crate::DeliveryDisposition::DeliveryUncertain)
+                                .with_retry(crate::RetryDisposition::Unsafe)
+                                .with_recovery(recovery.clone())
+                                .with_tried(tried.clone());
+                        evidence.escalation = None;
+                        let mut data = serde_json::json!({ "uncertain": true });
+                        if let Some(check) = preflight_check.as_ref() {
+                            data["preflight"] = check.data_json();
+                        }
+                        let result = ActionResult::error(format!("uncertain: {msg} — {recovery}"))
+                            .with_data(data)
+                            .with_evidence(evidence.clone());
+                        let (rolled_back, reflection) = self
+                            .account(
+                                &action,
+                                &result,
+                                StepVerification::Unverifiable,
+                                ActionEffect::Unverifiable,
+                            )
+                            .await;
+                        let mut timing = StepTiming {
+                            perceive_ms,
+                            safety_ms,
+                            dispatch_ms,
+                            event_driven_settle: false,
+                            ..Default::default()
+                        };
+                        if let Some(check) = preflight_check.as_ref() {
+                            check.fill_timing(&mut timing);
+                        }
+                        return Ok(StepOutcome {
+                            action,
+                            result,
+                            verification: StepVerification::Unverifiable,
+                            evidence: Some(evidence),
+                            state_after: None,
+                            screenshot_before: None,
+                            diff: None,
+                            sensitive_before,
+                            sensitive_after: self.sensitive_findings().await,
+                            sensitive_target,
+                            reflection,
+                            snapshots_taken,
+                            rollback_snapshot_id: rollback_snapshot_id.clone(),
+                            rolled_back,
+                            settle_ms: None,
+                            budget: Some(budget.summary()),
+                            timing,
+                        });
+                    }
                     // A rung that could not run is not a failed action: the
                     // next rung is exactly the answer.
                     tracing::info!("rung {:?} unavailable: {}", rung, e);
+                    let cleanup = self.cleanup_after_failure("rung dispatch error").await;
+                    if cleanup.blocks_new_input() {
+                        tracing::warn!(
+                            "held-input cleanup after rung {:?} error is {}; input is blocked \
+                             until resolved",
+                            rung,
+                            cleanup.as_str()
+                        );
+                    }
                     // Background delivery was asked for and the platform said
                     // no. Escalating would deliver the same action in the
                     // foreground — the one thing that must not happen here.
@@ -591,6 +1039,13 @@ impl ComputerSession {
                 }
             };
             let mut result = result;
+            if let Some(check) = preflight_check.as_ref() {
+                let data = result.data.get_or_insert_with(|| serde_json::json!({}));
+                if let Some(obj) = data.as_object_mut() {
+                    obj.entry("preflight".to_string())
+                        .or_insert_with(|| check.data_json());
+                }
+            }
             if let Err(e) = crate::budget::within(
                 &budget,
                 "recording the result's coordinate space",
@@ -627,7 +1082,63 @@ impl ComputerSession {
                 .clone()
                 .unwrap_or_else(|| crate::ActionEvidence::new(rung, ActionEffect::Unverifiable));
             driver_evidence.tried = tried.clone();
+            if guarded {
+                if driver_evidence.observation.is_none() {
+                    driver_evidence.observation = dispatch_observation.clone();
+                }
+                if driver_evidence.mutation_epoch.is_none() {
+                    driver_evidence.mutation_epoch = dispatch_epoch;
+                }
+                if driver_evidence.backend.is_none() {
+                    driver_evidence.backend = dispatch_backend.clone();
+                }
+                if driver_evidence.dispatched.is_none() {
+                    driver_evidence.dispatched = Some(true);
+                }
+                if driver_evidence.cleanup.is_none() {
+                    driver_evidence.cleanup = Some(if isolation.is_isolated() {
+                        CleanupState::Completed
+                    } else {
+                        CleanupState::NotNeeded
+                    });
+                }
+                if driver_evidence
+                    .cleanup
+                    .is_some_and(|cleanup| !cleanup.blocks_new_input())
+                {
+                    self.complete_held_input().await;
+                }
+            }
+            if driver_evidence
+                .cleanup
+                .is_some_and(|cleanup| cleanup.blocks_new_input())
+            {
+                let cleaned = self
+                    .cleanup_after_failure("action left held input pending")
+                    .await;
+                driver_evidence.cleanup = Some(cleaned);
+                if cleaned.blocks_new_input() {
+                    driver_evidence.effect = ActionEffect::Unverifiable;
+                    driver_evidence.escalation = None;
+                    driver_evidence.recovery = Some(
+                        "held-input cleanup is still pending or failed; resolve it and \
+                         re-observe before any further input"
+                            .to_string(),
+                    );
+                    tracing::warn!(
+                        "held-input cleanup remains {} after action; reporting unverifiable",
+                        cleaned.as_str()
+                    );
+                }
+            }
             result.evidence = Some(driver_evidence.clone());
+            self.note_preflight_outcome_with(
+                &preflight_verdict,
+                preflight_elapsed,
+                &mut result,
+                batch_meta,
+            )
+            .await;
 
             // Settle, then capture the state verification compares against.
             let settle_start = std::time::Instant::now();
@@ -642,6 +1153,37 @@ impl ComputerSession {
             let settle_ms = state_after
                 .is_some()
                 .then(|| settle_start.elapsed().as_millis() as u64);
+
+            // A successor observation must still describe the same display
+            // and app/window context. If the action or a racing window
+            // change replaced the context, say so rather than treating the
+            // frame as a continuation of the old context.
+            if watch_screen {
+                if let Some(before) = preflight_check.as_ref().and_then(|c| c.binding.as_ref()) {
+                    if let Some(after) = self.adapter.observation_binding() {
+                        if observation_context_changed(before, &after) {
+                            tracing::warn!(
+                                "successor observation context changed (before pid={:?} \
+                                 window={:?} display={:?}; after pid={:?} window={:?} \
+                                 display={:?})",
+                                before.app_pid,
+                                before.window_number,
+                                before.display_id,
+                                after.app_pid,
+                                after.window_number,
+                                after.display_id,
+                            );
+                            let data = result.data.get_or_insert_with(|| serde_json::json!({}));
+                            if let Some(obj) = data.as_object_mut() {
+                                obj.insert(
+                                    "successor_context_changed".to_string(),
+                                    serde_json::json!(true),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
 
             // An unobserved action has nothing to verify against: no
             // baseline, no frame after, no tree. Saying `Unverifiable` is the
@@ -669,8 +1211,24 @@ impl ComputerSession {
                 evidence.escalation = None;
                 evidence.recovery = hint.recovery;
             }
+            if evidence
+                .cleanup
+                .is_some_and(|cleanup| cleanup.blocks_new_input())
+            {
+                evidence.effect = ActionEffect::Unverifiable;
+                evidence.escalation = None;
+                evidence.retry = crate::RetryDisposition::Unsafe;
+                if evidence.recovery.is_none() {
+                    evidence.recovery = Some(
+                        "resolve held-input cleanup and re-observe before retrying".to_string(),
+                    );
+                }
+            }
 
-            let keep_going = !last_rung && matches!(evidence.effect, ActionEffect::SuspectedNoop);
+            let keep_going = !last_rung
+                && matches!(evidence.effect, ActionEffect::SuspectedNoop)
+                && evidence.delivery != crate::DeliveryDisposition::DeliveryUncertain
+                && evidence.mutation_may_have_occurred != Some(true);
 
             if keep_going {
                 tracing::info!("{} had no visible effect; escalating", evidence.summary());
@@ -698,6 +1256,16 @@ impl ComputerSession {
                 .account(&action, &result, verification, evidence.effect)
                 .await;
 
+            let mut timing = StepTiming {
+                perceive_ms,
+                safety_ms,
+                dispatch_ms,
+                event_driven_settle,
+                ..Default::default()
+            };
+            if let Some(check) = preflight_check.as_ref() {
+                check.fill_timing(&mut timing);
+            }
             return Ok(StepOutcome {
                 action,
                 result,
@@ -713,15 +1281,11 @@ impl ComputerSession {
                 sensitive_target,
                 reflection,
                 snapshots_taken,
+                rollback_snapshot_id: rollback_snapshot_id.clone(),
                 rolled_back,
                 settle_ms,
                 budget: Some(budget.summary()),
-                timing: StepTiming {
-                    perceive_ms,
-                    safety_ms,
-                    dispatch_ms,
-                    event_driven_settle,
-                },
+                timing,
             });
         }
 
@@ -763,6 +1327,7 @@ impl ComputerSession {
                 sensitive_target: false,
                 reflection,
                 snapshots_taken,
+                rollback_snapshot_id: rollback_snapshot_id.clone(),
                 rolled_back,
                 settle_ms: None,
                 budget: Some(budget.summary()),
@@ -785,4 +1350,46 @@ impl ComputerSession {
             evidence: Box::new(evidence),
         })
     }
+}
+
+/// Errors that can arrive after native input may already have been delivered.
+/// A mutating dispatch error of this kind must not fall through to another
+/// rung: the screen may have changed and retrying compounds it.
+fn is_uncertain_mutation_error(error: &ComputerError) -> bool {
+    matches!(
+        error,
+        ComputerError::Timeout
+            | ComputerError::ToolFailed(_)
+            | ComputerError::Other(_)
+            // `dispatch` wraps the native call in the step budget; a timeout
+            // there means the request was already in flight.
+            | ComputerError::BudgetExhausted(_)
+    )
+}
+
+/// Whether two observations are of different app/window/display contexts.
+///
+/// Only a positive change on both sides counts; an adapter that stopped
+/// publishing a field is not evidence that the context changed.
+fn observation_context_changed(
+    before: &crate::ObservationBinding,
+    after: &crate::ObservationBinding,
+) -> bool {
+    let changed = |a: Option<u64>, b: Option<u64>| matches!((a, b), (Some(a), Some(b)) if a != b);
+    let pid_changed = matches!(
+        (before.app_pid, after.app_pid),
+        (Some(a), Some(b)) if a != b
+    );
+    let app_changed = match (before.app_name.as_deref(), after.app_name.as_deref()) {
+        (Some(a), Some(b)) => a != b,
+        _ => false,
+    };
+    let display_changed = match (before.display_id.as_deref(), after.display_id.as_deref()) {
+        (Some(a), Some(b)) => a != b,
+        _ => false,
+    };
+    pid_changed
+        || app_changed
+        || display_changed
+        || changed(before.window_number, after.window_number)
 }

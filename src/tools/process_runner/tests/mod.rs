@@ -54,6 +54,18 @@ fn write_fence_new_computes_protected_paths() {
     }
     assert!(!f.deny_network, "the default posture leaves the network alone");
     assert_eq!(f.namespaces, NamespacePosture::Auto);
+    for required in [".git", ".syscity", ".ssh"] {
+        assert!(
+            PROTECTED_WRITE_NAMES.contains(&required),
+            "the fence must protect {required} inside granted roots"
+        );
+    }
+    assert!(f
+        .protected_paths
+        .contains(&std::path::PathBuf::from("/tmp/ws/.ssh")));
+    assert!(f
+        .protected_paths
+        .contains(&std::path::PathBuf::from("/tmp/extra/.ssh")));
 
     let denied = WriteFence::new(
         std::path::PathBuf::from("/tmp/ws"),

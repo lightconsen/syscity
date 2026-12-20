@@ -1,20 +1,66 @@
 //! macOS Computer adapter — wraps macOS CapabilitySet tools.
 
+pub mod ax;
+pub mod capture;
+pub mod config;
 pub mod hit_test;
 pub mod permissions;
+pub mod preflight;
+pub mod window_list;
 
-use std::sync::Arc;
-use std::time::Duration;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use tracing::info;
+use serde_json::json;
+use tracing::{info, warn};
 
 use crate::backend::{PlatformBackend, PlatformTool, ToolResult};
 use crate::element_index::{ActionTarget, SnapshotCache};
 use crate::{
     ActionEffect, ActionEvidence, ActionResult, AxAction, ClickTarget, ComputerAdapter,
-    ComputerError, DesktopAction, HitTestResult, Point, Rect, Result, Rung, Screenshot, Tri,
-    UiElement, WaitCondition,
+    ComputerError, DeliveryDisposition, DesktopAction, HitTestResult, MacosPermissionKind,
+    ObservationBinding, Point, PreflightRequest, PreflightVerdict, Rect, Result, Rung, Screenshot,
+    Tri, UiElement, WaitCondition,
 };
+
+/// Outer deadline for one native tree read (the inner AX messaging timeout
+/// bounds each application call).
+const NATIVE_AX_READ_TIMEOUT: Duration = Duration::from_secs(10);
+/// Outer deadline for one native AX action.
+const NATIVE_AX_ACTION_TIMEOUT: Duration = Duration::from_secs(8);
+/// Deadline for the best-effort focused-app lookup that is recorded in a
+/// screenshot's observation binding.
+const FOCUSED_APP_TIMEOUT: Duration = Duration::from_millis(1500);
+
+/// Per-snapshot application/window metadata used for native look validation.
+/// Raw AX pointers never live here.
+#[derive(Debug, Clone, Default)]
+struct SnapshotObservation {
+    app_pid: Option<i32>,
+    window_number: Option<u64>,
+}
+
+/// Adapter-local observation sequence, per-snapshot look context and the
+/// latest observation binding.
+#[derive(Debug, Default)]
+struct ObservationState {
+    next_seq: u64,
+    snapshots: HashMap<u64, SnapshotObservation>,
+    latest: Option<ObservationBinding>,
+}
+
+/// At most this many snapshot observations are kept (the SnapshotCache holds
+/// 8; this leaves a little room for resolution races without growing without
+/// bound).
+const MAX_TRACKED_SNAPSHOTS: usize = 64;
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
 
 /// Extract the raw stdout from an AppleScript tool result.
 ///
@@ -72,29 +118,223 @@ pub struct MacosComputerAdapter {
     /// Trees handed to callers, so an element id can be resolved back to the
     /// element it named. See [`crate::element_index`].
     snapshots: SnapshotCache,
+    /// Native-look metadata per snapshot, keyed by snapshot id.
+    observations: Mutex<ObservationState>,
 }
 
 impl MacosComputerAdapter {
     pub fn new(backend: Arc<dyn PlatformBackend>) -> Self {
+        permissions::log_permission_status_once();
         Self {
             backend,
             snapshots: SnapshotCache::new(8),
+            observations: Mutex::new(ObservationState::default()),
         }
+    }
+
+    /// Record a fresh observation — a screenshot or UI-tree read — and
+    /// publish it as the latest [`ObservationBinding`].
+    ///
+    /// The binding carries only plain values (display geometry, app/window
+    /// identity, sequence and time); no accessibility or CoreGraphics handles
+    /// cross this boundary.
+    fn record_observation(
+        &self,
+        snapshot_id: Option<u64>,
+        app_pid: Option<i32>,
+        app_name: Option<String>,
+        window_number: Option<u64>,
+        backend: &'static str,
+    ) -> ObservationBinding {
+        let geometry = capture::display_geometry_snapshot(None).ok();
+        let binding = ObservationBinding {
+            snapshot_id,
+            observation_seq: 0,
+            app_pid,
+            app_name,
+            window_number,
+            display_id: geometry.map(|geometry| geometry.display_id.to_string()),
+            display_bounds: geometry.map(|geometry| geometry.bounds),
+            coordinate_space_known: geometry.is_some(),
+            captured_at_ms: now_ms(),
+            backend: Some(backend.to_string()),
+            display_pixel_width: geometry.map(|geometry| geometry.pixel_width),
+            display_pixel_height: geometry.map(|geometry| geometry.pixel_height),
+            ..Default::default()
+        };
+        let mut state = self
+            .observations
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.next_seq = state.next_seq.wrapping_add(1);
+        let binding = ObservationBinding {
+            observation_seq: state.next_seq,
+            ..binding
+        };
+        state.latest = Some(binding.clone());
+        if let Some(id) = snapshot_id {
+            state
+                .snapshots
+                .insert(id, SnapshotObservation { app_pid, window_number });
+            if state.snapshots.len() > MAX_TRACKED_SNAPSHOTS {
+                let mut ids: Vec<u64> = state.snapshots.keys().copied().collect();
+                ids.sort_unstable();
+                let remove = ids.len() - MAX_TRACKED_SNAPSHOTS;
+                for id in ids.into_iter().take(remove) {
+                    state.snapshots.remove(&id);
+                }
+            }
+        }
+        binding
+    }
+
+    fn snapshot_observation(&self, snapshot_id: u64) -> Option<SnapshotObservation> {
+        self.observations
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .snapshots
+            .get(&snapshot_id)
+            .cloned()
+    }
+
+    /// Best-effort frontmost app lookup recorded on a screenshot binding.
+    ///
+    /// A failed lookup does not fail the screenshot; the binding simply
+    /// records no app identity, and preflight fails closed for a foreground
+    /// action whose focus cannot be verified.
+    async fn focused_observation_app(&self) -> Option<ax::FocusedApp> {
+        if config::native_ax_enabled() {
+            match ax::focused_application(FOCUSED_APP_TIMEOUT).await {
+                Ok(app) => app,
+                Err(error) => {
+                    tracing::debug!(
+                        error = %error,
+                        "focused application probe failed while recording observation"
+                    );
+                    None
+                }
+            }
+        } else {
+            tokio::task::spawn_blocking(permissions::frontmost_application)
+                .await
+                .ok()
+                .flatten()
+                .map(|name| ax::FocusedApp {
+                    pid: None,
+                    name: Some(name),
+                    window_number: None,
+                })
+        }
+    }
+
+    /// Diagnostic permission state for capability queries / logs.
+    pub fn macos_permissions(&self) -> permissions::MacosPermissionStatus {
+        permissions::permission_status()
+    }
+}
+
+/// Which macOS privacy grant an action needs before it may be dispatched.
+///
+/// Deliberately not "everything needs Accessibility": a screenshot needs only
+/// Screen Recording, a tree read needs only Accessibility, and the JXA
+/// CGEvent actions need Post Event. Read-only process/system queries and
+/// clipboard access require none of the three.
+pub(crate) fn required_permission_for_action(
+    action: &DesktopAction,
+) -> Option<MacosPermissionKind> {
+    use DesktopAction::*;
+    match action {
+        Screenshot { .. } => Some(MacosPermissionKind::ScreenRecording),
+        ReadUiTree { .. } => Some(MacosPermissionKind::Accessibility),
+        Click { .. }
+        | DoubleClick { .. }
+        | Hover { .. }
+        | PointerMove { .. }
+        | Scroll { .. }
+        | Drag { .. }
+        | Type { .. }
+        | KeyPress { .. } => Some(MacosPermissionKind::PostEvent),
+        ActivateWindow { .. }
+        | CloseWindow { .. }
+        | ListWindows
+        | GetWindowGeometry { .. }
+        | MoveWindow { .. }
+        | ResizeWindow { .. }
+        | MinimizeWindow { .. }
+        | MaximizeWindow { .. } => Some(MacosPermissionKind::Accessibility),
+        ClipboardGet
+        | ClipboardSet { .. }
+        | LaunchApp { .. }
+        | Wait { .. }
+        | GetSystemStatus
+        | ListProcesses { .. }
+        | KillProcess { .. }
+        | RestartProcess { .. }
+        | SetProcessPriority { .. } => None,
     }
 }
 
 #[async_trait::async_trait]
 impl ComputerAdapter for MacosComputerAdapter {
     async fn screenshot(&self, region: Option<Rect>) -> Result<Screenshot> {
-        crate::platform_common::screenshot_via_tool(
-            self.backend.as_ref(),
-            PlatformTool::MacosScreenshot,
-            region,
-        )
-        .await
+        // ScreenCaptureKit primary (`capture.rs`), `screencapture` fallback;
+        // the service fails closed on a missing Screen Recording grant and
+        // only falls back for native unavailability, never for permission,
+        // timeout or a blank frame.
+        permissions::require_permission(MacosPermissionKind::ScreenRecording)?;
+        let frame = capture::capture_frame(region).await?;
+        info!(
+            backend = frame.backend.as_str(),
+            width = frame.width,
+            height = frame.height,
+            duration_ms = frame.duration_ms,
+            "/macos adapter screenshot captured"
+        );
+        let focused = self.focused_observation_app().await;
+        self.record_observation(
+            None,
+            focused.as_ref().and_then(|app| app.pid),
+            focused.as_ref().and_then(|app| app.name.clone()),
+            focused.as_ref().and_then(|app| app.window_number),
+            frame.backend.as_str(),
+        );
+        Ok(frame.to_screenshot())
+    }
+
+    async fn screenshot_fresh(&self, region: Option<Rect>) -> Result<Screenshot> {
+        // Capture has no cache by design: every call asks ScreenCaptureKit or
+        // `screencapture` for a new frame.
+        self.screenshot(region).await
     }
 
     async fn read_ui_tree(&self, app: Option<&str>) -> Result<Vec<UiElement>> {
+        permissions::require_permission(MacosPermissionKind::Accessibility)?;
+        if config::native_ax_enabled() {
+            match ax::read_tree(app, ax::TreeLimits::default(), NATIVE_AX_READ_TIMEOUT).await {
+                Ok(read) => {
+                    let app_name = read.app_name.clone().or_else(|| app.map(String::from));
+                    let snapshot = self.snapshots.store(read.elements, app_name).await;
+                    let snapshot_id = snapshot.id;
+                    let snapshot_app = snapshot.app.clone();
+                    self.record_observation(
+                        Some(snapshot_id),
+                        read.app_pid,
+                        snapshot_app,
+                        read.window_number,
+                        "native",
+                    );
+                    return Ok(snapshot.roots);
+                }
+                Err(err) if err.falls_back_to_legacy() => {
+                    warn!(
+                        error = %err,
+                        "native accessibility tree unavailable; using AppleScript fallback"
+                    );
+                }
+                Err(err) => return Err(err.into_computer_error()),
+            }
+        }
+
         let args = if let Some(a) = app {
             serde_json::json!({ "action": "tree", "app": a })
         } else {
@@ -112,12 +352,24 @@ impl ComputerAdapter for MacosComputerAdapter {
             .map(|arr| arr.iter().filter_map(ui_element_from_macos_json).collect())
             .unwrap_or_default();
         let app_name = data.get("app").and_then(|v| v.as_str()).map(String::from);
+        let app_pid = data
+            .get("pid")
+            .and_then(|v| v.as_i64())
+            .and_then(|p| i32::try_from(p).ok());
+        let window_number = data.get("window_number").and_then(|v| v.as_u64());
         // Store the tree before returning it: the ids in the returned elements
         // are the ones a caller can hand back to `execute`.
-        Ok(self.snapshots.store(elements, app_name).await.roots)
+        let snapshot = self.snapshots.store(elements, app_name).await;
+        let snapshot_id = snapshot.id;
+        let snapshot_app = snapshot.app.clone();
+        self.record_observation(Some(snapshot_id), app_pid, snapshot_app, window_number, "legacy");
+        Ok(snapshot.roots)
     }
 
     async fn execute(&self, action: DesktopAction) -> Result<ActionResult> {
+        if let Some(kind) = required_permission_for_action(&action) {
+            permissions::require_permission(kind)?;
+        }
         match action {
             DesktopAction::Screenshot { region } => {
                 let _t_exec = std::time::Instant::now();
@@ -670,6 +922,7 @@ end tell"#,
         target: &ActionTarget,
         action: AxAction,
     ) -> Result<ActionResult> {
+        permissions::require_permission(MacosPermissionKind::Accessibility)?;
         let Some(element) = target.element.as_ref() else {
             return Err(ComputerError::UnsupportedPlatform(
                 "an accessibility action needs an element target".to_string(),
@@ -685,6 +938,56 @@ end tell"#,
                 "the snapshot did not record which application it came from".to_string(),
             ));
         };
+
+        if config::native_ax_enabled() {
+            let observation = target.snapshot.and_then(|id| self.snapshot_observation(id));
+            let expected_look = observation.as_ref().map(|obs| ax::NativeLook {
+                pid: obs.app_pid,
+                window_number: obs.window_number,
+                role: element.role.clone(),
+                label: element.label.clone(),
+                bounds: element.bounds,
+            });
+            match ax::perform_action(
+                Some(&app),
+                observation.as_ref().and_then(|o| o.app_pid),
+                &element.path,
+                expected_look,
+                action.clone(),
+                NATIVE_AX_ACTION_TIMEOUT,
+            )
+            .await
+            {
+                Ok((message, resolved)) => {
+                    info!(
+                        ax_backend = "native",
+                        pid = ?resolved.pid,
+                        app = ?resolved.name,
+                        "native accessibility action performed"
+                    );
+                    return Ok(ActionResult::success(message.clone())
+                        .with_data(json!({
+                            "result": message,
+                            "backend": "native",
+                            "ax_backend": "native",
+                            "pid": resolved.pid,
+                            "app": resolved.name,
+                            "macos_permissions": permissions::permission_status().to_json(),
+                        }))
+                        .with_evidence(
+                            ActionEvidence::new(Rung::AxAction, ActionEffect::Unverifiable)
+                                .with_delivery(DeliveryDisposition::DeliveredUnverified),
+                        ));
+                }
+                Err(err) if err.falls_back_to_legacy() => {
+                    warn!(
+                        error = %err,
+                        "native accessibility action unavailable; using AppleScript fallback"
+                    );
+                }
+                Err(err) => return Err(err.into_computer_error()),
+            }
+        }
 
         let action_name = match &action {
             AxAction::Press => "press",
@@ -707,23 +1010,19 @@ end tell"#,
             .ok_or_else(|| ComputerError::ToolFailed("accessibility tool not found".to_string()))?
             .map_err(|e| ComputerError::ToolFailed(e.to_string()))?;
 
-        if result.success {
+        let outcome = if result.success {
             // The script said the action was performed; it did not say the
             // element changed. `AXPress` on a row that answers success and
             // selects nothing is a real macOS behaviour, so the honest
             // disposition is "delivered, effect not observed" — never
             // `Confirmed`, which is what this used to claim.
-            let outcome = result
+            result
                 .data
                 .as_ref()
                 .and_then(|d| d.get("result"))
                 .and_then(|v| v.as_str())
                 .unwrap_or("ok")
-                .to_string();
-            Ok(ActionResult::success(outcome).with_evidence(
-                ActionEvidence::new(Rung::AxAction, ActionEffect::Unverifiable)
-                    .with_delivery(crate::DeliveryDisposition::DeliveredUnverified),
-            ))
+                .to_string()
         } else {
             let message = result
                 .data
@@ -732,8 +1031,19 @@ end tell"#,
                 .and_then(|v| v.as_str())
                 .unwrap_or("accessibility action failed")
                 .to_string();
-            Err(ComputerError::ToolFailed(message))
-        }
+            return Err(ComputerError::ToolFailed(message));
+        };
+        Ok(ActionResult::success(outcome.clone())
+            .with_data(json!({
+                "result": outcome,
+                "backend": "legacy",
+                "ax_backend": "applescript",
+                "macos_permissions": permissions::permission_status().to_json(),
+            }))
+            .with_evidence(
+                ActionEvidence::new(Rung::AxAction, ActionEffect::Unverifiable)
+                    .with_delivery(DeliveryDisposition::DeliveredUnverified),
+            ))
     }
 
     /// Ask the system what a click at `point` would land on.
@@ -774,6 +1084,42 @@ end tell"#,
             .await
             .ok()
             .flatten()
+    }
+
+    /// The observation binding of the most recent screenshot or UI-tree read.
+    fn observation_binding(&self) -> Option<ObservationBinding> {
+        self.observations
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .latest
+            .clone()
+    }
+
+    /// Preflight the action against the live desktop on a bounded worker.
+    ///
+    /// With `SYSCITY_MACOS_NATIVE_PREFLIGHT=0` the native checks are disabled
+    /// and the session behaves as before, while bindings are still recorded.
+    async fn preflight(&self, req: &PreflightRequest) -> Result<PreflightVerdict> {
+        if !config::native_preflight_enabled() {
+            return Ok(PreflightVerdict::Proceed);
+        }
+        let snapshot = req
+            .target
+            .as_ref()
+            .and_then(|target| target.snapshot)
+            .and_then(|id| self.snapshot_observation(id))
+            .map(|observation| preflight::SnapshotMeta {
+                app_pid: observation.app_pid,
+                window_number: observation.window_number,
+            });
+        let status = permissions::permission_status();
+        preflight::run_preflight(req.clone(), status, snapshot).await
+    }
+
+    /// Native preflight performs the AX hit-test and window z-order check, so
+    /// the session skips its older standalone pixel hit-test on macOS.
+    fn preflight_handles_occlusion(&self) -> bool {
+        config::native_preflight_enabled()
     }
 
     /// AppKit accessibility actions reach the app through System Events, which
@@ -957,6 +1303,7 @@ fn ui_element_from_macos_json(value: &serde_json::Value) -> Option<UiElement> {
         children,
         children_count,
         truncated,
+        protected: false,
     })
 }
 

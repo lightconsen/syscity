@@ -207,6 +207,7 @@ pub async fn make_test_state_parts(
             computer_recording_video: Arc::new(tokio::sync::RwLock::new(None)),
             computer_watches: Arc::new(crate::computer::watch_registry::WatchRegistry::new()),
             computer_allow_apps: Arc::new(crate::computer::app_scope::AppAllowlist::default()),
+            computer_authority: crate::computer::DesktopAuthority::new(),
             planner_handle: Arc::new(std::sync::RwLock::new(None)),
         },
         pipelines: PipelineState {

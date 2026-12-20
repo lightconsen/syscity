@@ -1034,6 +1034,7 @@ fn text_elements(blocks: &[crate::computer::vision::TextBlock]) -> Vec<UiElement
                 children: Vec::new(),
                 children_count: None,
                 truncated: false,
+                protected: false,
             })
         })
         .collect()
@@ -1122,6 +1123,7 @@ fn parse_api_elements(content: &str) -> Result<Vec<UiElement>, String> {
             children: Vec::new(),
             children_count: None,
             truncated: false,
+            protected: false,
         });
     }
     if elements.is_empty() {
@@ -1260,6 +1262,7 @@ pub(crate) mod test_support {
             children: Vec::new(),
             children_count: None,
             truncated: false,
+            protected: false,
         }];
         let id = next_snapshot_id();
         assign_ids(&mut roots, id);
@@ -1767,6 +1770,7 @@ mod tests {
                 children: Vec::new(),
                 children_count: None,
                 truncated: false,
+                protected: false,
             },
             // An icon-only control: no text inside it, so it keeps no label.
             crate::computer::types::UiElement {
@@ -1781,6 +1785,7 @@ mod tests {
                 children: Vec::new(),
                 children_count: None,
                 truncated: false,
+                protected: false,
             },
         ];
         let blocks = vec![
@@ -1834,6 +1839,7 @@ mod tests {
             children: Vec::new(),
             children_count: None,
             truncated: false,
+            protected: false,
         }];
         let blocks = vec![TextBlock {
             text: "Sove".to_string(),

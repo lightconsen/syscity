@@ -27,22 +27,6 @@ impl DesktopControlTool {
         Self
     }
 
-    /// Find the first available input simulation tool.
-    async fn find_input_tool() -> Option<&'static str> {
-        for cmd in &["ydotool", "wtype"] {
-            if Command::new("which")
-                .arg(cmd)
-                .output()
-                .await
-                .ok()
-                .is_some_and(|o| o.status.success())
-            {
-                return Some(cmd);
-            }
-        }
-        None
-    }
-
     async fn run_cmd(cmd: &str, args: &[&str]) -> crate::Result<(bool, String, String)> {
         let output = timeout(Duration::from_secs(10), Command::new(cmd).args(args).output()).await;
         match output {
@@ -151,19 +135,57 @@ impl Tool for DesktopControlTool {
         let _target = crate::platform_tools::target_lock::TargetLocks::global()
             .lock_across_processes(crate::platform_tools::target_lock::DESKTOP)
             .await;
-        let tool = match Self::find_input_tool().await {
-            Some(t) => t,
-            None => {
-                return Ok(ToolExecutionResult::error(
-                    "No input tool found. Install ydotool or wtype.".to_string(),
-                ));
-            }
-        };
-
         let action = args
             .get("action")
             .and_then(|v| v.as_str())
             .unwrap_or("click");
+
+        // Probe the session before choosing a backend: a command on PATH is
+        // not evidence that the compositor accepts its events. Every refusal
+        // carries the capability report so callers can see which piece is
+        // missing instead of getting an opaque spawn error.
+        let caps = crate::platform_linux::wayland::probe();
+        let diagnostics = caps.diagnostics();
+        let capability_error = |reason: String| {
+            let mut result = ToolExecutionResult::error(format!(
+                "Wayland capability unavailable for '{action}': {reason}. {diagnostics}"
+            ));
+            result = result.with_data(serde_json::json!({
+                "backend": "wayland_cli",
+                "capability_available": false,
+                "reason": reason,
+                "diagnostics": diagnostics,
+                "capabilities": caps,
+            }));
+            result
+        };
+
+        let backend = match action {
+            "click" | "double_click" | "scroll" | "drag" | "move" => match caps.require_pointer() {
+                Ok(backend) => backend,
+                Err(reason) => return Ok(capability_error(reason)),
+            },
+            "type" => match caps.require_text() {
+                Ok(backend) => backend,
+                Err(reason) => return Ok(capability_error(reason)),
+            },
+            "key" => match caps.require_keyboard() {
+                Ok(backend) => backend,
+                Err(reason) => return Ok(capability_error(reason)),
+            },
+            "activate_window" | "close_window" => {
+                return Ok(capability_error(caps.window_management.reason.clone().unwrap_or_else(
+                    || "window management is unavailable on generic Wayland".to_string(),
+                )));
+            }
+            other => {
+                return Ok(ToolExecutionResult::error(format!(
+                    "Unknown Wayland desktop action: {other}"
+                )));
+            }
+        };
+        let tool = backend;
+
         info!("Wayland desktop control action: {} (via {})", action, tool);
 
         match action {
@@ -381,50 +403,21 @@ impl Tool for DesktopControlTool {
                 }
             }
             "close_window" => {
-                let name = args.get("name").and_then(|v| v.as_str());
-                if let Some(n) = name {
-                    let (ok, _, _) = Self::run_cmd("pkill", &["-f", n]).await?;
-                    if ok {
-                        Ok(ToolExecutionResult::success(format!("Closed process matching '{}'", n)))
-                    } else {
-                        let (ok2, _, err2) = Self::run_cmd("killall", &[n]).await?;
-                        if ok2 {
-                            Ok(ToolExecutionResult::success(format!("Closed process '{}'", n)))
-                        } else {
-                            Ok(ToolExecutionResult::error(format!("Close failed: {}", err2)))
-                        }
-                    }
-                } else {
-                    Ok(ToolExecutionResult::error("Provide 'name' for close_window".to_string()))
-                }
+                Ok(capability_error(caps.window_management.reason.clone().unwrap_or_else(|| {
+                    "window management is unavailable on generic Wayland".to_string()
+                })))
             }
             "activate_window" => {
-                let name = args.get("name").and_then(|v| v.as_str());
-                if let Some(n) = name {
-                    // Try wlrctl first (generic Wayland compositor controller)
-                    let (ok, _, _) = Self::run_cmd("wlrctl", &["window", "focus", n]).await?;
-                    if ok {
-                        return Ok(ToolExecutionResult::success(format!(
-                            "Activated window '{}' via wlrctl",
-                            n
-                        )));
-                    }
-                    // Fallback: use ydotool key combo Alt+Tab repeatedly to cycle windows
-                    // This is best-effort; real window activation is compositor-dependent on
-                    // Wayland.
-                    let (ok2, _, err2) = Self::run_cmd("ydotool", &["key", "Alt+Tab"]).await?;
-                    if ok2 {
-                        Ok(ToolExecutionResult::success(format!(
-                            "Best-effort window activation for '{}'. Wayland compositors may \
-                             restrict window management.",
-                            n
-                        )))
-                    } else {
-                        Ok(ToolExecutionResult::error(format!("Activate failed: {}", err2)))
-                    }
-                } else {
-                    Ok(ToolExecutionResult::error("Provide 'name' for activate_window".to_string()))
-                }
+                // No synthetic Alt+Tab cycling: it is not window activation,
+                // can land in any focused client, and cannot report which
+                // window it reached. Generic Wayland has no cross-client
+                // window-management protocol; report the capability gap.
+                Ok(capability_error(
+                    "generic Wayland has no window activation protocol (wlrctl is only usable on \
+                     compositors that implement its private protocol, which this probe cannot \
+                     prove); synthetic Alt+Tab is refused"
+                        .to_string(),
+                ))
             }
             "type" => {
                 let text = args.get("text").and_then(|v| v.as_str()).unwrap_or("");

@@ -4,7 +4,7 @@ use std::ffi::CString;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::io::RawFd;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use super::{NamespacePosture, WriteFence};
 
@@ -23,17 +23,86 @@ enum BuildError {
     Mangled(io::Error),
 }
 
+/// A protected path that already exists inside a granted tree. The mount
+/// layer pins it read-only after the workspace is re-bound writable.
+struct ProtectedPath {
+    path: PathBuf,
+    is_dir: bool,
+}
+
+/// Inspect the fence's protected carve-outs without changing anything.
+///
+/// Only existing paths can be bind-mounted read-only. A symlink at a
+/// protected name is refused: a bind mount cannot replace what the symlink
+/// resolves to without following it outside the granted tree, and allowing
+/// the child to replace it would reopen the carve-out.
+fn existing_protected(fence: &WriteFence) -> io::Result<Vec<ProtectedPath>> {
+    let mut found = Vec::new();
+    for path in &fence.protected_paths {
+        match std::fs::symlink_metadata(path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(io::Error::other(format!(
+                    "cannot inspect protected path '{}': {e}",
+                    path.display()
+                )))
+            }
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(io::Error::other(format!(
+                    "protected path '{}' is a symlink; refusing to run a fenced command \
+                     without a read-only mount",
+                    path.display()
+                )))
+            }
+            Ok(meta) => found.push(ProtectedPath {
+                path: path.clone(),
+                is_dir: meta.is_dir(),
+            }),
+        }
+    }
+    found.sort_by(|a, b| a.path.cmp(&b.path));
+    found.dedup_by(|a, b| a.path == b.path);
+    Ok(found)
+}
+
+/// Parent-side validation before the fence is installed. With `Off` there is
+/// no namespace mount to place over an existing protected path, and Landlock
+/// is additive, so running would leave `.git`/`.syscity`/`.ssh` writable.
+pub(super) fn precheck(fence: &WriteFence) -> Result<(), String> {
+    let protected = existing_protected(fence).map_err(|e| e.to_string())?;
+    if fence.namespaces == NamespacePosture::Off && !protected.is_empty() {
+        return Err(format!(
+            "protected path '{}' is writable under Landlock and namespace view is Off; \
+             use Auto or Require so it can be mounted read-only",
+            protected[0].path.display()
+        ));
+    }
+    Ok(())
+}
+
 /// Entry point from the runner's `pre_exec` hook. See the module docs for
 /// the posture semantics.
+///
+/// A degradation to Landlock-only is only safe when no protected path exists
+/// inside a granted root: Landlock's rules are additive and cannot subtract
+/// `.git`/`.syscity`/`.ssh` from a writable workspace. When one exists, a
+/// failed or degraded view is fatal under every posture.
 pub(super) fn setup(posture: NamespacePosture, fence: &WriteFence) -> io::Result<()> {
+    let protected = existing_protected(fence)?;
     if posture == NamespacePosture::Off {
+        if let Some(p) = protected.first() {
+            return Err(io::Error::other(format!(
+                "protected path '{}' cannot be made read-only with namespace view Off",
+                p.path.display()
+            )));
+        }
         return Ok(());
     }
-    match build_view(fence) {
+    match build_view(fence, &protected) {
         Ok(()) => Ok(()),
         Err(BuildError::Mangled(e)) => Err(e),
         Err(BuildError::Failed(e)) => {
-            if posture == NamespacePosture::Require {
+            if posture == NamespacePosture::Require || !protected.is_empty() {
                 return Err(e);
             }
             tracing::warn!(
@@ -62,7 +131,7 @@ struct WorkingRebind {
     fd: RawFd,
 }
 
-fn build_view(fence: &WriteFence) -> Result<(), BuildError> {
+fn build_view(fence: &WriteFence, protected: &[ProtectedPath]) -> Result<(), BuildError> {
     // Open everything that must survive the read-only flip or the /tmp
     // cover *before* any mount changes.
     let mut working: Vec<WorkingRebind> = Vec::new();
@@ -110,6 +179,13 @@ fn build_view(fence: &WriteFence) -> Result<(), BuildError> {
         for w in &working {
             bind_back(&w.target, w.fd)
                 .map_err(|e| io::Error::other(format!("re-bind {}: {e}", w.target.display())))?;
+        }
+        // ⑦ Pin existing protected carve-outs read-only on top of the
+        // re-bound working trees. Landlock cannot subtract them from the
+        // recursive workspace grant, so the mount layer must.
+        for p in protected {
+            protect_path(p)
+                .map_err(|e| io::Error::other(format!("protect {}: {e}", p.path.display())))?;
         }
         Ok(())
     })();
@@ -261,6 +337,54 @@ fn root_read_only() -> io::Result<()> {
             libc::AT_FDCWD as libc::c_long,
             c"/".as_ptr(),
             AT_RECURSIVE as libc::c_long,
+            &attrs as *const libc::mount_attr,
+            std::mem::size_of::<libc::mount_attr>(),
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Bind an existing protected path onto itself and mark it read-only.
+///
+/// A directory copy is recursive (its own submounts must not stay writable)
+/// and permissions mark it `nosuid,nodev`; a plain file needs only the
+/// non-recursive bind. `mount_setattr` is mandatory here: the classic
+/// remount fallback cannot make a subtree read-only, which would leave the
+/// carve-out open.
+fn protect_path(path: &ProtectedPath) -> io::Result<()> {
+    let c = CString::new(path.path.as_os_str().as_bytes())?;
+    let flags = if path.is_dir {
+        (libc::MS_BIND | libc::MS_REC) as libc::c_ulong
+    } else {
+        libc::MS_BIND as libc::c_ulong
+    };
+    // SAFETY: bind of an existing path onto itself; the kernel copies the
+    // path string during the call.
+    #[allow(unsafe_code)]
+    let rc =
+        unsafe { libc::mount(c.as_ptr(), c.as_ptr(), std::ptr::null(), flags, std::ptr::null()) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let attrs = libc::mount_attr {
+        attr_set: libc::MOUNT_ATTR_RDONLY | libc::MOUNT_ATTR_NOSUID | libc::MOUNT_ATTR_NODEV,
+        attr_clr: 0,
+        propagation: 0,
+        userns_fd: 0,
+    };
+    // SAFETY: `attr` outlives the call; the kernel copies it during the
+    // syscall, and variadic args are widened to `c_long` explicitly (see
+    // `root_read_only`).
+    #[allow(unsafe_code)]
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_mount_setattr,
+            libc::AT_FDCWD as libc::c_long,
+            c.as_ptr(),
+            (if path.is_dir { AT_RECURSIVE } else { 0 }) as libc::c_long,
             &attrs as *const libc::mount_attr,
             std::mem::size_of::<libc::mount_attr>(),
         )

@@ -289,7 +289,15 @@ impl ComputerSession {
         if self.config.allow_apps.is_empty() {
             return None;
         }
-        let receiving = self.adapter.application_at(point).await?;
+        let Some(receiving) = self.adapter.application_at(point).await else {
+            return Some(format!(
+                "the app at ({}, {}) could not be established while [computer] allow_apps is set \
+                 ({}); the pointer was not parked",
+                point.x,
+                point.y,
+                self.config.allow_apps.entries().join(", ")
+            ));
+        };
         if self.config.allow_apps.allows(&receiving) {
             return None;
         }
@@ -486,6 +494,48 @@ impl ComputerSession {
             _ => return None,
         };
         self.adapter.resolve_target(target).await.ok()
+    }
+
+    /// The concrete element an action names, for the preflight request.
+    ///
+    /// Unlike [`resolved_target`](Self::resolved_target), this also resolves
+    /// hover, scroll and drag targets: preflight needs their element identity
+    /// and protected flag too.
+    pub(super) async fn preflight_target(&self, action: &DesktopAction) -> Option<ActionTarget> {
+        let targets = click_targets(action);
+        for target in targets {
+            if matches!(target, ClickTarget::Coordinate(_)) {
+                continue;
+            }
+            if let Ok(resolved) = self.adapter.resolve_target(target).await {
+                return Some(resolved);
+            }
+        }
+        None
+    }
+
+    /// A protected control the action would mutate, if it names one.
+    ///
+    /// Provider-marked protected controls are refused at the session layer
+    /// regardless of the heuristic sensitive-UI opt-in: the opt-in covers
+    /// detector guesses, not a platform declaration.
+    pub(super) async fn protected_target(
+        &self,
+        action: &DesktopAction,
+    ) -> Option<crate::ResolvedElement> {
+        for target in click_targets(action) {
+            if matches!(target, ClickTarget::Coordinate(_)) {
+                continue;
+            }
+            if let Ok(resolved) = self.adapter.resolve_target(target).await {
+                if let Some(element) = resolved.element {
+                    if element.protected {
+                        return Some(element);
+                    }
+                }
+            }
+        }
+        None
     }
 
     /// The page's name for an action's element, resolved through the same

@@ -2931,6 +2931,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "gethostname"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1bd49230192a3797a9a4d6abe9b3eed6f7fa4c8a8a4947977c6f80025f92cbd8"
+dependencies = [
+ "rustix 1.1.6",
+ "windows-link",
+]
+
+[[package]]
 name = "getopts"
 version = "0.2.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5035,7 +5045,9 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2a180dd8642fa45cdb7dd721cd4c11b1cadd4929ce112ebd8b9f5803cc79d536"
 dependencies = [
  "bitflags 2.13.0",
+ "block2",
  "dispatch2",
+ "libc",
  "objc2",
 ]
 
@@ -8377,6 +8389,8 @@ dependencies = [
  "hf-hub",
  "hmac",
  "http",
+ "hyper",
+ "hyper-util",
  "image",
  "insta",
  "ipnet",
@@ -8466,12 +8480,16 @@ dependencies = [
  "async-trait",
  "axum",
  "base64 0.23.1",
+ "block2",
  "chrono",
  "dirs 7.0.0",
  "hex",
  "image",
  "ndarray",
+ "objc2",
+ "objc2-core-foundation",
  "ort",
+ "png",
  "rand 0.10.5",
  "regex",
  "reqwest 0.12.28",
@@ -8488,6 +8506,9 @@ dependencies = [
  "tracing",
  "url",
  "uuid",
+ "windows",
+ "windows-sys 0.61.2",
+ "x11rb",
  "zip",
 ]
 
@@ -11818,6 +11839,23 @@ dependencies = [
  "once_cell",
  "pkg-config",
 ]
+
+[[package]]
+name = "x11rb"
+version = "0.13.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9993aa5be5a26815fe2c3eacfc1fde061fc1a1f094bf1ad2a18bf9c495dd7414"
+dependencies = [
+ "gethostname",
+ "rustix 1.1.6",
+ "x11rb-protocol",
+]
+
+[[package]]
+name = "x11rb-protocol"
+version = "0.13.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ea6fc2961e4ef194dcbfe56bb845534d0dc8098940c7e5c012a258bfec6701bd"
 
 [[package]]
 name = "xattr"

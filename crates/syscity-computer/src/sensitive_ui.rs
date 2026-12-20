@@ -31,6 +31,7 @@
 //!
 //!     children_count: None,
 //!     truncated: false,
+//!     protected: false,
 //! };
 //! let findings = detector.scan_tree(&ui_tree);
 //! if !findings.is_empty() {
@@ -153,14 +154,19 @@ impl SensitiveUiDetector {
         let role_lower = node.role.to_lowercase();
         let value_lower = node.value.as_deref().unwrap_or("").to_lowercase();
 
-        // ---- Password field detection ----
-        if self.is_password_field(&role_lower, &label_lower) {
+        // ---- Password / protected field detection ----
+        if node.protected || self.is_password_field(&role_lower, &label_lower) {
+            let description = if node.protected {
+                format!(
+                    "Protected input (platform-marked): {}",
+                    node.label.as_deref().unwrap_or("(unlabeled)")
+                )
+            } else {
+                format!("Password input: {}", node.label.as_deref().unwrap_or("(unlabeled)"))
+            };
             findings.push(SensitiveUiFinding {
                 category: SensitiveUiType::PasswordField,
-                description: format!(
-                    "Password input: {}",
-                    node.label.as_deref().unwrap_or("(unlabeled)")
-                ),
+                description,
                 element_id: node.id.clone(),
                 path: format!("{}/{}", parent_role, role_lower),
             });
@@ -360,6 +366,7 @@ mod tests {
             children: vec![],
             children_count: None,
             truncated: false,
+            protected: false,
         }
     }
 
@@ -408,6 +415,7 @@ mod tests {
             children: vec![],
             children_count: None,
             truncated: false,
+            protected: false,
         };
         let findings = detector.scan_tree(&tree);
         assert!(findings

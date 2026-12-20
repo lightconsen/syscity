@@ -72,6 +72,18 @@ pub struct StepTiming {
     /// Whether the post-action settle wait was driven by the perception hub
     /// (event-driven) rather than the sleep-and-poll path.
     pub event_driven_settle: bool,
+    /// Time spent in the action preflight before dispatch.
+    #[serde(default)]
+    pub preflight_ms: Option<u64>,
+    /// What the preflight decided (`proceed`, `refused`, or `error`).
+    #[serde(default)]
+    pub preflight_result: Option<crate::PreflightResult>,
+    /// Which backend answered the preflight (`native`, `legacy`, `default`).
+    #[serde(default)]
+    pub preflight_backend: Option<crate::PreflightBackend>,
+    /// Stable refusal code, when the preflight refused.
+    #[serde(default)]
+    pub preflight_code: Option<crate::PreflightCode>,
 }
 
 /// What happened to one action.
@@ -101,6 +113,9 @@ pub struct StepOutcome {
     pub reflection: Option<FailureAnalysis>,
     /// Number of filesystem snapshots taken before the action.
     pub snapshots_taken: usize,
+    /// Identifier of the most recent filesystem snapshot taken for this step,
+    /// when one exists. Filesystem only — never evidence of UI undo.
+    pub rollback_snapshot_id: Option<String>,
     /// Whether the auto-rollback fired on this step.
     pub rolled_back: bool,
     /// Time spent waiting for the screen to stop changing, when a screenshot

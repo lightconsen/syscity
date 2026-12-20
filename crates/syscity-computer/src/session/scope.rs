@@ -1,6 +1,31 @@
 //! The per-app boundary: which app an action names, and whether it may act.
 
 use super::*;
+use crate::types::Point;
+
+/// A per-app boundary refusal with its stable machine-readable code.
+#[derive(Debug, Clone)]
+pub(super) struct ScopeRefusal {
+    pub code: &'static str,
+    pub reason: String,
+}
+
+impl ScopeRefusal {
+    fn new(code: &'static str, reason: impl Into<String>) -> Self {
+        Self { code, reason: reason.into() }
+    }
+
+    /// Classify a reason produced by the identity-aware allowlist checks.
+    fn from_identity_reason(reason: String) -> Self {
+        let code =
+            if reason.contains("could not be established") || reason.contains("could not say") {
+                crate::app_scope::ALLOWLIST_UNRESOLVED
+            } else {
+                crate::app_scope::ALLOWLIST_DENIED
+            };
+        Self::new(code, reason)
+    }
+}
 
 impl ComputerSession {
     /// Why the per-app boundary refuses this action, when it does.
@@ -28,7 +53,7 @@ impl ComputerSession {
     /// Actions that are not input at all (a screenshot, a tree read, a system
     /// query) are not aimed at an app and are not what an allowlist exists to
     /// stop, so they pass. Reading a window's content is not acting on it.
-    pub(super) async fn app_scope_refusal(&self, action: &DesktopAction) -> Option<String> {
+    pub(super) async fn app_scope_refusal(&self, action: &DesktopAction) -> Option<ScopeRefusal> {
         if self.config.allow_apps.is_empty() || !aims_at_an_app(action) {
             return None;
         }
@@ -38,8 +63,10 @@ impl ComputerSession {
         for claim in self.claimed_apps(action).await {
             match claim {
                 Claim::App(app) => {
-                    if let Some(reason) = self.config.allow_apps.refusal(Some(&app)) {
-                        return Some(reason);
+                    if let Some((code, reason)) =
+                        self.config.allow_apps.refusal_detailed(Some(&app))
+                    {
+                        return Some(ScopeRefusal::new(code, reason));
                     }
                 }
                 // The action names an element (or a process) but the app
@@ -47,14 +74,115 @@ impl ComputerSession {
                 // situation and keeps the older verdict: an action nobody can
                 // place inside the list is not assumed to be inside it.
                 Claim::Unresolved => {
-                    return Some(format_unresolved_app(self.config.allow_apps.entries()))
+                    return Some(ScopeRefusal::new(
+                        crate::app_scope::ALLOWLIST_UNRESOLVED,
+                        format_unresolved_app(self.config.allow_apps.entries()),
+                    ))
                 }
             }
         }
         // Every part that claims an app passed. What is left is the part that
         // claims nothing — and that is answered by asking who would receive
         // the event, not by refusing on the absence of a claim.
+        if self.adapter.supports_app_identity() {
+            for (app, identity) in self.claimed_target_identities(action).await {
+                if let Some(reason) = self
+                    .config
+                    .allow_apps
+                    .refusal_for_identity(app.as_deref(), identity.as_ref())
+                {
+                    return Some(ScopeRefusal::from_identity_reason(reason));
+                }
+            }
+            // Identity may also exist for actions with no resolved target
+            // (window/process operations) where the app name came from a claim.
+            if self.claimed_target_identities(action).await.is_empty() {
+                for claim in self.claimed_apps(action).await {
+                    if let Claim::App(app) = claim {
+                        let identity = self.adapter.active_app_identity();
+                        if let Some(reason) = self
+                            .config
+                            .allow_apps
+                            .refusal_for_identity(Some(&app), identity.as_ref())
+                        {
+                            return Some(ScopeRefusal::from_identity_reason(reason));
+                        }
+                    }
+                }
+            }
+        }
         self.unattributed_receivers(action).await
+    }
+
+    /// Resolved app and platform identity for every named screen target in
+    /// `action`. Coordinate targets belong to `unattributed_receivers`.
+    pub(super) async fn claimed_target_identities(
+        &self,
+        action: &DesktopAction,
+    ) -> Vec<(Option<String>, Option<crate::app_scope::AppTargetIdentity>)> {
+        let targets: Vec<&ClickTarget> = match action {
+            DesktopAction::Drag { from, to } => vec![from, to],
+            DesktopAction::Click { target, .. }
+            | DesktopAction::DoubleClick { target, .. }
+            | DesktopAction::Hover { target }
+            | DesktopAction::Scroll { target, .. } => vec![target],
+            DesktopAction::Type { target: Some(target), .. } => vec![target],
+            _ => Vec::new(),
+        };
+        let mut resolved = Vec::new();
+        for target in targets {
+            if matches!(target, ClickTarget::Coordinate(_)) {
+                continue;
+            }
+            match self.adapter.resolve_target(target).await {
+                Ok(action_target) => {
+                    let identity = self.adapter.target_identity(Some(&action_target));
+                    let app = self
+                        .app_of_target(target)
+                        .await
+                        .or_else(|| identity.as_ref().and_then(|i| i.app.clone()));
+                    resolved.push((app, identity));
+                }
+                Err(_) => resolved.push((None, None)),
+            }
+        }
+        resolved
+    }
+
+    async fn unnamed_receiver_identities(
+        &self,
+        action: &DesktopAction,
+    ) -> Vec<Option<crate::app_scope::AppTargetIdentity>> {
+        let mut receivers = Vec::new();
+        let mut push_point = |point: Point| {
+            receivers.push(self.adapter.application_identity_at(point));
+        };
+        match action {
+            DesktopAction::Click { target, .. }
+            | DesktopAction::DoubleClick { target, .. }
+            | DesktopAction::Hover { target }
+            | DesktopAction::Scroll { target, .. } => {
+                if let ClickTarget::Coordinate(point) = target {
+                    push_point(*point);
+                }
+            }
+            DesktopAction::Type { target, .. } => match target {
+                None => receivers.push(self.adapter.active_app_identity()),
+                Some(ClickTarget::Coordinate(point)) => push_point(*point),
+                Some(_) => {}
+            },
+            DesktopAction::KeyPress { .. } => receivers.push(self.adapter.active_app_identity()),
+            DesktopAction::Drag { from, to } => {
+                for target in [from, to] {
+                    if let ClickTarget::Coordinate(point) = target {
+                        push_point(*point);
+                    }
+                }
+            }
+            DesktopAction::PointerMove { to } => push_point(*to),
+            _ => {}
+        }
+        receivers
     }
 
     /// The app each part of `action` claims, where it claims one.
@@ -108,7 +236,25 @@ impl ComputerSession {
     /// The pre-dispatch half of the boundary. An action whose parts are all
     /// named has nothing to ask here — its claimed app was already judged, and
     /// its delivery is checked per rung.
-    pub(super) async fn unattributed_receivers(&self, action: &DesktopAction) -> Option<String> {
+    pub(super) async fn unattributed_receivers(
+        &self,
+        action: &DesktopAction,
+    ) -> Option<ScopeRefusal> {
+        if self.adapter.supports_app_identity() {
+            let identities = self.unnamed_receiver_identities(action).await;
+            if !identities.is_empty() {
+                for identity in identities {
+                    if let Some(reason) = self
+                        .config
+                        .allow_apps
+                        .refusal_for_identity(None, identity.as_ref())
+                    {
+                        return Some(ScopeRefusal::from_identity_reason(reason));
+                    }
+                }
+                return None;
+            }
+        }
         let mut receivers: Vec<Option<String>> = Vec::new();
         let mut unnamed_parts = 0usize;
         match action {
@@ -164,13 +310,20 @@ impl ComputerSession {
             // that wrote it, and where it will be pasted is not knowable at
             // the time it is set.
             if matches!(action, DesktopAction::ClipboardSet { .. }) {
-                return self.config.allow_apps.refusal(None);
+                return self
+                    .config
+                    .allow_apps
+                    .refusal_detailed(None)
+                    .map(|(code, reason)| ScopeRefusal::new(code, reason));
             }
             return None;
         }
-        receivers
-            .iter()
-            .find_map(|app| self.config.allow_apps.refusal_reaching(app.as_deref()))
+        receivers.iter().find_map(|app| {
+            self.config
+                .allow_apps
+                .refusal_reaching_detailed(app.as_deref())
+                .map(|(code, reason)| ScopeRefusal::new(code, reason))
+        })
     }
 
     /// Why one rung must not deliver this action, for the per-app boundary.
@@ -195,11 +348,12 @@ impl ComputerSession {
         &self,
         action: &DesktopAction,
         rung: Rung,
-    ) -> Option<String> {
+    ) -> Option<ScopeRefusal> {
         if self.config.allow_apps.is_empty() {
             return None;
         }
-        let receiving = match (rung, action) {
+        let identity_aware = self.adapter.supports_app_identity();
+        let (receiving, receiving_identity) = match (rung, action) {
             (Rung::Pixel, DesktopAction::Click { target, .. })
             | (Rung::Pixel, DesktopAction::DoubleClick { target, .. })
             | (Rung::Pixel, DesktopAction::Scroll { target, .. })
@@ -214,14 +368,77 @@ impl ComputerSession {
                 if matches!(target, ClickTarget::Coordinate(_)) {
                     return None;
                 }
-                let resolved = self.adapter.resolve_target(target).await.ok()?;
-                let point = resolved.point?;
-                self.adapter.application_at(point).await
+                let resolved = match self.adapter.resolve_target(target).await {
+                    Ok(resolved) => resolved,
+                    Err(_) => {
+                        return Some(ScopeRefusal::new(
+                            crate::app_scope::ALLOWLIST_UNRESOLVED,
+                            format!(
+                                "the {rung:?} fallback could not resolve its target, so the app \
+                                 that would receive it cannot be established while [computer] \
+                                 allow_apps is set ({}); the action was not sent",
+                                self.config.allow_apps.entries().join(", ")
+                            ),
+                        ))
+                    }
+                };
+                let Some(point) = resolved.point else {
+                    return Some(ScopeRefusal::new(
+                        crate::app_scope::ALLOWLIST_UNRESOLVED,
+                        format!(
+                            "the {rung:?} fallback has no target point, so the app that would \
+                             receive it cannot be established while [computer] allow_apps is set \
+                             ({}); the action was not sent",
+                            self.config.allow_apps.entries().join(", ")
+                        ),
+                    ));
+                };
+                let receiving = self.adapter.application_at(point).await;
+                // Element identity may vanish between preflight and fallback;
+                // a point identity still proves which executable draws there.
+                let identity = if identity_aware {
+                    self.adapter.target_identity(Some(&resolved)).or_else(|| {
+                        self.adapter.application_identity_at(point)
+                    })
+                } else {
+                    None
+                };
+                (receiving, identity)
             }
-            (Rung::Keyboard, _) => self.adapter.active_app().await,
+            (Rung::Keyboard, _) => {
+                let identity = if identity_aware {
+                    self.adapter.active_app_identity()
+                } else {
+                    None
+                };
+                (self.adapter.active_app().await, identity)
+            }
             _ => return None,
         };
-        let receiving = receiving?;
+        if identity_aware {
+            if let Some(reason) = self
+                .config
+                .allow_apps
+                .refusal_for_identity(receiving.as_deref(), receiving_identity.as_ref())
+            {
+                return Some(ScopeRefusal::from_identity_reason(format!(
+                    "the {rung:?} fallback would deliver this action outside the [computer] \
+                     allow_apps list: {reason}"
+                )));
+            }
+            return None;
+        }
+        let Some(receiving) = receiving else {
+            return Some(ScopeRefusal::new(
+                crate::app_scope::ALLOWLIST_UNRESOLVED,
+                format!(
+                    "the {rung:?} fallback could not establish which app would receive it while \
+                     [computer] allow_apps is set ({}), so it cannot be shown to stay inside the \
+                     list; the action was not sent",
+                    self.config.allow_apps.entries().join(", ")
+                ),
+            ));
+        };
         // Same app as the action named: the fallback is delivering where the
         // action was always aimed.
         if let Some(named) = self.action_app(action).await {
@@ -232,36 +449,43 @@ impl ComputerSession {
         if self.config.allow_apps.allows(&receiving) {
             return None;
         }
-        Some(format!(
-            "the {rung:?} fallback would deliver this action to {receiving:?}, which is not on the \
-             [computer] allow_apps list — the action was not sent to that app. Bring the app the \
-             action names to the front (or ask the operator to add {receiving:?}) and retry"
+        Some(ScopeRefusal::new(
+            crate::app_scope::ALLOWLIST_DENIED,
+            format!(
+                "the {rung:?} fallback would deliver this action to {receiving:?}, which is not \
+                 on the [computer] allow_apps list — the action was not sent to that app. Bring \
+                 the app the action names to the front (or ask the operator to add {receiving:?}) \
+                 and retry"
+            ),
         ))
     }
 
     /// The application an action is aimed at, as well as this session can tell.
     ///
-    /// Two sources: the action names one (`launch_app`, or a window action's
-    /// title pattern), or the resolved target says which app the snapshot came
-    /// from. A resolved app is evidence rather than a claim; a name the caller
-    /// supplied is a claim, and is used because the alternative is refusing
-    /// every launch and every window move.
+    /// Two sources: the action names one (`launch_app`), or the resolved
+    /// target says which app the snapshot came from. A resolved app is
+    /// evidence rather than a claim; a name the caller supplied is a claim,
+    /// and is used because the alternative is refusing every launch. Window
+    /// actions instead ask the adapter which app owns the matched window.
     pub(super) async fn action_app(&self, action: &DesktopAction) -> Option<String> {
         match action {
             DesktopAction::LaunchApp { name, .. } => Some(name.clone()),
             // A window action names its window, not its app. `title_pattern`
             // is a glob over titles, not an application name: treating it as
             // the claimed app let `title_pattern: "Safari"` admit a different
-            // app's window whose title merely contains that text. Until an
-            // adapter can report the window's owning app, the claim is
-            // unresolved and the boundary refuses it rather than guessing.
-            DesktopAction::ActivateWindow { .. }
-            | DesktopAction::CloseWindow { .. }
-            | DesktopAction::GetWindowGeometry { .. }
-            | DesktopAction::MoveWindow { .. }
-            | DesktopAction::ResizeWindow { .. }
-            | DesktopAction::MinimizeWindow { .. }
-            | DesktopAction::MaximizeWindow { .. } => None,
+            // app's window whose title merely contains that text. Ask the
+            // adapter's native observation for the matched window's owning
+            // app; when that cannot be established the claim stays unresolved
+            // and the boundary refuses it rather than guessing.
+            DesktopAction::ActivateWindow { title_pattern }
+            | DesktopAction::CloseWindow { title_pattern }
+            | DesktopAction::GetWindowGeometry { title_pattern }
+            | DesktopAction::MoveWindow { title_pattern, .. }
+            | DesktopAction::ResizeWindow { title_pattern, .. }
+            | DesktopAction::MinimizeWindow { title_pattern }
+            | DesktopAction::MaximizeWindow { title_pattern } => {
+                self.adapter.window_app(title_pattern).await
+            }
             // A process action names its target when the caller gave a
             // process name; a pid identifies a process, not an app, so
             // `action_app` returns `None` and the boundary refuses rather

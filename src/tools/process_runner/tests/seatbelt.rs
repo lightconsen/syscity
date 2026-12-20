@@ -84,6 +84,7 @@ mod seatbelt {
             .expect("git deny");
         assert!(ws_allow < git_deny, "the carve-out must follow the allow");
         assert!(p.contains("(deny file-write* (subpath \"/tmp/ws/.syscity\"))"));
+        assert!(p.contains("(deny file-write* (subpath \"/tmp/ws/.ssh\"))"));
         assert!(p.contains("(deny file-write* (subpath \"/tmp/extra/.git\"))"));
     }
 
@@ -120,6 +121,40 @@ mod seatbelt {
             out.stderr_string()
         );
         assert!(!target.exists(), "no hook payload may land");
+        assert!(ordinary.exists(), "ordinary workspace writes still work");
+    }
+
+    /// A fenced command cannot write `.ssh` credentials inside a granted
+    /// workspace either: the protected carve-out applies to `.ssh` just as it
+    /// does to `.git`.
+    #[tokio::test]
+    async fn seatbelt_blocks_writes_into_ssh_metadata() {
+        if !can_sandbox() {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(ws.join(".ssh")).expect("mkdir");
+        let target = ws.join(".ssh/authorized_keys");
+        let ordinary = ws.join("notes.md");
+
+        let runner = MacSeatbeltRunner::default();
+        let req = ProcessRequest {
+            argv: vec![
+                "sh".to_string(),
+                "-c".to_string(),
+                format!("echo pwned > {} ; echo fine > {}", target.display(), ordinary.display()),
+            ],
+            fence: Some(fence(&ws.to_string_lossy(), &[])),
+            ..Default::default()
+        };
+        let out = runner.run(&req).await.expect("run");
+        assert!(
+            out.stderr_string().contains("not permitted"),
+            "the .ssh write must be refused: {}",
+            out.stderr_string()
+        );
+        assert!(!target.exists(), "no credential payload may land");
         assert!(ordinary.exists(), "ordinary workspace writes still work");
     }
 

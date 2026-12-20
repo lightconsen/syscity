@@ -4,23 +4,45 @@
 //! When no physical display is available, this adapter spins up a virtual
 //! framebuffer (Xvfb on Linux) so that desktop automation can still run.
 //!
+//! The adapter owns no capture/input implementation of its own: it starts the
+//! Xvfb display, then drives a shared [`crate::platform_linux::X11ComputerAdapter`]
+//! connected to that display with fixed bounds. Geometry, PNG capture, the
+//! native XTest input ledger and AT-SPI lookups therefore behave exactly as
+//! they do on a physical X11 desktop.
+//!
 //! ```text
-//! Agent → HeadlessComputerAdapter → VirtualDisplay → Xvfb
+//! Agent → HeadlessComputerAdapter → shared X11ComputerAdapter → Xvfb
 //!                                     │
-//!                                     └── screenshot (x11grab / import)
-//!                                     └── click/type (xdotool via DISPLAY)
+//!                                     ├── RandR fixed bounds / binding
+//!                                     ├── native X11 screenshot
+//!                                     ├── native XTest input + held ledger
+//!                                     └── native AT-SPI tree/actions
 //! ```
+//!
+//! Without Xvfb (or without a usable native backend) every GUI operation
+//! fails with a clear unavailable diagnostic instead of falling back to
+//! duplicated external CLI commands.
 
-use std::process::Stdio;
 use std::time::Duration;
 
 use tracing::warn;
 
-use crate::screenshot_encoder::maybe_encode_screenshot;
+#[cfg(any(target_os = "linux", test))]
+use crate::backend::{PlatformBackend, PlatformTool};
+#[cfg(any(target_os = "linux", test))]
+use crate::platform_linux::preflight::SharedObservationTracker;
+use crate::platform_linux::x11_native::LinuxNativeBackend;
+use crate::platform_linux::X11ComputerAdapter;
 use crate::{
-    ActionResult, ClickTarget, ComputerAdapter, ComputerError, DesktopAction, MouseButton, Rect,
-    Result, Screenshot, ScrollDirection, UiElement, WaitCondition,
+    ActionResult, CleanupState, ComputerAdapter, ComputerError, DesktopAction,
+    IsolationObservation, IsolationTarget, ObservationBinding, PreflightRequest, PreflightVerdict,
+    Rect, Result, Screenshot, UiElement, WaitCondition,
 };
+#[cfg(test)]
+use crate::{ClickTarget, MouseButton};
+#[cfg(target_os = "linux")]
+use std::sync::Arc;
+
 // ── Virtual Display abstraction ────────────────────────────────────────────
 
 /// A virtual display that can host GUI applications without a physical monitor.
@@ -31,6 +53,11 @@ pub trait VirtualDisplay: Send + Sync {
 
     /// Capture a screenshot from the virtual framebuffer.
     async fn capture(&self, region: Option<Rect>) -> Result<Screenshot>;
+
+    /// Size of the virtual framebuffer in pixels, when the display knows it.
+    fn geometry(&self) -> Option<(u32, u32)> {
+        None
+    }
 
     /// Gracefully shut down the virtual display.
     async fn shutdown(&mut self) -> Result<()>;
@@ -43,14 +70,16 @@ pub struct XvfbDisplay {
     #[allow(dead_code)]
     display_num: u16,
     display: String,
-    #[allow(dead_code)]
     width: u32,
-    #[allow(dead_code)]
     height: u32,
     child: Option<tokio::process::Child>,
 }
 
 impl XvfbDisplay {
+    fn framebuffer_size(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
     /// Try to start an Xvfb instance.
     ///
     /// Tries display numbers starting from `:99` upward until one is free.
@@ -110,23 +139,20 @@ impl XvfbDisplay {
             .arg("-ac")
             .arg("-nolisten")
             .arg("tcp")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .kill_on_drop(true)
             .spawn()
     }
 
-    /// Run a command with the correct DISPLAY environment set.
-    async fn run_with_display(
-        &self,
-        cmd: &str,
-        args: &[&str],
-    ) -> std::io::Result<std::process::Output> {
-        tokio::process::Command::new(cmd)
-            .args(args)
-            .env("DISPLAY", &self.display)
-            .output()
-            .await
+    /// Width this Xvfb was started with, in pixels.
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    /// Height this Xvfb was started with, in pixels.
+    pub fn height(&self) -> u32 {
+        self.height
     }
 }
 
@@ -137,137 +163,13 @@ impl VirtualDisplay for XvfbDisplay {
     }
 
     async fn capture(&self, region: Option<Rect>) -> Result<Screenshot> {
-        // Strategy 1: ImageMagick import (best quality / simplest)
-        let mut import_cmd = tokio::process::Command::new("import");
-        import_cmd
-            .env("DISPLAY", &self.display)
-            .arg("-window")
-            .arg("root")
-            .arg("png:-");
-
-        if let Some(r) = region {
-            import_cmd
-                .arg("-crop")
-                .arg(format!("{}x{}+{}+{}", r.width, r.height, r.x, r.y));
-        }
-
-        match import_cmd.output().await {
-            Ok(output) if output.status.success() => {
-                let bytes = output.stdout;
-                // Write to workspace files dir and apply ScreenshotEncoder
-                let screenshot_dir = crate::paths::workspace_data_dir().join("files");
-                let _ = tokio::fs::create_dir_all(&screenshot_dir).await;
-                let temp_path =
-                    screenshot_dir.join(format!("xvfb_{}.png", crate::paths::ms_timestamp()));
-                if let Err(e) = tokio::fs::write(&temp_path, &bytes).await {
-                    tracing::warn!("Failed to write temp file '{}': {}", temp_path.display(), e);
-                }
-                let encoded = maybe_encode_screenshot(&temp_path).await;
-                let final_bytes = tokio::fs::read(&encoded).await.unwrap_or(bytes);
-                // Cleanup temps
-                if let Err(e) = tokio::fs::remove_file(&temp_path).await {
-                    tracing::warn!("Failed to cleanup temp file '{}': {}", temp_path.display(), e);
-                }
-                if encoded != temp_path {
-                    if let Err(e) = tokio::fs::remove_file(&encoded).await {
-                        tracing::warn!(
-                            "Failed to cleanup temp file '{}': {}",
-                            encoded.display(),
-                            e
-                        );
-                    }
-                }
-                let base64 = base64::Engine::encode(
-                    &base64::engine::general_purpose::STANDARD,
-                    &final_bytes,
-                );
-                let (out_w, out_h) = region
-                    .map(|r| (r.width, r.height))
-                    .unwrap_or((self.width, self.height));
-                return Ok(Screenshot::new(base64, out_w, out_h));
-            }
-            Ok(output) => {
-                tracing::warn!(
-                    "ImageMagick import failed: {}",
-                    String::from_utf8_lossy(&output.stderr)
-                );
-            }
-            Err(e) => {
-                tracing::warn!("ImageMagick import not available: {}", e);
-            }
-        }
-
-        // Strategy 2: xwd + convert (fallback)
-        let xwd_output = self
-            .run_with_display("xwd", &["-root", "-silent"])
-            .await
-            .map_err(|e| ComputerError::ScreenshotFailed(format!("xwd failed: {}", e)))?;
-
-        if !xwd_output.status.success() {
-            return Err(ComputerError::ScreenshotFailed("xwd capture failed".to_string()));
-        }
-
-        let mut convert_cmd = tokio::process::Command::new("convert");
-        convert_cmd.arg("xwd:-");
-        if let Some(r) = region {
-            convert_cmd
-                .arg("-crop")
-                .arg(format!("{}x{}+{}+{}", r.width, r.height, r.x, r.y))
-                .arg("+repage");
-        }
-        convert_cmd.arg("png:-");
-        let mut child = convert_cmd
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| ComputerError::ScreenshotFailed(format!("convert failed: {}", e)))?;
-
-        {
-            use tokio::io::AsyncWriteExt;
-            if let Some(mut stdin) = child.stdin.take() {
-                stdin.write_all(&xwd_output.stdout).await.map_err(|e| {
-                    ComputerError::ScreenshotFailed(format!("convert stdin: {}", e))
-                })?;
-            }
-        }
-
-        let convert_output = child
-            .wait_with_output()
-            .await
-            .map_err(|e| ComputerError::ScreenshotFailed(format!("convert failed: {}", e)))?;
-
-        if !convert_output.status.success() {
-            return Err(ComputerError::ScreenshotFailed("xwd→png conversion failed".to_string()));
-        }
-
-        let bytes = convert_output.stdout;
-        // Write to workspace files dir and apply ScreenshotEncoder
-        let screenshot_dir = crate::paths::workspace_data_dir().join("files");
-        let _ = tokio::fs::create_dir_all(&screenshot_dir).await;
-        let temp_path = screenshot_dir.join(format!("syscity_xvfb_{}.png", uuid::Uuid::new_v4()));
-        if let Err(e) = tokio::fs::write(&temp_path, &bytes).await {
-            tracing::warn!("Failed to write temp file '{}': {}", temp_path.display(), e);
-        }
-        let encoded = maybe_encode_screenshot(&temp_path).await;
-        let final_bytes = tokio::fs::read(&encoded).await.unwrap_or(bytes);
-        // Cleanup temps
-        if let Err(e) = tokio::fs::remove_file(&temp_path).await {
-            tracing::warn!("Failed to cleanup temp file '{}': {}", temp_path.display(), e);
-        }
-        if encoded != temp_path {
-            if let Err(e) = tokio::fs::remove_file(&encoded).await {
-                tracing::warn!("Failed to cleanup temp file '{}': {}", encoded.display(), e);
-            }
-        }
-
-        let base64 =
-            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &final_bytes);
-
-        let (out_w, out_h) = region
-            .map(|r| (r.width, r.height))
-            .unwrap_or((self.width, self.height));
-        Ok(Screenshot::new(base64, out_w, out_h))
+        // Capture through the same native X11 backend the shared adapter uses,
+        // with the fixed geometry this Xvfb was started with.
+        let native =
+            LinuxNativeBackend::connect_fixed_display(&self.display, self.width, self.height);
+        native
+            .capture_screen(region, false)
+            .map_err(ComputerError::ScreenshotFailed)
     }
 
     async fn shutdown(&mut self) -> Result<()> {
@@ -281,6 +183,10 @@ impl VirtualDisplay for XvfbDisplay {
         }
         Ok(())
     }
+
+    fn geometry(&self) -> Option<(u32, u32)> {
+        Some(self.framebuffer_size())
+    }
 }
 
 impl Drop for XvfbDisplay {
@@ -291,15 +197,41 @@ impl Drop for XvfbDisplay {
     }
 }
 
+/// Tool backend for the headless adapter: there are no external platform
+/// tools on a virtual display, so every tool call reports "not found" and the
+/// shared adapter's native paths are the only source of GUI behaviour.
+#[cfg(any(target_os = "linux", test))]
+struct HeadlessPlatformBackend;
+
+#[cfg(any(target_os = "linux", test))]
+#[async_trait::async_trait]
+impl PlatformBackend for HeadlessPlatformBackend {
+    async fn execute(
+        &self,
+        _tool: PlatformTool,
+        _args: serde_json::Value,
+    ) -> Option<std::result::Result<crate::backend::ToolResult, String>> {
+        None
+    }
+}
+
 // ── Headless Adapter ───────────────────────────────────────────────────────
 
 /// Headless computer adapter that optionally uses a virtual display.
 ///
-/// When `virtual_display` is `Some`, GUI actions (screenshot, click, type)
-/// are forwarded to the virtual framebuffer.  When `None`, only non-GUI
-/// actions (shell, wait, file) are supported.
+/// When a virtual display is running, GUI actions are handled by a shared
+/// [`X11ComputerAdapter`] connected to that display. Without one, only
+/// non-GUI actions (wait, process management, file tools) are supported and
+/// GUI actions report no display.
 pub struct HeadlessComputerAdapter {
     virtual_display: Option<Box<dyn VirtualDisplay>>,
+    /// Empty for a bare `new()` adapter (not isolated); names the private
+    /// Xvfb framebuffer when `with_xvfb()` started one.
+    isolation: IsolationObservation,
+    /// Shared native X11 adapter bound to the virtual display, when present.
+    shared: Option<X11ComputerAdapter>,
+    /// Loud diagnostic when the virtual display or native backend is absent.
+    unavailable_reason: Option<String>,
 }
 
 impl Default for HeadlessComputerAdapter {
@@ -309,161 +241,394 @@ impl Default for HeadlessComputerAdapter {
 }
 
 impl HeadlessComputerAdapter {
-    /// Move the pointer to a point on the virtual display, pressing nothing.
-    async fn move_pointer(&self, display: &str, x: i32, y: i32) -> Result<()> {
-        let output = tokio::process::Command::new("xdotool")
-            .env("DISPLAY", display)
-            .args(["mousemove", &x.to_string(), &y.to_string()])
-            .output()
-            .await
-            .map_err(|e| ComputerError::ToolFailed(format!("xdotool: {}", e)))?;
-        if !output.status.success() {
-            return Err(ComputerError::ToolFailed(
-                String::from_utf8_lossy(&output.stderr).to_string(),
-            ));
-        }
-        Ok(())
-    }
-
     /// Create a new headless adapter **without** a virtual display.
     pub fn new() -> Self {
-        Self { virtual_display: None }
+        Self {
+            virtual_display: None,
+            isolation: IsolationObservation::local(),
+            shared: None,
+            unavailable_reason: Some(
+                "no virtual display is running (Xvfb was not started)".to_string(),
+            ),
+        }
     }
 
     /// Create a new headless adapter **with** an Xvfb virtual display.
     ///
-    /// Only available on Linux.  On other platforms this falls back to
+    /// Only available on Linux. On other platforms this falls back to
     /// `new()`.
     pub async fn with_xvfb() -> Self {
         #[cfg(target_os = "linux")]
         {
             match XvfbDisplay::start(1920, 1080).await {
                 Ok(display) => {
-                    let display_name = display.display();
-                    tracing::info!("Xvfb virtual display started on {}", display_name);
-                    return Self {
-                        virtual_display: Some(Box::new(display)),
+                    let display_name = display.display().to_string();
+                    let width = display.width();
+                    let height = display.height();
+                    let native =
+                        LinuxNativeBackend::connect_fixed_display(&display_name, width, height);
+                    let shared = X11ComputerAdapter::with_native(
+                        Arc::new(HeadlessPlatformBackend),
+                        native,
+                        SharedObservationTracker::default(),
+                    );
+                    let unavailable_reason = if shared.native_is_available() {
+                        None
+                    } else {
+                        let diagnostics = shared.native_diagnostics();
+                        Some(
+                            diagnostics
+                                .get("error")
+                                .and_then(|v| v.as_str())
+                                .filter(|e| !e.is_empty())
+                                .map(str::to_string)
+                                .unwrap_or_else(|| {
+                                    "native X11 backend unavailable for virtual display".to_string()
+                                }),
+                        )
                     };
+                    if let Some(reason) = &unavailable_reason {
+                        tracing::warn!(
+                            display = %display_name,
+                            %reason,
+                            "Xvfb started but the native X11 backend is unavailable; headless GUI \
+                             actions will fail with this diagnostic"
+                        );
+                    } else {
+                        tracing::info!(
+                            display = %display_name,
+                            width,
+                            height,
+                            "Xvfb virtual display started with shared native X11 backend"
+                        );
+                    }
+                    let isolation = IsolationObservation::new(
+                        IsolationTarget::HeadlessXvfb,
+                        display_name.clone(),
+                    );
+                    Self {
+                        virtual_display: Some(Box::new(display)),
+                        isolation,
+                        shared: Some(shared),
+                        unavailable_reason,
+                    }
                 }
                 Err(e) => {
                     tracing::warn!("Failed to start Xvfb: {}", e);
+                    Self {
+                        virtual_display: None,
+                        isolation: IsolationObservation::local(),
+                        shared: None,
+                        unavailable_reason: Some(format!("could not start Xvfb: {e}")),
+                    }
                 }
             }
         }
-        Self::new()
+        #[cfg(not(target_os = "linux"))]
+        {
+            Self::new()
+        }
+    }
+
+    /// Start a headless adapter around an already-created virtual display and
+    /// shared X11 adapter. Used by tests to exercise the delegation path
+    /// without starting Xvfb.
+    pub fn with_shared(
+        virtual_display: Box<dyn VirtualDisplay>,
+        shared: X11ComputerAdapter,
+    ) -> Self {
+        let unavailable_reason = if shared.native_is_available() {
+            None
+        } else {
+            let diagnostics = shared.native_diagnostics();
+            Some(
+                diagnostics
+                    .get("error")
+                    .and_then(|v| v.as_str())
+                    .filter(|e| !e.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| "native X11 backend unavailable".to_string()),
+            )
+        };
+        let isolation = IsolationObservation::new(
+            IsolationTarget::HeadlessXvfb,
+            virtual_display.display().to_string(),
+        );
+        Self {
+            virtual_display: Some(virtual_display),
+            isolation,
+            shared: Some(shared),
+            unavailable_reason,
+        }
     }
 
     fn display(&self) -> Option<&str> {
         self.virtual_display.as_ref().map(|d| d.display())
+    }
+
+    /// Live geometry for the isolation evaluator.
+    fn live_geometry(&self) -> crate::display::DisplayGeometry {
+        match &self.virtual_display {
+            Some(display) => {
+                match display.geometry() {
+                    Some((width, height)) => crate::display::DisplayGeometry::new(vec![
+                        crate::display::DisplayInfo::new(0, 0, width, height)
+                            .primary()
+                            .named("xvfb"),
+                    ]),
+                    None => crate::display::DisplayGeometry::default(),
+                }
+            }
+            None => crate::display::DisplayGeometry::default(),
+        }
+    }
+
+    fn wrap_unavailable(&self, context: &str, error: ComputerError) -> ComputerError {
+        let Some(reason) = &self.unavailable_reason else {
+            return error;
+        };
+        match error {
+            ComputerError::ToolFailed(message)
+                if message.contains("not found") || message.contains("unavailable") =>
+            {
+                ComputerError::ToolFailed(format!(
+                    "headless {context} unavailable: {reason} (native path failed: {message})"
+                ))
+            }
+            ComputerError::NoDisplay
+            | ComputerError::UnsupportedPlatform(_)
+            | ComputerError::Other(_) => {
+                ComputerError::ToolFailed(format!("headless {context} unavailable: {reason}"))
+            }
+            other => other,
+        }
+    }
+
+    async fn delegate_x11(&self, action: DesktopAction) -> Result<ActionResult> {
+        let Some(shared) = &self.shared else {
+            return Err(ComputerError::NoDisplay);
+        };
+        match shared.execute(action).await {
+            Ok(result) => Ok(result),
+            Err(error) => Err(self.wrap_unavailable("X11 action", error)),
+        }
     }
 }
 
 #[async_trait::async_trait]
 impl ComputerAdapter for HeadlessComputerAdapter {
     async fn screenshot(&self, region: Option<Rect>) -> Result<Screenshot> {
-        if let Some(display) = &self.virtual_display {
-            display.capture(region).await
+        let shot = if let Some(shared) = &self.shared {
+            match shared.screenshot(region).await {
+                Ok(shot) => shot,
+                Err(error) => return Err(self.wrap_unavailable("screenshot", error)),
+            }
+        } else if let Some(display) = &self.virtual_display {
+            display.capture(region).await?
         } else {
-            Err(ComputerError::NoDisplay)
+            return Err(ComputerError::NoDisplay);
+        };
+        if self.isolation.target().is_isolated() {
+            if region.is_none() && shot.width > 0 && shot.height > 0 {
+                self.isolation.record_capture(
+                    Rect::new(0, 0, shot.width, shot.height),
+                    1.0,
+                    true,
+                    None,
+                );
+            } else {
+                // A sub-region (or unmeasured) capture is not a full-display
+                // observation and must not authorize the next action.
+                self.isolation.clear();
+            }
+        }
+        Ok(shot)
+    }
+
+    fn observation_binding(&self) -> Option<ObservationBinding> {
+        if self.isolation.target().is_isolated() && self.isolation.binding().is_some() {
+            return self.isolation.binding();
+        }
+        match &self.shared {
+            Some(shared) => shared.observation_binding(),
+            None => self.isolation.binding(),
+        }
+    }
+
+    fn isolation_target(&self) -> IsolationTarget {
+        self.isolation.target()
+    }
+
+    fn mutation_epoch(&self) -> u64 {
+        self.shared
+            .as_ref()
+            .map(|shared| shared.mutation_epoch())
+            .unwrap_or(0)
+    }
+
+    fn native_preflight_supported(&self) -> bool {
+        // An isolated headless target must still go through the session
+        // preflight gate (approval, observation and geometry checks). A bare
+        // local headless adapter has no running virtual display to consult,
+        // so the session keeps its historical direct path while a direct
+        // `preflight` call still reports `provider_unavailable` fail-closed.
+        self.shared.is_some() || self.isolation.target().is_isolated()
+    }
+
+    async fn preflight(&self, request: &PreflightRequest) -> Result<PreflightVerdict> {
+        if let Some(shared) = &self.shared {
+            let verdict = shared.preflight(request).await?;
+            if verdict.refusal().is_some() {
+                return Ok(verdict);
+            }
+            if self.isolation.target().is_isolated() {
+                return Ok(self
+                    .isolation
+                    .evaluate_preflight(request, Ok(self.live_geometry())));
+            }
+            return Ok(verdict);
+        }
+        if !self.isolation.target().is_isolated() {
+            if matches!(request.action, DesktopAction::Hover { .. }) {
+                return Ok(PreflightVerdict::Proceed);
+            }
+            let refusal = crate::PreflightRefusal::new(
+                crate::platform_linux::preflight::PROVIDER_UNAVAILABLE,
+                format!(
+                    "{} (headless adapter has no running virtual display or shared native \
+                     X11 backend)",
+                    crate::PreflightRefusal::recovery_for(
+                        crate::platform_linux::preflight::PROVIDER_UNAVAILABLE
+                    )
+                ),
+            );
+            if !crate::platform_linux::preflight::native_preflight_enforced() {
+                tracing::warn!(
+                    code = %refusal.code,
+                    recovery = %refusal.recovery,
+                    "headless native preflight refusal observed in diagnostics-only mode"
+                );
+                return Ok(PreflightVerdict::Proceed);
+            }
+            return Ok(PreflightVerdict::Refused(refusal));
+        }
+        let live = self.live_geometry();
+        Ok(self.isolation.evaluate_preflight(request, Ok(live)))
+    }
+
+    fn input_ready(&self) -> bool {
+        match &self.shared {
+            Some(shared) => shared.input_ready(),
+            None => true,
+        }
+    }
+
+    async fn cleanup_input(&self, binding: Option<&ObservationBinding>) -> Result<CleanupState> {
+        // A private Xvfb pointer/keys have no readable state to confirm a
+        // release against; only a bare (non-isolated) adapter reports that no
+        // cleanup is needed.
+        if self.isolation.target().is_isolated() {
+            return Ok(CleanupState::Unknown);
+        }
+        match &self.shared {
+            Some(shared) => shared.cleanup_input(binding).await,
+            None => Ok(CleanupState::NotNeeded),
         }
     }
 
     async fn display_geometry(&self) -> Result<crate::display::DisplayGeometry> {
-        // A virtual framebuffer is not this process's own display, and its
-        // size is not exposed here. Reporting the host's monitors would be a
-        // confident lie; unknown keeps pixel→point conversion refused.
+        // The virtual framebuffer's geometry is reported by the shared native
+        // X11 backend, with fixed Xvfb bounds. Without it, report unknown
+        // rather than the host's own monitors: a confident wrong geometry
+        // would move every pixel→point conversion onto the host display.
+        if let Some(shared) = &self.shared {
+            if let Some(geometry) = shared.native_display_geometry() {
+                if !geometry.is_empty() {
+                    return Ok(geometry);
+                }
+            }
+        }
         Ok(crate::display::DisplayGeometry::default())
     }
 
-    async fn read_ui_tree(&self, _app: Option<&str>) -> Result<Vec<UiElement>> {
-        // Accessibility tree is not available in headless mode.
-        Ok(Vec::new())
+    async fn read_ui_tree(&self, app: Option<&str>) -> Result<Vec<UiElement>> {
+        let Some(shared) = &self.shared else {
+            return Ok(Vec::new());
+        };
+        match shared.read_ui_tree(app).await {
+            Ok(tree) => Ok(tree),
+            Err(error) => Err(self.wrap_unavailable("accessibility tree", error)),
+        }
+    }
+
+    async fn hit_test(
+        &self,
+        point: crate::Point,
+        target: Option<&crate::element_index::ActionTarget>,
+    ) -> crate::HitTestResult {
+        match &self.shared {
+            Some(shared) => shared.hit_test(point, target).await,
+            None => crate::HitTestResult::Unknown,
+        }
+    }
+
+    async fn active_app(&self) -> Option<String> {
+        match &self.shared {
+            Some(shared) => shared.active_app().await,
+            None => None,
+        }
+    }
+
+    async fn application_at(&self, point: crate::Point) -> Option<String> {
+        match &self.shared {
+            Some(shared) => shared.application_at(point).await,
+            None => None,
+        }
+    }
+
+    async fn window_app(&self, title_pattern: &str) -> Option<String> {
+        match &self.shared {
+            Some(shared) => shared.window_app(title_pattern).await,
+            None => None,
+        }
+    }
+
+    async fn perform_ax_action(
+        &self,
+        target: &crate::element_index::ActionTarget,
+        action: crate::AxAction,
+    ) -> Result<ActionResult> {
+        match &self.shared {
+            Some(shared) => shared.perform_ax_action(target, action).await,
+            None => Err(ComputerError::UnsupportedPlatform(
+                "headless accessibility actions need a running virtual display".to_string(),
+            )),
+        }
     }
 
     async fn execute(&self, action: DesktopAction) -> Result<ActionResult> {
+        if self.isolation.target().is_isolated() && action.needs_input_lock() {
+            self.isolation.clear();
+        }
         match action {
             DesktopAction::Screenshot { region } => {
                 let ss = self.screenshot(region).await?;
                 Ok(ActionResult::success("screenshot captured")
                     .with_data(serde_json::to_value(&ss).unwrap_or_default()))
             }
-            DesktopAction::Click { target, button } => {
-                let display = self.display().ok_or_else(|| ComputerError::NoDisplay)?;
-                let (x, y) = match target {
-                    ClickTarget::Coordinate(p) => (p.x, p.y),
-                    _ => {
-                        return Err(ComputerError::Other(
-                            "Headless adapter only supports coordinate clicks".to_string(),
-                        ))
-                    }
-                };
-                let btn = match button {
-                    MouseButton::Left => "1",
-                    MouseButton::Middle => "2",
-                    MouseButton::Right => "3",
-                };
-                let output = tokio::process::Command::new("xdotool")
-                    .env("DISPLAY", display)
-                    .args(["mousemove", &x.to_string(), &y.to_string()])
-                    .output()
-                    .await
-                    .map_err(|e| ComputerError::ToolFailed(format!("xdotool: {}", e)))?;
-                if !output.status.success() {
-                    return Err(ComputerError::ToolFailed(
-                        String::from_utf8_lossy(&output.stderr).to_string(),
-                    ));
-                }
-                let output = tokio::process::Command::new("xdotool")
-                    .env("DISPLAY", display)
-                    .args(["click", btn])
-                    .output()
-                    .await
-                    .map_err(|e| ComputerError::ToolFailed(format!("xdotool: {}", e)))?;
-                if !output.status.success() {
-                    return Err(ComputerError::ToolFailed(
-                        String::from_utf8_lossy(&output.stderr).to_string(),
-                    ));
-                }
-                Ok(ActionResult::success(format!("Clicked at {}, {}", x, y)))
-            }
-            DesktopAction::Type { text, .. } => {
-                let display = self.display().ok_or_else(|| ComputerError::NoDisplay)?;
-                let output = tokio::process::Command::new("xdotool")
-                    .env("DISPLAY", display)
-                    .args(["type", &text])
-                    .output()
-                    .await
-                    .map_err(|e| ComputerError::ToolFailed(format!("xdotool: {}", e)))?;
-                if !output.status.success() {
-                    return Err(ComputerError::ToolFailed(
-                        String::from_utf8_lossy(&output.stderr).to_string(),
-                    ));
-                }
-                Ok(ActionResult::success(format!("Typed: {}", text)))
-            }
-            DesktopAction::KeyPress { keys } => {
-                let display = self.display().ok_or_else(|| ComputerError::NoDisplay)?;
-                let key_str = keys
-                    .iter()
-                    .map(|k| crate::evdev_key_name(k))
-                    .collect::<Vec<_>>()
-                    .join("+");
-                let output = tokio::process::Command::new("xdotool")
-                    .env("DISPLAY", display)
-                    .args(["key", &key_str])
-                    .output()
-                    .await
-                    .map_err(|e| ComputerError::ToolFailed(format!("xdotool: {}", e)))?;
-                if !output.status.success() {
-                    return Err(ComputerError::ToolFailed(
-                        String::from_utf8_lossy(&output.stderr).to_string(),
-                    ));
-                }
-                Ok(ActionResult::success(format!("Pressed: {}", key_str)))
-            }
-            DesktopAction::ClipboardGet | DesktopAction::ClipboardSet { .. } => {
-                // Clipboard requires a real X11/Wayland connection
-                Err(ComputerError::NoDisplay)
+            DesktopAction::Click { .. }
+            | DesktopAction::DoubleClick { .. }
+            | DesktopAction::Scroll { .. }
+            | DesktopAction::Drag { .. }
+            | DesktopAction::Hover { .. }
+            | DesktopAction::PointerMove { .. }
+            | DesktopAction::Type { .. }
+            | DesktopAction::KeyPress { .. }
+            | DesktopAction::ClipboardGet
+            | DesktopAction::ClipboardSet { .. } => self.delegate_x11(action).await,
+            DesktopAction::ReadUiTree { app } => {
+                let tree = self.read_ui_tree(app.as_deref()).await?;
+                Ok(ActionResult::success(serde_json::to_string(&tree).unwrap_or_default()))
             }
             DesktopAction::LaunchApp { name, args, wait_for_ready } => {
                 let mut cmd = tokio::process::Command::new(&name);
@@ -491,156 +656,6 @@ impl ComputerAdapter for HeadlessComputerAdapter {
                 }
                 Ok(ActionResult::success(format!("Launched {}", name)))
             }
-            // A pointer move with nothing pressed. xdotool's `mousemove` is
-            // the same primitive a click starts with, minus the button.
-            DesktopAction::Hover { target } => {
-                let display = self.display().ok_or_else(|| ComputerError::NoDisplay)?;
-                let (x, y) = match target {
-                    ClickTarget::Coordinate(p) => (p.x, p.y),
-                    _ => {
-                        return Err(ComputerError::Other(
-                            "Headless adapter only supports coordinate hovers".to_string(),
-                        ))
-                    }
-                };
-                self.move_pointer(display, x, y).await?;
-                Ok(ActionResult::success(
-                    "the pointer is now over the target; the next capture shows whether the \
-                     control reacted",
-                )
-                .with_data(serde_json::json!({ "pointer": { "x": x, "y": y } })))
-            }
-            DesktopAction::PointerMove { to } => {
-                let display = self.display().ok_or_else(|| ComputerError::NoDisplay)?;
-                self.move_pointer(display, to.x, to.y).await?;
-                Ok(ActionResult::success(format!(
-                    "the pointer moved to ({}, {}); nothing was pressed",
-                    to.x, to.y
-                )))
-            }
-            DesktopAction::Scroll { target, direction, amount } => {
-                let display = self.display().ok_or_else(|| ComputerError::NoDisplay)?;
-                let (x, y) = match target {
-                    ClickTarget::Coordinate(p) => (p.x, p.y),
-                    _ => {
-                        return Err(ComputerError::Other(
-                            "Headless adapter only supports coordinate scrolls".to_string(),
-                        ))
-                    }
-                };
-                let dir = match direction {
-                    ScrollDirection::Up => "4",
-                    ScrollDirection::Down => "5",
-                    ScrollDirection::Left => "6",
-                    ScrollDirection::Right => "7",
-                };
-                let output = tokio::process::Command::new("xdotool")
-                    .env("DISPLAY", display)
-                    .args(["mousemove", &x.to_string(), &y.to_string()])
-                    .output()
-                    .await
-                    .map_err(|e| ComputerError::ToolFailed(format!("xdotool: {}", e)))?;
-                if !output.status.success() {
-                    return Err(ComputerError::ToolFailed(
-                        String::from_utf8_lossy(&output.stderr).to_string(),
-                    ));
-                }
-                for _ in 0..amount {
-                    let output = tokio::process::Command::new("xdotool")
-                        .env("DISPLAY", display)
-                        .args(["click", dir])
-                        .output()
-                        .await
-                        .map_err(|e| ComputerError::ToolFailed(format!("xdotool: {}", e)))?;
-                    if !output.status.success() {
-                        return Err(ComputerError::ToolFailed(
-                            String::from_utf8_lossy(&output.stderr).to_string(),
-                        ));
-                    }
-                }
-                Ok(ActionResult::success(format!(
-                    "Scrolled {:?} {} times at {}, {}",
-                    direction, amount, x, y
-                )))
-            }
-            DesktopAction::Drag { from, to } => {
-                let display = self.display().ok_or_else(|| ComputerError::NoDisplay)?;
-                let (x1, y1) = match from {
-                    ClickTarget::Coordinate(p) => (p.x, p.y),
-                    _ => {
-                        return Err(ComputerError::Other(
-                            "Headless adapter only supports coordinate drags".to_string(),
-                        ))
-                    }
-                };
-                let (x2, y2) = match to {
-                    ClickTarget::Coordinate(p) => (p.x, p.y),
-                    _ => {
-                        return Err(ComputerError::Other(
-                            "Headless adapter only supports coordinate drags".to_string(),
-                        ))
-                    }
-                };
-                let output = tokio::process::Command::new("xdotool")
-                    .env("DISPLAY", display)
-                    .args(["mousemove", &x1.to_string(), &y1.to_string()])
-                    .output()
-                    .await
-                    .map_err(|e| ComputerError::ToolFailed(format!("xdotool: {}", e)))?;
-                if !output.status.success() {
-                    return Err(ComputerError::ToolFailed(
-                        String::from_utf8_lossy(&output.stderr).to_string(),
-                    ));
-                }
-                let output = tokio::process::Command::new("xdotool")
-                    .env("DISPLAY", display)
-                    .args(["mousedown", "1"])
-                    .output()
-                    .await
-                    .map_err(|e| ComputerError::ToolFailed(format!("xdotool: {}", e)))?;
-                if !output.status.success() {
-                    return Err(ComputerError::ToolFailed(
-                        String::from_utf8_lossy(&output.stderr).to_string(),
-                    ));
-                }
-                // Release Guard: after mousedown succeeds, always attempt the
-                // mouseup even if the move fails, or button 1 stays held for
-                // every later action.
-                let move_result = tokio::process::Command::new("xdotool")
-                    .env("DISPLAY", display)
-                    .args(["mousemove", &x2.to_string(), &y2.to_string()])
-                    .output()
-                    .await;
-                let move_ok = matches!(&move_result, Ok(out) if out.status.success());
-                let up_result = tokio::process::Command::new("xdotool")
-                    .env("DISPLAY", display)
-                    .args(["mouseup", "1"])
-                    .output()
-                    .await;
-                let up_ok = matches!(&up_result, Ok(out) if out.status.success());
-                if !move_ok || !up_ok {
-                    let detail = match (&move_result, &up_result) {
-                        (Err(e), _) | (_, Err(e)) => format!("xdotool: {e}"),
-                        (Ok(m), Ok(u)) => format!(
-                            "move: {}, up: {}",
-                            String::from_utf8_lossy(&m.stderr),
-                            String::from_utf8_lossy(&u.stderr)
-                        ),
-                    };
-                    return Err(ComputerError::ToolFailed(format!(
-                        "drag failed ({detail}){}",
-                        if up_ok {
-                            ""
-                        } else {
-                            "; mouse button release failed — it may still be held"
-                        }
-                    )));
-                }
-                Ok(ActionResult::success(format!("Dragged from {},{} to {},{}", x1, y1, x2, y2)))
-            }
-            DesktopAction::ActivateWindow { .. } => Err(ComputerError::Other(
-                "Window activation not available in headless mode".to_string(),
-            )),
             DesktopAction::Wait { milliseconds } => {
                 tokio::time::sleep(Duration::from_millis(milliseconds)).await;
                 Ok(ActionResult::success(format!("Waited {}ms", milliseconds)))
@@ -692,20 +707,14 @@ impl ComputerAdapter for HeadlessComputerAdapter {
                 .map_err(|e| ComputerError::Other(format!("Priority change failed: {}", e)))??;
                 Ok(ActionResult::success(format!("Priority set for PID {}", updated_pid)))
             }
-            // ── Window management ──────────────────────────────────────────
             DesktopAction::ListWindows
             | DesktopAction::GetWindowGeometry { .. }
             | DesktopAction::MoveWindow { .. }
             | DesktopAction::ResizeWindow { .. }
             | DesktopAction::MinimizeWindow { .. }
-            | DesktopAction::MaximizeWindow { .. } => Err(ComputerError::Other(
-                "Window management not available in headless mode".to_string(),
-            )),
-            DesktopAction::ReadUiTree { app } => {
-                let tree = self.read_ui_tree(app.as_deref()).await?;
-                Ok(ActionResult::success(serde_json::to_string(&tree).unwrap_or_default()))
-            }
-            _ => Err(ComputerError::Other("Action not available in headless mode".to_string())),
+            | DesktopAction::MaximizeWindow { .. }
+            | DesktopAction::ActivateWindow { .. }
+            | DesktopAction::CloseWindow { .. } => self.delegate_x11(action).await,
         }
     }
 
@@ -717,11 +726,10 @@ impl ComputerAdapter for HeadlessComputerAdapter {
 #[async_trait::async_trait]
 impl crate::wait::WaitHost for HeadlessComputerAdapter {
     async fn window_title_matches(&self, pattern: &str) -> bool {
-        let output = tokio::process::Command::new("xdotool")
-            .args(["search", "--name", pattern])
-            .output()
-            .await;
-        matches!(output, Ok(out) if out.status.success())
+        if let Some(shared) = &self.shared {
+            return crate::platform_common::WaitHost::window_title_matches(shared, pattern).await;
+        }
+        false
     }
 
     async fn process_running(&self, name: &str) -> bool {
@@ -736,10 +744,318 @@ impl crate::wait::WaitHost for HeadlessComputerAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Arc, Mutex};
+
+    struct FakeDisplay {
+        display: String,
+        width: u32,
+        height: u32,
+        geometry: Arc<Mutex<Option<(u32, u32)>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl VirtualDisplay for FakeDisplay {
+        fn display(&self) -> &str {
+            &self.display
+        }
+
+        async fn capture(&self, region: Option<Rect>) -> Result<Screenshot> {
+            let (width, height) = region
+                .map(|r| (r.width, r.height))
+                .unwrap_or((self.width, self.height));
+            Ok(Screenshot::new(String::new(), width, height))
+        }
+
+        fn geometry(&self) -> Option<(u32, u32)> {
+            *self.geometry.lock().unwrap()
+        }
+
+        async fn shutdown(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    fn xvfb_adapter(
+        width: u32,
+        height: u32,
+        geometry: Option<(u32, u32)>,
+    ) -> (HeadlessComputerAdapter, Arc<Mutex<Option<(u32, u32)>>>) {
+        let geometry = Arc::new(Mutex::new(geometry));
+        let display = FakeDisplay {
+            display: ":99".to_string(),
+            width,
+            height,
+            geometry: geometry.clone(),
+        };
+        let adapter = HeadlessComputerAdapter {
+            virtual_display: Some(Box::new(display)),
+            isolation: IsolationObservation::new(IsolationTarget::HeadlessXvfb, ":99"),
+            shared: None,
+            unavailable_reason: None,
+        };
+        (adapter, geometry)
+    }
+
+    fn hover_request(binding: Option<ObservationBinding>) -> PreflightRequest {
+        PreflightRequest {
+            action: DesktopAction::Hover {
+                target: ClickTarget::Coordinate(crate::Point::new(5, 5)),
+            },
+            target: None,
+            binding,
+            expected_epoch: 0,
+            current_epoch: None,
+            delivery: crate::DeliveryMode::Foreground,
+            rung: None,
+            session_id: None,
+            sensitive: false,
+        }
+    }
 
     #[test]
     fn test_headless_adapter_without_display() {
         let adapter = HeadlessComputerAdapter::new();
         assert!(adapter.display().is_none());
+        assert!(adapter.unavailable_reason.is_some());
+    }
+
+    #[tokio::test]
+    async fn headless_without_display_reports_no_display_and_unknown_geometry() {
+        let adapter = HeadlessComputerAdapter::new();
+        assert!(matches!(adapter.screenshot(None).await, Err(ComputerError::NoDisplay)));
+        assert!(matches!(
+            adapter
+                .execute(DesktopAction::Click {
+                    target: ClickTarget::Coordinate(crate::Point::new(1, 2)),
+                    button: crate::MouseButton::Left,
+                })
+                .await,
+            Err(ComputerError::NoDisplay)
+        ));
+        assert!(adapter.display_geometry().await.unwrap().is_empty());
+        assert!(adapter.observation_binding().is_none());
+        assert!(adapter.input_ready());
+        assert!(
+            adapter
+                .execute(DesktopAction::Wait { milliseconds: 1 })
+                .await
+                .unwrap()
+                .success
+        );
+    }
+
+    #[tokio::test]
+    async fn headless_without_display_delegates_window_actions_and_refuses_preflight() {
+        let adapter = HeadlessComputerAdapter::new();
+        for action in [
+            DesktopAction::ListWindows,
+            DesktopAction::GetWindowGeometry {
+                title_pattern: "Firefox".to_string(),
+            },
+            DesktopAction::ActivateWindow {
+                title_pattern: "Firefox".to_string(),
+            },
+            DesktopAction::CloseWindow {
+                title_pattern: "Firefox".to_string(),
+            },
+            DesktopAction::MoveWindow {
+                title_pattern: "Firefox".to_string(),
+                x: 10,
+                y: 20,
+            },
+            DesktopAction::ResizeWindow {
+                title_pattern: "Firefox".to_string(),
+                width: 640,
+                height: 480,
+            },
+            DesktopAction::MinimizeWindow {
+                title_pattern: "Firefox".to_string(),
+            },
+            DesktopAction::MaximizeWindow {
+                title_pattern: "Firefox".to_string(),
+            },
+        ] {
+            assert!(
+                matches!(adapter.execute(action).await, Err(ComputerError::NoDisplay)),
+                "headless window action must delegate to the shared X11 adapter"
+            );
+        }
+        let request = crate::PreflightRequest::new(DesktopAction::ListWindows, 0);
+        let verdict = adapter.preflight(&request).await.unwrap();
+        if crate::platform_linux::preflight::native_preflight_enforced() {
+            let refusal = verdict.refusal().expect("no display must refuse preflight");
+            assert_eq!(refusal.code, crate::platform_linux::preflight::PROVIDER_UNAVAILABLE);
+            assert!(refusal.recovery.contains("virtual display"));
+        } else {
+            assert!(verdict.is_proceed());
+        }
+        assert!(adapter.window_app("Firefox").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn headless_shared_unavailable_x11_reports_clear_diagnostic() {
+        struct FakeVirtualDisplay;
+        #[async_trait::async_trait]
+        impl VirtualDisplay for FakeVirtualDisplay {
+            fn display(&self) -> &str {
+                ":250"
+            }
+            async fn capture(&self, _region: Option<Rect>) -> Result<Screenshot> {
+                Err(ComputerError::NoDisplay)
+            }
+            async fn shutdown(&mut self) -> Result<()> {
+                Ok(())
+            }
+        }
+        let shared = X11ComputerAdapter::with_native(
+            Arc::new(HeadlessPlatformBackend),
+            LinuxNativeBackend::unavailable("fake X11 unavailable"),
+            SharedObservationTracker::default(),
+        );
+        let adapter = HeadlessComputerAdapter::with_shared(Box::new(FakeVirtualDisplay), shared);
+        assert_eq!(adapter.display(), Some(":250"));
+        let error = adapter
+            .screenshot(None)
+            .await
+            .expect_err("unavailable screenshot must fail");
+        let text = error.to_string();
+        assert!(
+            text.contains("headless screenshot unavailable")
+                && text.contains("fake X11 unavailable"),
+            "unexpected diagnostic: {text}"
+        );
+        assert!(adapter.display_geometry().await.unwrap().is_empty());
+        assert!(adapter.observation_binding().is_none());
+        let click = adapter
+            .execute(DesktopAction::Click {
+                target: ClickTarget::Coordinate(crate::Point::new(10, 20)),
+                button: crate::MouseButton::Left,
+            })
+            .await
+            .expect("unavailable headless input must fail closed as a structured refusal");
+        assert!(!click.success);
+        let click_data = click.data.expect("input refusal data");
+        assert_eq!(click_data["refusal_code"], "provider_unavailable");
+        assert_eq!(click_data["backend"], "x11_native");
+        let click_evidence = click.evidence.expect("input refusal evidence");
+        assert_eq!(click_evidence.effect, crate::ActionEffect::Refused);
+        assert_eq!(click_evidence.delivery, crate::DeliveryDisposition::NotDelivered);
+        assert_eq!(click_evidence.retry, crate::RetryDisposition::Safe);
+        let activate = adapter
+            .execute(DesktopAction::ActivateWindow {
+                title_pattern: "Firefox".to_string(),
+            })
+            .await
+            .expect("unavailable headless window mutation must fail closed with a refusal");
+        assert!(!activate.success);
+        assert_eq!(
+            activate.data.expect("window refusal data")["refusal_code"],
+            "provider_unavailable"
+        );
+        let tree_error = adapter
+            .read_ui_tree(Some("Firefox"))
+            .await
+            .expect_err("unavailable shared backend must refuse native AT-SPI");
+        let tree_text = tree_error.to_string();
+        assert!(
+            tree_text.contains("headless accessibility tree unavailable")
+                && tree_text.contains("fake X11 unavailable"),
+            "unexpected tree diagnostic: {tree_text}"
+        );
+        let request = crate::PreflightRequest::new(DesktopAction::ListWindows, 0);
+        let verdict = adapter.preflight(&request).await.unwrap();
+        if crate::platform_linux::preflight::native_preflight_enforced() {
+            let refusal = verdict
+                .refusal()
+                .expect("unavailable shared backend must refuse");
+            assert_eq!(refusal.code, crate::platform_linux::preflight::PROVIDER_UNAVAILABLE);
+        } else {
+            assert!(verdict.is_proceed());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_bare_headless_adapter_is_local_and_unrestricted() {
+        let adapter = HeadlessComputerAdapter::new();
+        assert_eq!(adapter.isolation_target(), IsolationTarget::Local);
+        assert!(adapter.observation_binding().is_none());
+        assert_eq!(
+            adapter.preflight(&hover_request(None)).await.unwrap(),
+            PreflightVerdict::Proceed
+        );
+        assert_eq!(adapter.cleanup_input(None).await.unwrap(), CleanupState::NotNeeded);
+    }
+
+    #[tokio::test]
+    async fn an_xvfb_adapter_requires_a_full_capture_and_matching_geometry() {
+        let (adapter, geometry) = xvfb_adapter(1280, 800, Some((1280, 800)));
+        assert_eq!(adapter.isolation_target(), IsolationTarget::HeadlessXvfb);
+        assert!(adapter.observation_binding().is_none());
+
+        let refused = adapter.preflight(&hover_request(None)).await.unwrap();
+        assert_eq!(refused.refusal().expect("refusal").code, "isolated_observation_required");
+
+        adapter.screenshot(None).await.unwrap();
+        let binding = adapter.observation_binding().expect("binding");
+        assert_eq!(binding.backend.as_deref(), Some("headless_xvfb"));
+        assert_eq!(binding.display_id.as_deref(), Some(":99"));
+        assert_eq!(binding.display_bounds, Some(Rect::new(0, 0, 1280, 800)));
+        assert_eq!(binding.display_scale, 1.0);
+        assert!(binding.coordinate_space_known);
+        assert_eq!(
+            adapter
+                .preflight(&hover_request(Some(binding.clone())))
+                .await
+                .unwrap(),
+            PreflightVerdict::Proceed
+        );
+        assert_eq!(adapter.cleanup_input(None).await.unwrap(), CleanupState::Unknown);
+
+        // Live framebuffer geometry changed: the old binding is refused.
+        *geometry.lock().unwrap() = Some((1024, 768));
+        let refused = adapter
+            .preflight(&hover_request(Some(binding)))
+            .await
+            .unwrap();
+        assert_eq!(refused.refusal().expect("refusal").code, "isolated_display_changed");
+    }
+
+    #[tokio::test]
+    async fn an_xvfb_adapter_with_unknown_geometry_refuses_preflight() {
+        let (adapter, _geometry) = xvfb_adapter(1280, 800, None);
+        adapter.screenshot(None).await.unwrap();
+        let binding = adapter.observation_binding().expect("binding");
+        let refused = adapter
+            .preflight(&hover_request(Some(binding)))
+            .await
+            .unwrap();
+        assert_eq!(refused.refusal().expect("refusal").code, "isolated_display_unknown");
+    }
+
+    #[tokio::test]
+    async fn xvfb_subregion_capture_and_effectful_action_clear_the_observation() {
+        let (adapter, _geometry) = xvfb_adapter(1280, 800, Some((1280, 800)));
+
+        adapter
+            .screenshot(Some(Rect::new(0, 0, 10, 10)))
+            .await
+            .unwrap();
+        assert!(
+            adapter.observation_binding().is_none(),
+            "a sub-region capture is not a full-display observation"
+        );
+
+        adapter.screenshot(None).await.unwrap();
+        assert!(adapter.observation_binding().is_some());
+        // An effectful action clears the observation before dispatch, even
+        // when the action itself then fails.
+        let result = adapter
+            .execute(DesktopAction::Click {
+                target: ClickTarget::ElementId("unsupported".into()),
+                button: MouseButton::Left,
+            })
+            .await;
+        assert!(result.is_err());
+        assert!(adapter.observation_binding().is_none());
     }
 }

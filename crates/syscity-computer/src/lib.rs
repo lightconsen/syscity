@@ -6,15 +6,20 @@
 
 use std::time::Duration;
 
+pub use assessor::*;
+pub use authority::*;
 pub use budget::StepBudget;
 pub use display::{CoordinateSpace, DisplayGeometry, DisplayInfo};
 pub use element_index::{ActionTarget, ResolveError, ResolvedElement, SnapshotCache, UiSnapshot};
 pub use headless::{HeadlessComputerAdapter, VirtualDisplay};
+pub use isolation::{IsolationObservation, IsolationTarget};
 pub use keys::{canonical_key, evdev_key_name};
 pub use ocr::{OcrText, ReadBackOcr};
 pub use page::{PageAction, PageActor, PageTarget};
 pub use perception::{PerceptionConfig, PerceptionHub};
 pub use platform_common::{has_display_server, has_wayland, has_x11};
+pub use platform_linux::preflight::{ObservationTracker, PreflightFacts, TrackerSnapshot};
+pub use platform_linux::x11_input::CleanupReport;
 pub use remote_control::{RemoteControlAdapter, RemoteControlConfig, RemoteProtocol};
 pub use rollback::{RollbackManager, Snapshot};
 pub use screen_recorder::{
@@ -23,12 +28,16 @@ pub use screen_recorder::{
 };
 pub use system::SystemMonitor;
 pub use types::*;
-pub use use_loop::{ComputerUseLoop, LoopConfig, LoopDecision, LoopResult, LoopState, StepRecord};
+pub use use_loop::{
+    ComputerUseLoop, LoopConfig, LoopDecision, LoopResult, LoopState, ResumePosture, StepRecord,
+};
 pub use verification::{VerificationConfig, VerificationCriteria, VerificationEngine};
 
 pub mod app_scope;
 pub mod approval;
+pub mod assessor;
 pub mod atspi;
+pub mod authority;
 pub mod backend;
 pub mod budget;
 pub mod control;
@@ -41,6 +50,7 @@ pub mod failure;
 pub mod handoff;
 pub mod headless;
 pub mod image_budget;
+pub mod isolation;
 pub mod keys;
 pub mod navigation_guard;
 pub mod ocr;
@@ -48,14 +58,12 @@ pub mod page;
 pub mod paths;
 pub mod perception;
 pub mod platform_common;
-#[cfg(target_os = "linux")]
 pub mod platform_linux;
 #[cfg(target_os = "macos")]
 pub mod platform_macos;
 pub mod platform_screen;
 pub mod platform_sets;
 pub mod platform_tools;
-#[cfg(target_os = "windows")]
 pub mod platform_windows;
 pub mod recording;
 pub mod reflection;
@@ -101,6 +109,12 @@ pub enum ComputerError {
     BlankScreen(String),
     #[error("Accessibility permission not granted")]
     AccessibilityDenied,
+    /// A macOS privacy permission was not granted, with the pane named.
+    #[error("macOS {} permission is not granted", kind.display_name())]
+    PermissionMissing { kind: crate::MacosPermissionKind },
+    /// Screen Recording is not granted, so no pixels can be captured.
+    #[error("Screen Recording permission is not granted")]
+    ScreenRecordingDenied,
     #[error("Background input is not available: {0}")]
     BackgroundInputUnavailable(String),
     #[error("Tool execution failed: {0}")]
@@ -186,6 +200,74 @@ pub trait ComputerAdapter: Send + Sync {
     /// Execute a desktop action.
     async fn execute(&self, action: DesktopAction) -> Result<ActionResult>;
 
+    /// The observation binding for the most recent state this adapter saw.
+    ///
+    /// Defaults to `None`: legacy adapters keep their old behavior and are
+    /// treated as not publishing observation metadata rather than as having
+    /// proven the observed screen is still current.
+    fn observation_binding(&self) -> Option<ObservationBinding> {
+        None
+    }
+
+    /// Which target this adapter drives.
+    ///
+    /// Defaults to [`IsolationTarget::Local`]. Remote SSH, OSWorld VM and
+    /// Xvfb headless adapters report their isolated target so the session
+    /// enforces approval provenance, `allow_apps`, preflight, mutation epoch
+    /// and held-input tracking on every effectful action. This is an
+    /// opt-in placement boundary, not a sandbox.
+    fn isolation_target(&self) -> IsolationTarget {
+        IsolationTarget::Local
+    }
+
+    /// Validate, without side effects, that an action may be dispatched.
+    ///
+    /// Runs immediately before native dispatch. A refusal must happen without
+    /// delivering any input. Defaults to `Proceed` so existing adapters stay
+    /// compatible; platform adapters override this to check window identity,
+    /// focus, geometry, display changes and occlusion against the binding.
+    async fn preflight(&self, _request: &PreflightRequest) -> Result<PreflightVerdict> {
+        Ok(PreflightVerdict::Proceed)
+    }
+
+    /// Whether this adapter currently permits input delivery.
+    ///
+    /// False while held keys/buttons may still be pressed from an earlier
+    /// interrupted gesture. Defaults to true for legacy adapters.
+    fn input_ready(&self) -> bool {
+        true
+    }
+
+    /// Release held input left behind by a cancelled or failed action.
+    ///
+    /// The default reports `NotNeeded`. An adapter that overrides it must
+    /// release only input its originating owner/backend pressed, and report
+    /// `Failed`/`Unknown` (never fake `Completed`) when it cannot confirm.
+    async fn cleanup_input(&self, _binding: Option<&ObservationBinding>) -> Result<CleanupState> {
+        Ok(CleanupState::NotNeeded)
+    }
+
+    /// Current mutation epoch of the adapter's observation tracker.
+    ///
+    /// Preflight requests carry this as `expected_epoch`: a dispatch that may
+    /// have changed the desktop increments the epoch, so an action planned
+    /// before it is refused as stale. Adapters without a tracker return 0.
+    fn mutation_epoch(&self) -> u64 {
+        0
+    }
+
+    /// Whether the session should consult [`preflight`](Self::preflight)
+    /// before dispatching input.
+    ///
+    /// True by default so native desktop adapters gate input. Remote adapters
+    /// that drive another machine have no native observation model unless a
+    /// remote helper supplies [`ObservationBinding`]s; they override this to
+    /// false and report `provider_unavailable` from `preflight`, keeping the
+    /// remote command path rather than consulting a local desktop's geometry.
+    fn native_preflight_supported(&self) -> bool {
+        true
+    }
+
     /// Wait until a condition becomes true or timeout expires.
     async fn wait_for(&self, condition: WaitCondition, timeout: Duration) -> Result<bool>;
 
@@ -268,6 +350,53 @@ pub trait ComputerAdapter: Send + Sync {
         None
     }
 
+    /// The application that owns the top-level window matching `title_pattern`.
+    ///
+    /// Used by the per-app allowlist so a window action's title is checked
+    /// against the window's actual owning app from native observation rather
+    /// than being treated as an unresolved claim. `None` means the platform
+    /// could not establish an owning app and the boundary must fail closed.
+    async fn window_app(&self, _title_pattern: &str) -> Option<String> {
+        None
+    }
+
+    /// Whether this adapter supplies process/executable/window identity for
+    /// allowlist checks. When true, missing identity is refused rather than
+    /// silently falling back to a caller-supplied app name.
+    fn supports_app_identity(&self) -> bool {
+        false
+    }
+
+    /// Process/executable/window identity of the foreground app, when the
+    /// platform can establish it. Used by allowlist checks so a claimed app
+    /// name cannot stand in for an unlisted executable or foreign PID.
+    fn active_app_identity(&self) -> Option<crate::app_scope::AppTargetIdentity> {
+        None
+    }
+
+    /// Process/executable/window identity of the receiver at `point`.
+    fn application_identity_at(
+        &self,
+        _point: Point,
+    ) -> Option<crate::app_scope::AppTargetIdentity> {
+        None
+    }
+
+    /// Process/executable/window identity of an element target, when known.
+    fn target_identity(
+        &self,
+        _target: Option<&ActionTarget>,
+    ) -> Option<crate::app_scope::AppTargetIdentity> {
+        None
+    }
+
+    /// Whether the adapter's own accessibility layer marks the target
+    /// password/protected. This is the second, provider-side refusal that
+    /// must hold even when tree heuristics miss the control.
+    fn target_protected(&self, _target: Option<&ActionTarget>) -> bool {
+        false
+    }
+
     /// Whether this adapter can deliver input without taking the foreground.
     ///
     /// Accessibility actions and page actions are not input-layer delivery:
@@ -297,6 +426,12 @@ pub trait ComputerAdapter: Send + Sync {
             "{} has no way to deliver input to an app that is not in front",
             std::env::consts::OS
         )))
+    }
+
+    /// Whether [`preflight`](Self::preflight) already performs the point
+    /// hit-test for a pixel rung, so the session need not query it twice.
+    fn preflight_handles_occlusion(&self) -> bool {
+        false
     }
 
     /// Geometry of the displays this adapter drives, in screen points.
@@ -391,6 +526,19 @@ pub trait ComputerAdapter: Send + Sync {
     /// than guessing wrong.
     fn target_os(&self) -> Option<&'static str> {
         None
+    }
+
+    /// Held-input cleanup state, for checkpointing and recovery.
+    ///
+    /// Platforms that track held input override this; the default follows
+    /// the readiness flag so a checkpoint never claims input is clean while
+    /// the adapter says it cannot accept more.
+    fn cleanup_state(&self) -> CleanupState {
+        if self.input_ready() {
+            CleanupState::NotNeeded
+        } else {
+            CleanupState::Unknown
+        }
     }
 }
 

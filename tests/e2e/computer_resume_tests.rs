@@ -76,6 +76,7 @@ impl ComputerAdapter for ClickingDesktop {
             children: Vec::new(),
             children_count: None,
             truncated: false,
+            protected: false,
         }])
     }
 

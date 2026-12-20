@@ -426,7 +426,10 @@ async fn build_provider(opts: &BenchOptions) -> Result<(Arc<dyn Provider>, Strin
 /// would make the number meaningless.
 fn bench_registry(adapter: Arc<dyn ComputerAdapter>) -> ToolRegistry {
     let mut registry = ToolRegistry::new();
-    registry.register(Box::new(ComputerTool::new(Some(adapter.clone()))));
+    registry.register(Box::new(
+        ComputerTool::new(Some(adapter.clone()))
+            .with_desktop_authority(crate::computer::DesktopAuthority::new()),
+    ));
     registry.register(Box::new(ScreenStateTool::new(
         Some(adapter),
         #[cfg(feature = "vision")]

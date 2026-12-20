@@ -26,22 +26,6 @@ impl ScreenshotTool {
         Self
     }
 
-    /// Find the first available screenshot utility.
-    async fn find_capture_tool() -> Option<&'static str> {
-        for cmd in &["grim", "spectacle", "gnome-screenshot"] {
-            if Command::new("which")
-                .arg(cmd)
-                .output()
-                .await
-                .ok()
-                .is_some_and(|o| o.status.success())
-            {
-                return Some(cmd);
-            }
-        }
-        None
-    }
-
     /// `grim`'s argv. `-g` takes `x,y WxH` — the origin and size with a space.
     ///
     /// Takes the raw tool arguments so a test runs the same parse-then-build
@@ -91,14 +75,27 @@ impl Tool for ScreenshotTool {
         args: Value,
         _context: &ToolContext,
     ) -> crate::Result<ToolExecutionResult> {
-        let tool = match Self::find_capture_tool().await {
-            Some(t) => t,
-            None => {
-                return Ok(ToolExecutionResult::error(
-                    "No screenshot tool found. Install grim, spectacle, or gnome-screenshot."
-                        .to_string(),
-                ));
-            }
+        // The capability probe checks the session and (for grim) the
+        // compositor protocol, not only `which`: an installed binary that the
+        // compositor will not serve must fail with the reason, not spawn.
+        let caps = crate::platform_linux::wayland::probe();
+        let diagnostics = caps.diagnostics();
+        let tool = if caps.screenshot.available {
+            caps.screenshot.backend.as_deref().unwrap_or("grim")
+        } else {
+            let reason = caps
+                .screenshot
+                .reason
+                .clone()
+                .unwrap_or_else(|| "Wayland screenshot capability unavailable".to_string());
+            let message = format!("Wayland screenshot unavailable: {reason}. {diagnostics}");
+            return Ok(ToolExecutionResult::error(message).with_data(serde_json::json!({
+                "backend": "wayland_cli",
+                "capability_available": false,
+                "reason": reason,
+                "diagnostics": diagnostics,
+                "capabilities": caps,
+            })));
         };
 
         let screenshot_dir = _context.workspace_root().join("files");
@@ -126,7 +123,11 @@ impl Tool for ScreenshotTool {
                 cmd.arg("-f").arg(&temp_path);
                 cmd.output().await
             }
-            _ => unreachable!(),
+            other => {
+                return Ok(ToolExecutionResult::error(format!(
+                    "Wayland capability probe named unsupported screenshot backend '{other}'"
+                )));
+            }
         };
 
         let output = match timeout(Duration::from_secs(15), async { result }).await {
@@ -184,7 +185,10 @@ impl Tool for ScreenshotTool {
             "image_base64": b64,
             "data_url": data_url,
             "format": format,
-            "size": bytes.len()
+            "size": bytes.len(),
+            "backend": "wayland_cli",
+            "capture_backend": tool,
+            "diagnostics": diagnostics,
         })))
     }
 

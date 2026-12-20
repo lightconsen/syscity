@@ -149,6 +149,7 @@ impl ComputerAdapter for FinderDesktop {
                     children: Vec::new(),
                     children_count: None,
                     truncated: false,
+                    protected: false,
                 },
                 UiElement {
                     id: "field-name".to_string(),
@@ -162,10 +163,12 @@ impl ComputerAdapter for FinderDesktop {
                     children: Vec::new(),
                     children_count: None,
                     truncated: false,
+                    protected: false,
                 },
             ],
             children_count: None,
             truncated: false,
+            protected: false,
         }];
         if duplicate {
             // A second window on the same screen, with its own "New Folder".
@@ -192,9 +195,11 @@ impl ComputerAdapter for FinderDesktop {
                     children: Vec::new(),
                     children_count: None,
                     truncated: false,
+                    protected: false,
                 }],
                 children_count: None,
                 truncated: false,
+                protected: false,
             });
         }
         Ok(roots)
@@ -267,6 +272,7 @@ impl ComputerAdapter for FinderDesktop {
                 path: vec![0, 1],
                 actions: None,
                 enabled: Tri::Known(true),
+                protected: false,
             }),
             app: Some("Finder".to_string()),
             snapshot: None,
@@ -365,7 +371,9 @@ async fn a_recorded_task_replays_with_a_different_name() {
         .await
         .replace(fake.clone());
     state.tools.registry.register_dynamic(Arc::new(
-        ComputerTool::new(Some(fake)).with_recording(state.tools.computer_recording.clone()),
+        ComputerTool::new(Some(fake))
+            .with_recording(state.tools.computer_recording.clone())
+            .with_desktop_authority(state.tools.computer_authority.clone()),
     ));
 
     start_gateway_and_wait_opts(port, gateway, true).await;
@@ -580,7 +588,9 @@ async fn a_recording_captures_a_video_when_the_option_is_on() {
         .await
         .replace(fake.clone());
     state.tools.registry.register_dynamic(Arc::new(
-        ComputerTool::new(Some(fake)).with_recording(state.tools.computer_recording.clone()),
+        ComputerTool::new(Some(fake))
+            .with_recording(state.tools.computer_recording.clone())
+            .with_desktop_authority(state.tools.computer_authority.clone()),
     ));
 
     start_gateway_and_wait(port, gateway).await;
@@ -666,7 +676,9 @@ async fn a_recording_without_video_still_saves_its_workflow() {
         .await
         .replace(fake.clone());
     state.tools.registry.register_dynamic(Arc::new(
-        ComputerTool::new(Some(fake)).with_recording(state.tools.computer_recording.clone()),
+        ComputerTool::new(Some(fake))
+            .with_recording(state.tools.computer_recording.clone())
+            .with_desktop_authority(state.tools.computer_authority.clone()),
     ));
 
     start_gateway_and_wait(port, gateway).await;
@@ -739,7 +751,9 @@ async fn a_replay_whose_targets_became_ambiguous_is_refused_before_it_moves() {
         .await
         .replace(fake.clone());
     state.tools.registry.register_dynamic(Arc::new(
-        ComputerTool::new(Some(fake)).with_recording(state.tools.computer_recording.clone()),
+        ComputerTool::new(Some(fake))
+            .with_recording(state.tools.computer_recording.clone())
+            .with_desktop_authority(state.tools.computer_authority.clone()),
     ));
 
     start_gateway_and_wait(port, gateway).await;
@@ -843,7 +857,9 @@ async fn watching_publishes_frames_and_unwatch_stops_them() {
         .await
         .replace(fake.clone());
     state.tools.registry.register_dynamic(Arc::new(
-        ComputerTool::new(Some(fake)).with_recording(state.tools.computer_recording.clone()),
+        ComputerTool::new(Some(fake))
+            .with_recording(state.tools.computer_recording.clone())
+            .with_desktop_authority(state.tools.computer_authority.clone()),
     ));
 
     start_gateway_and_wait(port, gateway).await;

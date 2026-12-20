@@ -43,8 +43,9 @@ use tracing::{info, warn};
 use crate::element_index::{parse_element_id, ActionTarget, ResolveError, SnapshotCache};
 use crate::screenshot_encoder::maybe_encode_screenshot;
 use crate::{
-    ActionResult, ClickTarget, ComputerAdapter, ComputerError, DesktopAction, MouseButton, Point,
-    Rect, Result, Screenshot, Tri, UiElement, WaitCondition,
+    ActionResult, CleanupState, ClickTarget, ComputerAdapter, ComputerError, DesktopAction,
+    IsolationObservation, IsolationTarget, MouseButton, ObservationBinding, Point,
+    PreflightRequest, PreflightVerdict, Rect, Result, Screenshot, Tri, UiElement, WaitCondition,
 };
 // ── Configuration ──────────────────────────────────────────────────────────
 
@@ -158,6 +159,23 @@ pub struct RemoteControlAdapter {
     /// only thing a caller can aim at is a coordinate — which is what made a
     /// remote run cycle through activate/screenshot/look without ever acting.
     snapshots: SnapshotCache,
+    /// Published observation and live-geometry preflight for the remote host.
+    isolation: IsolationObservation,
+}
+
+/// Stable display identifier for a remote host configuration.
+fn remote_isolation_display_id(config: &RemoteControlConfig) -> String {
+    let mut id = format!("ssh://{}@{}:{}", config.user, config.host, config.port);
+    if let Some(display) = config
+        .display
+        .as_deref()
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
+    {
+        id.push('/');
+        id.push_str(display);
+    }
+    id
 }
 
 impl std::fmt::Debug for RemoteControlAdapter {
@@ -399,11 +417,16 @@ impl RemoteControlAdapter {
         config: RemoteControlConfig,
         paths: std::sync::Arc<dyn crate::paths::WorkspacePaths>,
     ) -> Result<Self> {
+        let isolation = IsolationObservation::new(
+            IsolationTarget::SshRemote,
+            remote_isolation_display_id(&config),
+        );
         let mut adapter = Self {
             config,
             remote_os: RemoteOs::Unknown,
             paths,
             snapshots: SnapshotCache::new(8),
+            isolation,
         };
 
         adapter.detect_os().await?;
@@ -419,11 +442,16 @@ impl RemoteControlAdapter {
         config: RemoteControlConfig,
         paths: std::sync::Arc<dyn crate::paths::WorkspacePaths>,
     ) -> Self {
+        let isolation = IsolationObservation::new(
+            IsolationTarget::SshRemote,
+            remote_isolation_display_id(&config),
+        );
         Self {
             config,
             remote_os: RemoteOs::Linux,
             paths,
             snapshots: SnapshotCache::new(8),
+            isolation,
         }
     }
 
@@ -1079,7 +1107,9 @@ public class SCMouse {{
                         .filter(|s| !s.is_empty())
                         .map(String::from);
                     if let Some(element) = crate::ui_element_from_accessibility_json(&tree) {
-                        return Ok(self.snapshots.store(vec![element], app).await.roots);
+                        let snapshot = self.snapshots.store(vec![element], app).await;
+                        self.isolation.record_tree(Some(snapshot.id));
+                        return Ok(snapshot.roots);
                     }
                 }
             }
@@ -1112,6 +1142,7 @@ public class SCMouse {{
                         children: vec![],
                         children_count: None,
                         truncated: false,
+                        protected: false,
                     });
                 }
             }
@@ -1120,7 +1151,9 @@ public class SCMouse {{
                 // as read — but it is a list of windows, not a list of
                 // controls, and saying so is what keeps it from being read as
                 // "the app has nothing on it".
-                return Ok(self.snapshots.store(elements, None).await.roots);
+                let snapshot = self.snapshots.store(elements, None).await;
+                self.isolation.record_tree(Some(snapshot.id));
+                return Ok(snapshot.roots);
             }
         }
 
@@ -1204,6 +1237,7 @@ Dump-Tree $desktop 0
                                 children: vec![],
                                 children_count: None,
                                 truncated: false,
+                                protected: false,
                             });
                         }
                     }
@@ -1212,7 +1246,9 @@ Dump-Tree $desktop 0
                     // Cached like the Linux read, for the same reason: the ids
                     // are the only thing a caller can aim an element at, and an
                     // id the cache never stored resolves to nothing.
-                    return Ok(self.snapshots.store(elements, None).await.roots);
+                    let snapshot = self.snapshots.store(elements, None).await;
+                    self.isolation.record_tree(Some(snapshot.id));
+                    return Ok(snapshot.roots);
                 }
             }
         }
@@ -1244,15 +1280,63 @@ impl ComputerAdapter for RemoteControlAdapter {
     }
 
     async fn screenshot(&self, region: Option<Rect>) -> Result<Screenshot> {
-        match self.remote_os {
-            RemoteOs::Linux => self.screenshot_linux(region).await,
-            RemoteOs::Macos => self.screenshot_macos(region).await,
-            RemoteOs::Windows => self.screenshot_windows(region).await,
+        let shot = match self.remote_os {
+            RemoteOs::Linux => self.screenshot_linux(region).await?,
+            RemoteOs::Macos => self.screenshot_macos(region).await?,
+            RemoteOs::Windows => self.screenshot_windows(region).await?,
             RemoteOs::Unknown => {
                 // Try Linux tools as fallback
-                self.screenshot_linux(region).await
+                self.screenshot_linux(region).await?
             }
+        };
+        if region.is_some() {
+            // A sub-region does not observe the whole display; it cannot
+            // authorize the next effectful action on its own.
+            self.isolation.clear();
+        } else if shot.width > 0 && shot.height > 0 {
+            self.isolation.record_capture(
+                Rect::new(0, 0, shot.width, shot.height),
+                1.0,
+                true,
+                None,
+            );
+        } else {
+            // An unmeasured capture cannot establish display bounds.
+            self.isolation.clear();
         }
+        Ok(shot)
+    }
+
+    fn observation_binding(&self) -> Option<ObservationBinding> {
+        self.isolation.binding()
+    }
+
+    fn isolation_target(&self) -> IsolationTarget {
+        self.isolation.target()
+    }
+
+    async fn preflight(&self, request: &PreflightRequest) -> Result<PreflightVerdict> {
+        // A request with no usable observation is refused from local state;
+        // don't spend an SSH round trip asking for remote geometry.
+        let unusable = match request.binding.as_ref() {
+            None => true,
+            Some(binding) => !binding.is_known() || binding.observation_seq == 0,
+        };
+        if unusable {
+            return Ok(self
+                .isolation
+                .evaluate_preflight(request, Ok(crate::display::DisplayGeometry::default())));
+        }
+        // Ask the remote host for its live geometry; a changed layout means
+        // the observation's coordinates no longer describe the remote screen.
+        let live = self.display_geometry().await;
+        Ok(self.isolation.evaluate_preflight(request, live))
+    }
+
+    async fn cleanup_input(&self, _binding: Option<&ObservationBinding>) -> Result<CleanupState> {
+        // The SSH adapter has no protocol for reading pointer/button state and
+        // confirming a release; an interrupted gesture stays blocked.
+        Ok(CleanupState::Unknown)
     }
 
     async fn display_geometry(&self) -> Result<crate::display::DisplayGeometry> {
@@ -1348,6 +1432,11 @@ impl ComputerAdapter for RemoteControlAdapter {
     }
 
     async fn execute(&self, action: DesktopAction) -> Result<ActionResult> {
+        if action.needs_input_lock() {
+            // Any effectful action invalidates the observation before a
+            // resolution error or unsupported branch can leave it stale.
+            self.isolation.clear();
+        }
         match action {
             DesktopAction::Screenshot { region } => {
                 let ss = self.screenshot(region).await?;
@@ -2014,6 +2103,7 @@ mod tests {
             children: vec![],
             children_count: None,
             truncated: false,
+            protected: false,
         }
     }
 
@@ -2097,5 +2187,53 @@ mod tests {
             }
             other => panic!("expected a stale-id refusal, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn an_ssh_remote_is_an_isolated_target_and_requires_an_observation() {
+        let config = RemoteControlConfig {
+            host: "127.0.0.1".to_string(),
+            user: "tester".to_string(),
+            port: 2222,
+            display: Some(":7".to_string()),
+            connect_timeout: Duration::from_millis(100),
+            ..RemoteControlConfig::default()
+        };
+        assert_eq!(remote_isolation_display_id(&config), "ssh://tester@127.0.0.1:2222/:7");
+        let adapter = RemoteControlAdapter::new_unchecked(config, test_paths());
+
+        assert_eq!(adapter.isolation_target(), IsolationTarget::SshRemote);
+        assert!(adapter.observation_binding().is_none());
+        let request = PreflightRequest::new(
+            DesktopAction::Hover {
+                target: ClickTarget::Coordinate(crate::Point::new(5, 5)),
+            },
+            0,
+        );
+        let verdict = adapter.preflight(&request).await.unwrap();
+        assert_eq!(verdict.refusal().expect("refusal").code, "isolated_observation_required");
+        assert_eq!(adapter.cleanup_input(None).await.unwrap(), CleanupState::Unknown);
+    }
+
+    /// SSH drives another machine: it still requires a remote observation
+    /// binding before an action may be preflighted, and cleanup reports
+    /// `Unknown` because no remote ledger can confirm release.
+    #[tokio::test]
+    async fn remote_ssh_requires_its_own_observation_binding() {
+        let adapter = adapter();
+        assert!(adapter.native_preflight_supported());
+        assert!(adapter.observation_binding().is_none());
+        assert_eq!(adapter.mutation_epoch(), 0);
+
+        let request = PreflightRequest::new(
+            DesktopAction::Click {
+                target: ClickTarget::Coordinate(Point::new(10, 20)),
+                button: MouseButton::Left,
+            },
+            0,
+        );
+        let verdict = adapter.preflight(&request).await.unwrap();
+        assert_eq!(verdict.refusal().expect("refusal").code, "isolated_observation_required");
+        assert_eq!(adapter.cleanup_input(None).await.unwrap(), CleanupState::Unknown);
     }
 }

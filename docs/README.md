@@ -21,7 +21,9 @@ agents perceive and act on your computer.
 | Doc | What it covers |
 |-----|----------------|
 | [OS Capability Architecture](os.md) | Physical/desktop capability model |
+| [Linux Computer Use](linux-computer-use.md) | Native X11 vs legacy CLI, Wayland capability matrix, AT-SPI worker, held-input cleanup, sidecar fallback |
 | [Computer Use](computer-use.md) | The run engine end to end: approval gates, cost policy, vision, persistence, replay, record/play (Chinese) |
+| [Windows Computer Driver](windows-computer.md) | Native Win32 capture, SendInput, COM UIA, preflight/evidence, rollback switches, permission/DPI boundaries, and current qualification gaps |
 | [Protocol](protocol.md) | WebSocket RPC + ACP protocol surface |
 | [Security Configuration](security-config.md) | Auth, rate limiting, CORS/CSP, device pairing |
 | [Multi-User & Agent Binding](multi-user.md) | What concurrent multi-user an agent-bound gateway supports today, and what it does not (Chinese) |

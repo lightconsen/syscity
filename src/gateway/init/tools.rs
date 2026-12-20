@@ -49,6 +49,9 @@ pub struct ToolsInit {
     /// Returned for the same reason the recording is: the gateway's reload path
     /// must be able to change the answer under sessions that already exist.
     pub computer_allow_apps: Arc<crate::computer::app_scope::AppAllowlist>,
+    /// Admission boundary shared by this gateway's `computer` tool, runs and
+    /// replays so sessions on the same desktop cannot interleave input.
+    pub computer_authority: crate::computer::DesktopAuthority,
     pub planner_handle: Arc<std::sync::RwLock<Option<Arc<crate::planner::GoalPlanner>>>>,
     pub plugin_manager: Arc<PluginManager>,
     pub canvas_manager: Arc<CanvasManager>,
@@ -135,7 +138,9 @@ pub async fn init_computer_adapter(
         }
     }
 
-    match crate::computer::create_adapter(tool_registry.clone()).await {
+    let adapter_options = crate::computer::AdapterOptions::from_computer_config(&config.computer);
+    match crate::computer::create_adapter_with_options(tool_registry.clone(), adapter_options).await
+    {
         Ok(adapter) => {
             info!("Computer adapter initialized for desktop automation");
             Some(Arc::from(adapter))
@@ -469,6 +474,10 @@ pub async fn init_tools(config: &GatewayConfig, deps: ToolSystemDeps) -> crate::
     let allow_apps = Arc::new(crate::computer::app_scope::AppAllowlist::new(
         config.computer.allow_apps.clone(),
     ));
+    // One admission boundary per gateway: the tool, runs and replays must not
+    // interleave desktop input, while a separate gateway instance stays
+    // independent.
+    let desktop_authority = crate::computer::DesktopAuthority::new();
     // Whether a step may read a typed value back off the screen. Derived from
     // `[computer.vision]`, so `mode = "off"` turns the tree into the only
     // input in every sense, and a model_dir the resolver already trusts is the
@@ -483,12 +492,14 @@ pub async fn init_tools(config: &GatewayConfig, deps: ToolSystemDeps) -> crate::
             )))
             .with_recording(recording.clone())
             .with_allow_apps(allow_apps.clone())
+            .with_desktop_authority(desktop_authority.clone())
             .with_read_back(read_back.clone())
             .with_snapshot_paths(config.computer.snapshot_paths.clone());
         #[cfg(not(feature = "browser"))]
         let computer = crate::tools::computer::ComputerTool::new(Some(adapter.clone()))
             .with_recording(recording.clone())
             .with_allow_apps(allow_apps.clone())
+            .with_desktop_authority(desktop_authority.clone())
             .with_read_back(read_back.clone())
             .with_snapshot_paths(config.computer.snapshot_paths.clone());
         tool_registry.register_dynamic(Arc::new(computer));
@@ -497,6 +508,7 @@ pub async fn init_tools(config: &GatewayConfig, deps: ToolSystemDeps) -> crate::
             crate::tools::computer::ComputerTool::new(None)
                 .with_recording(recording.clone())
                 .with_allow_apps(allow_apps.clone())
+                .with_desktop_authority(desktop_authority.clone())
                 .with_read_back(read_back.clone())
                 .with_snapshot_paths(config.computer.snapshot_paths.clone()),
         ));
@@ -554,6 +566,7 @@ pub async fn init_tools(config: &GatewayConfig, deps: ToolSystemDeps) -> crate::
         computer_adapter,
         computer_recording: recording,
         computer_allow_apps: allow_apps,
+        computer_authority: desktop_authority,
         planner_handle,
         plugin_manager,
         canvas_manager,

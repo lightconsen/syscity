@@ -1434,6 +1434,7 @@ mod tests {
             path: vec![0, 3],
             actions: None,
             enabled: crate::computer::Tri::Known(true),
+            protected: false,
         }
     }
 

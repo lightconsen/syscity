@@ -1,7 +1,6 @@
-//! Windows Accessibility tool — query UI trees via PowerShell + UIAutomation.
-//!
-//! Uses the .NET `System.Windows.Automation` namespace to traverse the
-//! foreground window's control hierarchy and output it as JSON.
+//! Windows Accessibility tool — query UI trees via the native UIA engine by
+//! default, with the legacy PowerShell + .NET `UIAutomationClient` path behind
+//! the explicit rollback switch.
 
 use async_trait::async_trait;
 use serde::Serialize;
@@ -10,7 +9,16 @@ use tokio::process::Command;
 use tokio::time::{timeout, Duration};
 use tracing::{info, warn};
 
+#[cfg(any(target_os = "windows", test))]
+use crate::element_index::ActionTarget;
+#[cfg(target_os = "windows")]
+use crate::element_index::SnapshotCache;
 use crate::platform_tools::{create_schema, Tool, ToolContext, ToolExecutionResult};
+#[cfg(any(target_os = "windows", test))]
+use crate::types::UiElement as NativeUiElement;
+
+#[cfg(target_os = "windows")]
+type NativeSnapshotMetaMap = std::sync::Mutex<Vec<(u64, Option<String>)>>;
 
 /// Description of a UI element on Windows.
 #[derive(Debug, Clone, Serialize)]
@@ -41,6 +49,8 @@ pub struct UiElement {
     /// Whether the depth limit stopped this node's walk with children unread.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub truncated: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub protected: bool,
     pub children: Vec<UiElement>,
 }
 
@@ -72,6 +82,478 @@ impl Default for WindowsAccessibilityTool {
 impl WindowsAccessibilityTool {
     pub fn new() -> Self {
         Self
+    }
+
+    #[cfg(target_os = "windows")]
+    fn native_snapshots() -> &'static SnapshotCache {
+        static SNAPSHOTS: std::sync::OnceLock<SnapshotCache> = std::sync::OnceLock::new();
+        SNAPSHOTS.get_or_init(|| SnapshotCache::new(8))
+    }
+
+    #[cfg(target_os = "windows")]
+    fn native_snapshot_meta() -> &'static NativeSnapshotMetaMap {
+        static META: std::sync::OnceLock<NativeSnapshotMetaMap> = std::sync::OnceLock::new();
+        META.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+    }
+
+    #[cfg(target_os = "windows")]
+    fn remember_native_snapshot(id: u64, app_query: Option<String>) {
+        if let Ok(mut guard) = Self::native_snapshot_meta().lock() {
+            guard.retain(|(entry_id, _)| *entry_id != id);
+            guard.push((id, app_query));
+            while guard.len() > 8 {
+                guard.remove(0);
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    fn native_snapshot_query(id: u64) -> Option<Option<String>> {
+        Self::native_snapshot_meta().lock().ok().and_then(|guard| {
+            guard
+                .iter()
+                .find(|(entry_id, _)| *entry_id == id)
+                .map(|(_, query)| query.clone())
+        })
+    }
+
+    #[cfg(any(target_os = "windows", test))]
+    fn local_element_from_native(element: &NativeUiElement) -> UiElement {
+        let bounds = element.bounds;
+        UiElement {
+            role: element.role.clone(),
+            name: element.label.clone().unwrap_or_default(),
+            value: element.value.clone(),
+            enabled: element.enabled.known(),
+            x: bounds.map(|b| b.x).unwrap_or(0),
+            y: bounds.map(|b| b.y).unwrap_or(0),
+            width: bounds
+                .map(|b| i32::try_from(b.width).unwrap_or(i32::MAX))
+                .unwrap_or(0),
+            height: bounds
+                .map(|b| i32::try_from(b.height).unwrap_or(i32::MAX))
+                .unwrap_or(0),
+            identifier: None,
+            actions: element.actions.clone(),
+            focused: element.focused.known(),
+            children_count: element.children_count,
+            truncated: element.truncated,
+            protected: element.protected,
+            children: element
+                .children
+                .iter()
+                .map(Self::local_element_from_native)
+                .collect(),
+        }
+    }
+
+    fn attach_ui_diagnostics(
+        value: &mut Value,
+        backend: &str,
+        generation: u64,
+        truncated: bool,
+        snapshot_id: Option<u64>,
+    ) {
+        if let Some(object) = value.as_object_mut() {
+            object.insert("backend".to_string(), serde_json::json!(backend));
+            object.insert("generation".to_string(), serde_json::json!(generation));
+            object.insert("truncated".to_string(), serde_json::json!(truncated));
+            if let Some(id) = snapshot_id {
+                object.insert("snapshot_id".to_string(), serde_json::json!(id));
+            }
+        }
+    }
+
+    fn attach_local_ui_diagnostics(value: &mut Value, backend: &str, elements: &[UiElement]) {
+        let truncated = Self::local_tree_truncated(elements);
+        Self::attach_ui_diagnostics(value, backend, 0, truncated, None);
+        if let Some(object) = value.as_object_mut() {
+            object.insert("generation".to_string(), Value::Null);
+        }
+    }
+
+    fn local_tree_truncated(elements: &[UiElement]) -> bool {
+        elements
+            .iter()
+            .any(|element| element.truncated || Self::local_tree_truncated(&element.children))
+    }
+
+    /// Resolve an action path against the tool's cached native snapshot.
+    ///
+    /// A path with no snapshot, no native token, an app mismatch, or an
+    /// out-of-range index is refused as stale rather than guessed from geometry.
+    #[cfg(any(target_os = "windows", test))]
+    fn resolve_native_action_target(
+        snapshot: &crate::element_index::UiSnapshot,
+        path: &[usize],
+        requested_app: Option<&str>,
+        recorded_query: Option<Option<&str>>,
+    ) -> std::result::Result<ActionTarget, String> {
+        if let Some(app) = requested_app.map(str::trim).filter(|app| !app.is_empty()) {
+            let matches = match recorded_query {
+                Some(Some(query)) => query.trim().eq_ignore_ascii_case(app),
+                Some(None) => false,
+                None => snapshot.app.as_deref().is_some_and(|name| {
+                    let name = name.to_ascii_lowercase();
+                    let app = app.to_ascii_lowercase();
+                    name == app || name.contains(&app) || app.contains(&name)
+                }),
+            };
+            if !matches {
+                return Err(format!(
+                    "current native UI snapshot does not match app {app:?}; re-read the tree"
+                ));
+            }
+        }
+        let element = crate::element_index::find_by_path(&snapshot.roots, path).ok_or_else(
+            || {
+                format!(
+                    "element path {path:?} is not in the current native UI snapshot; re-read the tree"
+                )
+            },
+        )?;
+        if !element.id.starts_with("uat_") {
+            return Err(format!(
+                "element at path {path:?} has no native UIA token; re-read the tree"
+            ));
+        }
+        snapshot.resolve_id(&element.id).ok_or_else(|| {
+            format!("native UIA element token {} is stale; re-read the tree", element.id)
+        })
+    }
+
+    #[cfg(any(target_os = "windows", test))]
+    fn native_result_label(action: &str, native_data: Option<&Value>) -> &'static str {
+        match action {
+            "focus" => "focused",
+            "set_value" => "value_set",
+            "press" => match native_data
+                .and_then(|data| data.get("pattern"))
+                .and_then(Value::as_str)
+            {
+                Some("toggle") => "toggled",
+                Some("selection_item") => "selected",
+                Some("expand_collapse") => "expanded",
+                _ => "invoked",
+            },
+            _ => "done",
+        }
+    }
+
+    #[cfg(any(target_os = "windows", test))]
+    fn native_action_success_result(
+        action: &str,
+        path: &[usize],
+        result: crate::ActionResult,
+        backend: &str,
+        generation: u64,
+    ) -> ToolExecutionResult {
+        let label = Self::native_result_label(action, result.data.as_ref());
+        let mut data = serde_json::Map::new();
+        data.insert("success".to_string(), serde_json::json!(result.success));
+        data.insert("action".to_string(), serde_json::json!(action));
+        data.insert("path".to_string(), serde_json::json!(path));
+        data.insert("backend".to_string(), serde_json::json!(backend));
+        data.insert("generation".to_string(), serde_json::json!(generation));
+        if result.success {
+            data.insert("result".to_string(), serde_json::json!(label));
+        } else {
+            data.insert("error".to_string(), serde_json::json!(result.message));
+        }
+        if let Some(evidence) = &result.evidence {
+            data.insert(
+                "evidence".to_string(),
+                serde_json::to_value(evidence).unwrap_or(Value::Null),
+            );
+        }
+        if let Some(Value::Object(native)) = &result.data {
+            for (key, value) in native {
+                if key != "action" {
+                    data.entry(key.clone()).or_insert_with(|| value.clone());
+                }
+            }
+        }
+        if result.success {
+            ToolExecutionResult::success("ok").with_data(Value::Object(data))
+        } else {
+            ToolExecutionResult::error(result.message).with_data(Value::Object(data))
+        }
+    }
+
+    /// A snapshot/path/token mismatch is a stale observation: the caller must
+    /// re-read the tree and act on a fresh native token.
+    #[cfg(any(target_os = "windows", test))]
+    fn native_snapshot_refusal(detail: impl Into<String>) -> crate::PreflightRefusal {
+        crate::PreflightRefusal::new(crate::PreflightRefusalCode::StaleObservation, detail)
+            .with_recovery("re-read the accessibility tree, then act on its native element token")
+    }
+
+    #[cfg(any(target_os = "windows", test))]
+    fn native_action_error_result(
+        action: &str,
+        path: &[usize],
+        error: impl Into<String>,
+        backend: &str,
+        generation: u64,
+        refusal: Option<&crate::PreflightRefusal>,
+    ) -> ToolExecutionResult {
+        let error = error.into();
+        let mut data = serde_json::Map::new();
+        data.insert("success".to_string(), serde_json::json!(false));
+        data.insert("action".to_string(), serde_json::json!(action));
+        data.insert("path".to_string(), serde_json::json!(path));
+        data.insert("backend".to_string(), serde_json::json!(backend));
+        data.insert("generation".to_string(), serde_json::json!(generation));
+        data.insert("error".to_string(), serde_json::json!(error));
+        let mut evidence =
+            crate::ActionEvidence::new(crate::Rung::AxAction, crate::ActionEffect::Refused)
+                .with_delivery(crate::DeliveryDisposition::NotDelivered)
+                .with_native_backend(backend.to_string());
+        if let Some(refusal) = refusal {
+            evidence = evidence
+                .with_recovery(refusal.recovery.clone())
+                .with_preflight_refusal(refusal.clone());
+            data.insert(
+                "refusal".to_string(),
+                serde_json::json!({
+                    "code": refusal.code.as_str(),
+                    "detail": refusal.detail,
+                    "recovery": refusal.recovery,
+                }),
+            );
+        }
+        data.insert("evidence".to_string(), serde_json::to_value(&evidence).unwrap_or(Value::Null));
+        ToolExecutionResult::error(error).with_data(Value::Object(data))
+    }
+
+    #[cfg(target_os = "windows")]
+    fn native_backend_label(runtime: &crate::platform_windows::runtime::NativeRuntime) -> String {
+        format!("uia:{}", runtime.uia_backend_name())
+    }
+
+    #[cfg(target_os = "windows")]
+    fn native_tree_fallback_eligible(error: &crate::ComputerError) -> bool {
+        match error {
+            crate::ComputerError::NoDisplay | crate::ComputerError::UnsupportedPlatform(_) => true,
+            crate::ComputerError::ToolFailed(message) => {
+                message.contains("physical display geometry is unavailable")
+            }
+            _ => false,
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    async fn try_native_tree(&self, args: &Value) -> Option<crate::Result<ToolExecutionResult>> {
+        let switches = crate::platform_windows::env::WindowsNativeSwitches::from_env();
+        if !switches.native_uia {
+            return None;
+        }
+        let runtime = match crate::platform_windows::runtime::shared_windows_runtime() {
+            Ok(runtime) => runtime,
+            Err(error) => {
+                warn!(
+                    "Native Windows UIA runtime unavailable ({error}); falling back to legacy PowerShell accessibility"
+                );
+                return None;
+            }
+        };
+        let max_depth = args["max_depth"]
+            .as_u64()
+            .map(|d| d.clamp(1, 16) as usize)
+            .unwrap_or(3);
+        let limits = crate::platform_windows::uia::TreeLimits {
+            max_depth,
+            ..crate::platform_windows::uia::TreeLimits::default()
+        };
+        let snapshots = Self::native_snapshots();
+        let app_query = args["app"]
+            .as_str()
+            .map(str::trim)
+            .filter(|app| !app.is_empty());
+        let roots = match runtime
+            .read_tree_limited(app_query, snapshots, limits)
+            .await
+        {
+            Ok(roots) => roots,
+            Err(error) if Self::native_tree_fallback_eligible(&error) => {
+                warn!(
+                    "Native Windows UIA unavailable ({}); falling back to legacy PowerShell accessibility",
+                    error
+                );
+                return None;
+            }
+            Err(error) => {
+                let backend = Self::native_backend_label(&runtime);
+                let generation = runtime.uia_generation();
+                let message = error.to_string();
+                let result = AccessibilityResult {
+                    success: false,
+                    app: None,
+                    elements: Vec::new(),
+                    raw_output: None,
+                    error: Some(message.clone()),
+                };
+                let mut data = serde_json::to_value(&result)
+                    .unwrap_or_else(|_| Value::Object(serde_json::Map::new()));
+                Self::attach_ui_diagnostics(&mut data, &backend, generation, false, None);
+                return Some(Ok(ToolExecutionResult::error(message).with_data(data)));
+            }
+        };
+        let truncated = !roots.is_empty() && !NativeUiElement::tree_is_complete(&roots);
+        let elements: Vec<UiElement> = roots.iter().map(Self::local_element_from_native).collect();
+        let snapshot = snapshots.latest().await;
+        let snapshot_id = snapshot.as_ref().map(|s| s.id);
+        if let Some(id) = snapshot_id {
+            Self::remember_native_snapshot(id, app_query.map(String::from));
+        }
+        let result = AccessibilityResult {
+            success: true,
+            app: snapshot.and_then(|s| s.app),
+            elements,
+            raw_output: None,
+            error: None,
+        };
+        let json = match serde_json::to_string_pretty(&result) {
+            Ok(json) => json,
+            Err(e) => return Some(Err(crate::ComputerError::from(e))),
+        };
+        let backend = Self::native_backend_label(&runtime);
+        let generation = runtime.uia_generation();
+        let mut data =
+            serde_json::to_value(&result).unwrap_or_else(|_| Value::Object(serde_json::Map::new()));
+        Self::attach_ui_diagnostics(&mut data, &backend, generation, truncated, snapshot_id);
+        Some(Ok(ToolExecutionResult::success(json).with_data(data)))
+    }
+
+    #[cfg(target_os = "windows")]
+    async fn try_native_action(
+        &self,
+        action: &str,
+        args: &Value,
+    ) -> Option<crate::Result<ToolExecutionResult>> {
+        let switches = crate::platform_windows::env::WindowsNativeSwitches::from_env();
+        if !switches.native_uia {
+            return None;
+        }
+        let Some(path) = args["path"].as_array().and_then(|values| {
+            values
+                .iter()
+                .map(|v| v.as_u64().map(|n| n as usize))
+                .collect::<Option<Vec<_>>>()
+        }) else {
+            return Some(Ok(ToolExecutionResult::error(
+                "an accessibility action needs a child-index `path`",
+            )));
+        };
+        let ax_action = match action {
+            "press" => crate::types::AxAction::Press,
+            "focus" => crate::types::AxAction::Focus,
+            "set_value" => {
+                let value = match args.get("value") {
+                    Some(Value::String(value)) => value.clone(),
+                    None => String::new(),
+                    Some(_) => {
+                        return Some(Ok(ToolExecutionResult::error(
+                            "set_value expects a string `value`",
+                        )));
+                    }
+                };
+                crate::types::AxAction::SetValue { value }
+            }
+            _ => {
+                return Some(Ok(ToolExecutionResult::error(format!(
+                    "unsupported accessibility action '{action}'"
+                ))));
+            }
+        };
+        let runtime = match crate::platform_windows::runtime::shared_windows_runtime() {
+            Ok(runtime) => runtime,
+            Err(error) => {
+                warn!(
+                    "Native Windows UIA runtime unavailable ({error}); falling back to legacy PowerShell accessibility"
+                );
+                return None;
+            }
+        };
+        let snapshots = Self::native_snapshots();
+        let backend = Self::native_backend_label(&runtime);
+        let generation = runtime.uia_generation();
+        let Some(snapshot) = snapshots.latest().await else {
+            let refusal = Self::native_snapshot_refusal(
+                "no cached native accessibility snapshot; read the tree before acting",
+            );
+            return Some(Ok(Self::native_action_error_result(
+                action,
+                &path,
+                refusal.detail.clone(),
+                &backend,
+                generation,
+                Some(&refusal),
+            )));
+        };
+        let recorded = Self::native_snapshot_query(snapshot.id);
+        let recorded_query = recorded.as_ref().map(|query| query.as_deref());
+        let target = match Self::resolve_native_action_target(
+            &snapshot,
+            &path,
+            args["app"].as_str(),
+            recorded_query,
+        ) {
+            Ok(target) => target,
+            Err(error) => {
+                let refusal = Self::native_snapshot_refusal(error.clone());
+                return Some(Ok(Self::native_action_error_result(
+                    action,
+                    &path,
+                    error,
+                    &backend,
+                    generation,
+                    Some(&refusal),
+                )));
+            }
+        };
+        let preflight =
+            crate::types::PreflightRequest::new(crate::DesktopAction::ReadUiTree { app: None }, 0)
+                .with_target(Some(target.clone()))
+                .with_rung(crate::Rung::AxAction)
+                .with_session_id(runtime.current_session())
+                .with_sensitive(runtime.target_is_protected(Some(&target)));
+        if let crate::types::PreflightVerdict::Refused(refusal) = runtime.preflight(&preflight) {
+            let message = format!(
+                "refused: {}: {} — {}",
+                refusal.code.as_str(),
+                refusal.detail,
+                refusal.recovery
+            );
+            return Some(Ok(Self::native_action_error_result(
+                action,
+                &path,
+                message,
+                &backend,
+                runtime.uia_generation(),
+                Some(&refusal),
+            )));
+        }
+        let result = match runtime.perform_ax_action(&target, ax_action) {
+            Ok(result) => result,
+            Err(error) => {
+                return Some(Ok(Self::native_action_error_result(
+                    action,
+                    &path,
+                    error.to_string(),
+                    &backend,
+                    runtime.uia_generation(),
+                    None,
+                )));
+            }
+        };
+        Some(Ok(Self::native_action_success_result(
+            action,
+            &path,
+            result,
+            &backend,
+            runtime.uia_generation(),
+        )))
     }
 
     /// Build a PowerShell script that traverses the foreground window.
@@ -216,6 +698,7 @@ if ($target) {
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false),
             children,
+            protected: false,
         })
     }
 
@@ -377,8 +860,9 @@ impl Tool for WindowsAccessibilityTool {
 
     fn description(&self) -> &str {
         "Query the Windows accessibility/UIAutomation tree for the active window. Returns a \
-         structured list of buttons, text fields, menus, and other UI elements. Use this before \
-         taking screenshots whenever possible for structured desktop perception."
+         structured list of buttons, text fields, menus, and other UI elements. Uses the native \
+         UIA engine by default; the legacy PowerShell + .NET UIAutomationClient path is available \
+         with SYSCITY_WINDOWS_NATIVE_UIA=0."
     }
 
     fn capabilities(&self) -> crate::platform_tools::ToolCapabilities {
@@ -422,9 +906,17 @@ impl Tool for WindowsAccessibilityTool {
         _context: &ToolContext,
     ) -> crate::Result<ToolExecutionResult> {
         if let Some(action) = args["action"].as_str().filter(|a| *a != "tree") {
+            #[cfg(target_os = "windows")]
+            if let Some(result) = self.try_native_action(action, &args).await {
+                return result;
+            }
             return Self::run_action(action, &args).await;
         }
 
+        #[cfg(target_os = "windows")]
+        if let Some(result) = self.try_native_tree(&args).await {
+            return result;
+        }
         info!("Querying Windows accessibility tree");
 
         let max_depth = args["max_depth"]
@@ -459,12 +951,16 @@ impl Tool for WindowsAccessibilityTool {
         }
 
         let json = serde_json::to_string_pretty(&result).map_err(crate::ComputerError::from)?;
+        let mut data = serde_json::to_value(&result)?;
+        Self::attach_local_ui_diagnostics(&mut data, "powershell", &result.elements);
 
         if result.success {
-            Ok(ToolExecutionResult::success(json).with_data(serde_json::to_value(result)?))
+            Ok(ToolExecutionResult::success(json).with_data(data))
         } else {
-            Ok(ToolExecutionResult::error(result.error.clone().unwrap_or_default())
-                .with_data(serde_json::to_value(result)?))
+            Ok(
+                ToolExecutionResult::error(result.error.clone().unwrap_or_default())
+                    .with_data(data),
+            )
         }
     }
 
@@ -576,5 +1072,259 @@ mod tests {
         assert_eq!(elements[0].children[0].role, "Button");
         assert_eq!(elements[0].children[1].role, "Edit");
         assert_eq!(elements[0].children[1].value.as_deref(), Some("0"));
+    }
+
+    #[cfg(any(target_os = "windows", test))]
+    fn native_element(
+        id: &str,
+        role: &str,
+        label: Option<&str>,
+        children: Vec<NativeUiElement>,
+    ) -> NativeUiElement {
+        NativeUiElement {
+            id: id.to_string(),
+            role: role.to_string(),
+            label: label.map(String::from),
+            value: None,
+            bounds: Some(crate::Rect::new(10, 20, 100, 40)),
+            enabled: crate::Tri::Known(true),
+            focused: crate::Tri::Known(false),
+            actions: Some(vec!["Invoke".to_string()]),
+            children,
+            children_count: Some(0),
+            truncated: false,
+            protected: false,
+        }
+    }
+
+    #[test]
+    fn native_element_conversion_preserves_output_fields() {
+        let child = native_element("uat_child", "Edit", Some("Name"), Vec::new());
+        let mut root = native_element("uat_root", "Window", Some("Notepad"), vec![child]);
+        root.value = Some("hello".to_string());
+        root.focused = crate::Tri::Known(true);
+        root.children_count = Some(1);
+        root.truncated = true;
+
+        let local = WindowsAccessibilityTool::local_element_from_native(&root);
+        assert_eq!(local.role, "Window");
+        assert_eq!(local.name, "Notepad");
+        assert_eq!(local.value.as_deref(), Some("hello"));
+        assert_eq!(local.enabled, Some(true));
+        assert_eq!(local.focused, Some(true));
+        assert_eq!((local.x, local.y, local.width, local.height), (10, 20, 100, 40));
+        assert_eq!(local.children_count, Some(1));
+        assert!(local.truncated);
+        assert_eq!(local.children.len(), 1);
+        assert_eq!(local.children[0].role, "Edit");
+        assert_eq!(local.children[0].name, "Name");
+        assert_eq!(local.children[0].identifier, None);
+    }
+
+    #[tokio::test]
+    async fn native_action_path_resolves_native_token_from_latest_snapshot() {
+        use crate::element_index::SnapshotCache;
+        let cache = SnapshotCache::new(4);
+        let tree = vec![native_element(
+            "uat_root",
+            "Window",
+            Some("Notepad"),
+            vec![native_element(
+                "uat_button",
+                "Button",
+                Some("Save"),
+                Vec::new(),
+            )],
+        )];
+        let snapshot = cache.store(tree, Some("Notepad".to_string())).await;
+
+        let target = WindowsAccessibilityTool::resolve_native_action_target(
+            &snapshot,
+            &[0, 0],
+            Some("Notepad"),
+            Some(Some("Notepad")),
+        )
+        .expect("resolve native token");
+        let element = target.element.expect("element");
+        assert_eq!(element.id, "uat_button");
+        assert_eq!(element.role, "Button");
+        assert_eq!(element.label.as_deref(), Some("Save"));
+        assert_eq!(target.snapshot, Some(snapshot.id));
+    }
+
+    #[tokio::test]
+    async fn native_action_path_refuses_stale_or_mismatched_snapshots() {
+        use crate::element_index::SnapshotCache;
+        let cache = SnapshotCache::new(4);
+        let snapshot = cache
+            .store(
+                vec![native_element(
+                    "uat_root",
+                    "Window",
+                    Some("Notepad"),
+                    Vec::new(),
+                )],
+                Some("Notepad".to_string()),
+            )
+            .await;
+
+        let mismatch = WindowsAccessibilityTool::resolve_native_action_target(
+            &snapshot,
+            &[0],
+            Some("Calculator"),
+            Some(Some("Notepad")),
+        )
+        .expect_err("app mismatch must refuse");
+        assert!(mismatch.contains("does not match app"), "{mismatch}");
+
+        let missing = WindowsAccessibilityTool::resolve_native_action_target(
+            &snapshot,
+            &[0, 7],
+            Some("Notepad"),
+            Some(Some("Notepad")),
+        )
+        .expect_err("missing path must refuse");
+        assert!(missing.contains("not in the current native UI snapshot"), "{missing}");
+
+        let no_query = WindowsAccessibilityTool::resolve_native_action_target(
+            &snapshot,
+            &[0],
+            Some("Calculator"),
+            None,
+        )
+        .expect_err("unverified app query must refuse");
+        assert!(no_query.contains("does not match app"), "{no_query}");
+    }
+
+    #[tokio::test]
+    async fn native_action_path_without_native_token_is_stale() {
+        use crate::element_index::SnapshotCache;
+        let cache = SnapshotCache::new(4);
+        // An element whose id was assigned from the snapshot path rather than
+        // a native UIA look token cannot be acted on by index guesswork.
+        let mut root = native_element("", "Window", Some("Notepad"), Vec::new());
+        root.id.clear();
+        let snapshot = cache.store(vec![root], Some("Notepad".to_string())).await;
+        assert!(!snapshot.roots[0].id.starts_with("uat_"));
+        let error = WindowsAccessibilityTool::resolve_native_action_target(
+            &snapshot,
+            &[0],
+            Some("Notepad"),
+            Some(Some("Notepad")),
+        )
+        .expect_err("path-only id must be refused");
+        assert!(error.contains("no native UIA token"), "{error}");
+    }
+
+    #[test]
+    fn native_result_labels_distinguish_toggle_select_and_expand() {
+        use serde_json::json;
+        assert_eq!(
+            WindowsAccessibilityTool::native_result_label(
+                "press",
+                Some(&json!({"pattern": "toggle"}))
+            ),
+            "toggled"
+        );
+        assert_eq!(
+            WindowsAccessibilityTool::native_result_label(
+                "press",
+                Some(&json!({"pattern": "selection_item"}))
+            ),
+            "selected"
+        );
+        assert_eq!(
+            WindowsAccessibilityTool::native_result_label(
+                "press",
+                Some(&json!({"pattern": "expand_collapse"}))
+            ),
+            "expanded"
+        );
+        assert_eq!(WindowsAccessibilityTool::native_result_label("press", None), "invoked");
+        assert_eq!(WindowsAccessibilityTool::native_result_label("focus", None), "focused");
+        assert_eq!(WindowsAccessibilityTool::native_result_label("set_value", None), "value_set");
+    }
+
+    #[test]
+    fn native_action_success_result_preserves_evidence_and_error_paths() {
+        let evidence =
+            crate::ActionEvidence::new(crate::Rung::AxAction, crate::ActionEffect::Confirmed)
+                .with_delivery(crate::DeliveryDisposition::DeliveredVerified)
+                .with_native_backend("uia:com")
+                .with_dispatched(true);
+        let success = crate::ActionResult::success("ok")
+            .with_data(serde_json::json!({ "pattern": "toggle", "action": "press" }))
+            .with_evidence(evidence);
+        let result = WindowsAccessibilityTool::native_action_success_result(
+            "press",
+            &[0, 0],
+            success,
+            "uia:com",
+            7,
+        );
+        assert!(result.success);
+        assert_eq!(result.output, "ok");
+        let data = result.data.expect("data");
+        assert_eq!(data["success"], true);
+        assert_eq!(data["action"], "press");
+        assert_eq!(data["path"], serde_json::json!([0, 0]));
+        assert_eq!(data["backend"], "uia:com");
+        assert_eq!(data["generation"], 7);
+        assert_eq!(data["result"], "toggled");
+        assert_eq!(data["pattern"], "toggle");
+        assert_eq!(data["evidence"]["native_backend"], "uia:com");
+
+        let failure = crate::ActionResult::error("refused: stale element");
+        let result = WindowsAccessibilityTool::native_action_success_result(
+            "press",
+            &[0],
+            failure,
+            "uia:com",
+            8,
+        );
+        assert!(!result.success);
+        let error = result.error.expect("error");
+        assert!(error.contains("refused: stale element"), "{error}");
+        let data = result.data.expect("data");
+        assert_eq!(data["success"], false);
+        assert_eq!(data["error"], "refused: stale element");
+    }
+
+    #[test]
+    fn native_action_error_result_carries_refusal_code_and_recovery() {
+        let refusal = crate::PreflightRefusal::new(
+            crate::PreflightRefusalCode::StaleObservation,
+            "the tree changed after the snapshot",
+        );
+        let result = WindowsAccessibilityTool::native_action_error_result(
+            "press",
+            &[0, 1],
+            "re-read the tree",
+            "uia:com",
+            4,
+            Some(&refusal),
+        );
+        assert!(!result.success);
+        assert_eq!(result.error.as_deref(), Some("re-read the tree"));
+        let data = result.data.expect("data");
+        assert_eq!(data["success"], false);
+        assert_eq!(data["error"], "re-read the tree");
+        assert_eq!(data["path"], serde_json::json!([0, 1]));
+        assert_eq!(data["backend"], "uia:com");
+        assert_eq!(data["generation"], 4);
+        assert_eq!(data["refusal"]["code"], "stale_observation");
+        assert_eq!(data["evidence"]["effect"], "refused");
+        assert_eq!(data["evidence"]["delivery"], "not_delivered");
+        assert_eq!(data["evidence"]["native_backend"], "uia:com");
+        assert_eq!(data["evidence"]["preflight_refusal"]["code"], "stale_observation");
+        assert_eq!(data["evidence"]["recovery"], refusal.recovery);
+    }
+
+    #[test]
+    fn native_snapshot_refusal_requires_reobserving() {
+        let refusal =
+            WindowsAccessibilityTool::native_snapshot_refusal("element has no native UIA token");
+        assert_eq!(refusal.code, crate::PreflightRefusalCode::StaleObservation);
+        assert!(refusal.recovery.contains("re-read"));
     }
 }

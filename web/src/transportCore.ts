@@ -18,7 +18,12 @@ import {
   LOCAL_COMMANDS,
 } from "./slash-commands";
 
-import { getGatewayBase, setGatewayBase, setGatewayToken } from "./lib/gatewayBase";
+import {
+  gatewayBaseProblem,
+  getGatewayBase,
+  setGatewayBase,
+  setGatewayToken,
+} from "./lib/gatewayBase";
 
 import { useChatStore } from "./stores/chatStore";
 import { pushToast } from "./components/ui/Toast";
@@ -550,8 +555,20 @@ export class SyscityWebSocketTransport implements ChatModelAdapter {
       url = "ws://127.0.0.1:18080/ws";
     } else {
       // Browser: the gateway base is same-origin unless a remote base is
-      // stored (web Connection settings); derive the ws URL from it.
-      url = getGatewayBase().replace(/^http/, "ws") + "/ws";
+      // stored (web Connection settings); derive the ws URL from it. Refuse
+      // plaintext non-loopback bases rather than sending the token over WS.
+      const base = getGatewayBase();
+      const problem = gatewayBaseProblem(base);
+      if (problem) {
+        console.error(
+          problem === "insecure"
+            ? "Refusing insecure gateway URL: remote connections require HTTPS/WSS (https://)."
+            : `Invalid gateway URL: ${base}`,
+        );
+        this.setStatus("disconnected");
+        return;
+      }
+      url = base.replace(/^http/, "ws") + "/ws";
     }
 
     // A gateway that authenticates the *upgrade* (before any connect message

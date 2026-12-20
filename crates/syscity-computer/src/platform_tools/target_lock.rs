@@ -26,9 +26,11 @@
 //! adb resolves it to whatever is attached.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
 /// Input to a desktop: one pointer, one focus, wherever it is driven from.
@@ -67,6 +69,98 @@ pub fn android_app(serial: &str, package: &str) -> String {
     format!("android-app:{serial}:{package}")
 }
 
+/// Who holds a target lock, recorded for diagnostics and refusal evidence.
+///
+/// `owner`, `session_generation` and `mutation_epoch` are the canonical
+/// holder fields. The optional `session`/`epoch` aliases keep callers that
+/// only know a free-form session or epoch source-compatible.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TargetLeaseMeta {
+    pub owner: String,
+    pub session_generation: u64,
+    pub mutation_epoch: u64,
+    pub session: Option<String>,
+    pub epoch: Option<u64>,
+}
+
+/// Who owns a target lease.
+///
+/// Recorded next to the cross-process lock and alongside held input so a
+/// recovery path can tell which session/run left a button down instead of
+/// assuming "nobody" and dispatching a new action on top of it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TargetOwner {
+    pub session_id: Option<String>,
+    pub run_id: Option<String>,
+    pub step_index: Option<usize>,
+    pub process_id: u32,
+    #[serde(default)]
+    pub acquired_at_ms: u64,
+}
+
+impl TargetOwner {
+    /// Describe the current process owning `key`.
+    pub fn local(session_id: Option<String>) -> Self {
+        Self {
+            session_id,
+            run_id: None,
+            step_index: None,
+            process_id: std::process::id(),
+            acquired_at_ms: now_unix_ms(),
+        }
+    }
+
+    /// Derive lease metadata from an input owner.
+    pub fn from_input(owner: &crate::platform_windows::input::InputOwner) -> Self {
+        Self {
+            session_id: owner.session_id.clone(),
+            run_id: owner.run_id.clone(),
+            step_index: owner.step_index,
+            process_id: std::process::id(),
+            acquired_at_ms: now_unix_ms(),
+        }
+    }
+
+    /// Whether two owners name the same session/run/step (process is not part
+    /// of the identity because a restarted process still resumes the same run).
+    pub fn same_logical_owner(&self, other: &Self) -> bool {
+        self.session_id == other.session_id
+            && self.run_id == other.run_id
+            && self.step_index == other.step_index
+    }
+
+    pub fn with_run(mut self, run_id: impl Into<String>) -> Self {
+        self.run_id = Some(run_id.into());
+        self
+    }
+
+    pub fn with_step(mut self, step_index: usize) -> Self {
+        self.step_index = Some(step_index);
+        self
+    }
+}
+
+fn now_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or_default()
+}
+
+/// Sidecar file that records the current owner next to the lock file.
+pub fn owner_path(key: &str) -> PathBuf {
+    crate::platform_tools::file_lock::lock_path(key).with_extension("owner")
+}
+
+/// Read the owner metadata left next to a target lock, when present.
+///
+/// Absence is normal (a crashed process never cleaned it up, or the lock is
+/// local-only) and means "unknown", not "free".
+pub fn read_owner_metadata(key: &str) -> Option<TargetOwner> {
+    let bytes = std::fs::read(owner_path(key)).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
 /// One target's lock, held until dropped.
 ///
 /// Two layers, because they answer two different questions. The
@@ -84,12 +178,78 @@ pub struct TargetLease {
     _file: Option<crate::platform_tools::file_lock::FileLock>,
     /// The key, for diagnostics.
     key: String,
+    /// Holder identity for diagnostics; `None` for callers that have no
+    /// session/observation context.
+    meta: Option<TargetLeaseMeta>,
+    /// Session/run/step that holds the target.
+    owner: TargetOwner,
+    /// Sidecar metadata file written when the file lock was taken.
+    metadata_path: Option<PathBuf>,
 }
 
 impl TargetLease {
     /// The target this lease is on.
     pub fn key(&self) -> &str {
         &self.key
+    }
+
+    /// Record who holds the lock and under which generation/epoch.
+    pub fn with_meta(
+        mut self,
+        owner: impl Into<String>,
+        session_generation: u64,
+        mutation_epoch: u64,
+    ) -> Self {
+        let owner = owner.into();
+        self.meta = Some(TargetLeaseMeta {
+            owner: owner.clone(),
+            session_generation,
+            mutation_epoch,
+            session: None,
+            epoch: Some(mutation_epoch),
+        });
+        self.owner = TargetOwner {
+            session_id: Some(owner),
+            run_id: None,
+            step_index: None,
+            process_id: std::process::id(),
+            acquired_at_ms: now_unix_ms(),
+        };
+        if let Some(path) = &self.metadata_path {
+            if let Err(error) = write_owner_metadata(path, &self.owner) {
+                tracing::warn!(
+                    "failed to update target owner metadata {}: {}",
+                    path.display(),
+                    error
+                );
+            }
+        }
+        self
+    }
+
+    /// The recorded holder, when the caller supplied one.
+    pub fn meta(&self) -> Option<&TargetLeaseMeta> {
+        self.meta.as_ref()
+    }
+
+    /// Owner that took the lease, when known.
+    pub fn owner(&self) -> Option<&str> {
+        self.meta.as_ref().map(|meta| meta.owner.as_str())
+    }
+
+    /// Session that took the lease, when known.
+    pub fn session(&self) -> Option<&str> {
+        self.meta.as_ref().and_then(|meta| meta.session.as_deref())
+    }
+
+    /// Mutation epoch this lease was taken for, when known.
+    pub fn epoch(&self) -> Option<u64> {
+        self.meta.as_ref().and_then(|meta| meta.epoch)
+    }
+
+    /// Structured session/run/step owner recorded for this lease.
+    pub fn target_owner(&self) -> &TargetOwner {
+        &self.owner
     }
 
     /// Whether the cross-process half was taken.
@@ -100,6 +260,25 @@ impl TargetLease {
     /// which is why the caller is told rather than left to assume.
     pub fn is_process_wide(&self) -> bool {
         self._file.is_some()
+    }
+}
+
+impl Drop for TargetLease {
+    fn drop(&mut self) {
+        // Remove the sidecar before the file lock drops so a new holder never
+        // reads our metadata as its own. The file lock itself stays held while
+        // this runs because fields drop after this body.
+        if let Some(path) = &self.metadata_path {
+            if let Err(error) = std::fs::remove_file(path) {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    tracing::warn!(
+                        "failed to remove target owner metadata {}: {}",
+                        path.display(),
+                        error
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -199,6 +378,14 @@ impl AppGates {
 #[derive(Default)]
 pub struct TargetLocks {
     locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
+    /// Leases that must stay held past the call that took them because
+    /// cleanup failed and input is still unavailable.
+    ///
+    /// Shared process-wide so any cleanup path — the adapter's
+    /// `cleanup_input`, the desktop-control tool — can take the retained
+    /// lease while cleaning up, instead of a second path blocking on the lock
+    /// it needs to release.
+    retained: Mutex<HashMap<String, TargetLease>>,
 }
 
 impl TargetLocks {
@@ -251,6 +438,62 @@ impl TargetLocks {
     /// [`TargetLease::is_process_wide`] rather than silently swallowed. What
     /// must not happen is proceeding as if the file lock were held.
     pub async fn lock_across_processes(&self, key: &str) -> TargetLease {
+        self.lock_across_processes_impl(
+            key,
+            Some(TargetLeaseMeta::default()),
+            TargetOwner::local(None),
+        )
+        .await
+    }
+
+    /// Like [`lock_across_processes`](Self::lock_across_processes), recording
+    /// who holds the target lease and at which mutation epoch.
+    pub async fn lock_across_processes_with_meta(
+        &self,
+        key: &str,
+        meta: TargetLeaseMeta,
+    ) -> TargetLease {
+        let owner = TargetOwner {
+            session_id: meta
+                .session
+                .clone()
+                .or_else(|| (!meta.owner.is_empty()).then(|| meta.owner.clone())),
+            run_id: None,
+            step_index: None,
+            process_id: std::process::id(),
+            acquired_at_ms: now_unix_ms(),
+        };
+        self.lock_across_processes_impl(key, Some(meta), owner)
+            .await
+    }
+
+    /// Acquire a cross-process target lock and record who owns it.
+    ///
+    /// Metadata is written only after the file lock is held, and removed on
+    /// drop while the lock is still held, so another waiter can never observe
+    /// a previous holder's owner as its own.
+    pub async fn lock_across_processes_owned(&self, key: &str, owner: TargetOwner) -> TargetLease {
+        let meta = TargetLeaseMeta {
+            owner: owner
+                .session_id
+                .clone()
+                .or_else(|| owner.run_id.clone())
+                .unwrap_or_default(),
+            session_generation: 0,
+            mutation_epoch: 0,
+            session: owner.session_id.clone(),
+            epoch: None,
+        };
+        self.lock_across_processes_impl(key, Some(meta), owner)
+            .await
+    }
+
+    async fn lock_across_processes_impl(
+        &self,
+        key: &str,
+        meta: Option<TargetLeaseMeta>,
+        owner: TargetOwner,
+    ) -> TargetLease {
         let local = self.lock_named(key).await;
         let file = match crate::platform_tools::file_lock::FileLock::acquire(
             crate::platform_tools::file_lock::lock_path(key),
@@ -269,12 +512,73 @@ impl TargetLocks {
                 None
             }
         };
+        let metadata_path = if file.is_some() {
+            let path = owner_path(key);
+            match write_owner_metadata(&path, &owner) {
+                Ok(()) => Some(path),
+                Err(error) => {
+                    tracing::warn!(
+                        "failed to record target owner metadata {}: {}",
+                        path.display(),
+                        error
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
         TargetLease {
             _local: Some(local),
             _file: file,
             key: key.to_string(),
+            meta,
+            owner,
+            metadata_path,
         }
     }
+
+    /// Keep `lease` held for `key` after the current call returns because
+    /// input cleanup failed.
+    ///
+    /// Returns any lease already retained for the key; the new one wins so a
+    /// later failure replaces an older lease rather than silently dropping
+    /// either guard while the lock state is uncertain.
+    pub fn retain_lease(&self, lease: TargetLease) -> Option<TargetLease> {
+        let key = lease.key().to_string();
+        self.retained
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(key, lease)
+    }
+
+    /// Take back a retained lease so the caller can release it after a
+    /// verified cleanup, or keep working under it while clearing the held
+    /// input.
+    pub fn take_retained_lease(&self, key: &str) -> Option<TargetLease> {
+        self.retained
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(key)
+    }
+
+    /// Whether a lease for `key` is still retained because cleanup has not
+    /// been verified.
+    pub fn has_retained_lease(&self, key: &str) -> bool {
+        self.retained
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains_key(key)
+    }
+}
+
+fn write_owner_metadata(path: &PathBuf, owner: &TargetOwner) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let bytes = serde_json::to_vec(owner)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+    std::fs::write(path, bytes)
 }
 
 #[cfg(test)]
@@ -480,5 +784,103 @@ mod tests {
         drop(lease);
         let after = crate::platform_tools::file_lock::FileLock::try_acquire(&path);
         assert!(after.is_ok(), "the file lock outlived the lease: {after:?}");
+    }
+
+    /// A lease retained after a failed cleanup keeps the lock held, can be
+    /// taken back by the cleanup path, and releases the lock once dropped
+    /// after verified cleanup.
+    #[tokio::test]
+    async fn a_retained_lease_keeps_the_lock_until_cleanup_takes_it() {
+        let locks = TargetLocks::default();
+        let key = "test-retained-desktop-leases";
+        let lease = locks.lock_across_processes(key).await;
+        let replaced = locks.retain_lease(lease);
+        assert!(replaced.is_none(), "an unexpected previous retained lease");
+        assert!(locks.has_retained_lease(key));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), locks.lock_named(key))
+                .await
+                .is_err(),
+            "a retained lease did not keep the local lock held"
+        );
+
+        let taken = locks.take_retained_lease(key);
+        assert!(taken.is_some(), "the retained lease could not be taken back");
+        assert!(!locks.has_retained_lease(key));
+        drop(taken);
+        let reacquired = tokio::time::timeout(Duration::from_millis(500), locks.lock_named(key))
+            .await
+            .expect("the lock stayed held after the retained lease was dropped");
+        drop(reacquired);
+    }
+
+    /// The cross-process lease records who owns the target while it is held
+    /// and removes that sidecar before releasing the file lock.
+    #[tokio::test]
+    async fn owner_metadata_is_visible_while_held_and_removed_on_drop() {
+        let key = format!("test-target-owner-sidecar-{}", std::process::id());
+        let path = owner_path(&key);
+        if path.exists() {
+            std::fs::remove_file(&path).expect("remove stale owner sidecar");
+        }
+
+        let owner = TargetOwner::local(Some("session-a".to_string()))
+            .with_run("run-7")
+            .with_step(4);
+        let locks = TargetLocks::default();
+        assert_eq!(read_owner_metadata(&key), None);
+
+        let lease = locks.lock_across_processes_owned(&key, owner.clone()).await;
+        assert_eq!(lease.target_owner(), &owner);
+        assert!(lease.is_process_wide(), "the file lock half was not taken");
+        assert!(path.exists(), "owner sidecar was not written");
+        assert_eq!(read_owner_metadata(&key), Some(owner.clone()));
+        assert_eq!(owner.process_id, std::process::id());
+        assert!(owner.acquired_at_ms > 0);
+
+        drop(lease);
+        assert!(!path.exists(), "owner sidecar outlived the lease");
+        assert_eq!(read_owner_metadata(&key), None);
+    }
+
+    #[test]
+    fn owner_builders_and_logical_identity_ignore_process_and_timestamp() {
+        let base = TargetOwner::local(Some("s-1".to_string()))
+            .with_run("r-1")
+            .with_step(2);
+        assert_eq!(base.session_id.as_deref(), Some("s-1"));
+        assert_eq!(base.run_id.as_deref(), Some("r-1"));
+        assert_eq!(base.step_index, Some(2));
+
+        let mut restarted = base.clone();
+        restarted.process_id = base.process_id.wrapping_add(1);
+        restarted.acquired_at_ms = base.acquired_at_ms.saturating_add(1);
+        assert!(
+            base.same_logical_owner(&restarted),
+            "a restarted process resuming the same run is the same logical owner"
+        );
+
+        let mut other_session = base.clone();
+        other_session.session_id = Some("s-2".to_string());
+        assert!(!base.same_logical_owner(&other_session));
+
+        let mut other_run = base.clone();
+        other_run.run_id = Some("r-2".to_string());
+        assert!(!base.same_logical_owner(&other_run));
+
+        let mut other_step = base.clone();
+        other_step.step_index = Some(3);
+        assert!(!base.same_logical_owner(&other_step));
+
+        let input = crate::platform_windows::input::InputOwner::new(
+            Some("s-9".to_string()),
+            Some("r-9".to_string()),
+            Some(5),
+        );
+        let derived = TargetOwner::from_input(&input);
+        assert_eq!(derived.session_id.as_deref(), Some("s-9"));
+        assert_eq!(derived.run_id.as_deref(), Some("r-9"));
+        assert_eq!(derived.step_index, Some(5));
+        assert_eq!(derived.process_id, std::process::id());
     }
 }

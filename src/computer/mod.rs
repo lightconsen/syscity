@@ -20,6 +20,8 @@ use std::sync::Arc;
 
 use crate::tools::ToolRegistry;
 
+/// Production Assessor model backed by the shared model router.
+pub mod assessor_model;
 pub mod driver;
 /// Clients for a desktop that lives on another machine — the benchmark
 /// harnesses (OSWorld, Cua Bench) own the VM and this side drives it.
@@ -35,15 +37,54 @@ pub mod platform;
 
 pub use syscity_computer::*;
 
+/// Options controlling how the platform adapter is created.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AdapterOptions {
+    /// Whether starting a private headless display (Xvfb on Linux) is
+    /// explicitly permitted when no physical display server is present.
+    ///
+    /// Off by default: an implicit Xvfb would turn a server with no desktop
+    /// into an isolated target the operator never asked for.
+    pub allow_headless: bool,
+}
+
+impl AdapterOptions {
+    /// Derive creation options from `[computer]` configuration.
+    pub fn from_computer_config(config: &crate::config::ComputerConfig) -> Self {
+        Self {
+            allow_headless: config.headless.enabled,
+        }
+    }
+}
+
+/// Whether adapter creation may proceed given display-server availability.
+///
+/// A present display server always proceeds; otherwise a private headless
+/// display starts only when explicitly enabled (`--headless` or
+/// `[computer.headless] enabled = true`).
+pub fn permits_headless_start(has_display: bool, allow_headless: bool) -> bool {
+    has_display || allow_headless
+}
+
+/// Create the appropriate adapter for the current platform with default
+/// options (no implicit headless display).
+pub async fn create_adapter(registry: Arc<ToolRegistry>) -> Result<Box<dyn ComputerAdapter>> {
+    create_adapter_with_options(registry, AdapterOptions::default()).await
+}
+
 /// Create the appropriate adapter for the current platform.
 ///
 /// - macOS → `MacosComputerAdapter`
 /// - Windows → `WindowsComputerAdapter`
 /// - Linux + X11 → `X11ComputerAdapter`
 /// - Linux + Wayland → `WaylandComputerAdapter`
-/// - Linux headless → `HeadlessComputerAdapter` (starts Xvfb when available)
+/// - Linux with no display server → refusal unless `options.allow_headless`
+///   is set, in which case `HeadlessComputerAdapter` starts Xvfb
 #[allow(unreachable_code, unused_variables)] // mobile targets take none of the platform arms
-pub async fn create_adapter(_registry: Arc<ToolRegistry>) -> Result<Box<dyn ComputerAdapter>> {
+pub async fn create_adapter_with_options(
+    _registry: Arc<ToolRegistry>,
+    options: AdapterOptions,
+) -> Result<Box<dyn ComputerAdapter>> {
     let backend: Arc<dyn syscity_computer::backend::PlatformBackend> = Arc::new(
         syscity_computer::backend::NativePlatformBackend::new(crate::dirs::workspace_data_dir()),
     );
@@ -59,6 +100,15 @@ pub async fn create_adapter(_registry: Arc<ToolRegistry>) -> Result<Box<dyn Comp
 
     #[cfg(target_os = "linux")]
     {
+        let has_display = syscity_computer::has_display_server();
+        if !permits_headless_start(has_display, options.allow_headless) {
+            return Err(ComputerError::UnsupportedPlatform(
+                "no display server (DISPLAY or WAYLAND_DISPLAY) is available; desktop \
+                 automation requires a display, or explicit headless mode (--headless or \
+                 [computer.headless] enabled = true)"
+                    .to_string(),
+            ));
+        }
         return platform_linux::create(backend).await;
     }
 
@@ -92,9 +142,11 @@ mod tests {
                 children: vec![],
                 children_count: None,
                 truncated: false,
+                protected: false,
             }],
             children_count: None,
             truncated: false,
+            protected: false,
         };
 
         let btn = tree.find_by_role("button");
@@ -116,6 +168,7 @@ mod tests {
             children: vec![],
             children_count: None,
             truncated: false,
+            protected: false,
         };
         assert_eq!(el.center(), Some(Point::new(60, 45)));
     }
@@ -133,6 +186,7 @@ mod tests {
             children,
             children_count,
             truncated,
+            protected: false,
         }
     }
 
@@ -207,5 +261,21 @@ mod tests {
         let target = ClickTarget::Coordinate(Point::new(100, 200));
         let json = serde_json::to_string(&target).unwrap();
         assert!(json.contains("coordinate"));
+    }
+
+    #[test]
+    fn headless_start_requires_a_display_or_explicit_opt_in() {
+        assert!(permits_headless_start(true, false));
+        assert!(permits_headless_start(true, true));
+        assert!(!permits_headless_start(false, false));
+        assert!(permits_headless_start(false, true));
+    }
+
+    #[test]
+    fn adapter_options_follow_the_headless_config_flag() {
+        let mut computer = crate::config::ComputerConfig::default();
+        assert!(!AdapterOptions::from_computer_config(&computer).allow_headless);
+        computer.headless.enabled = true;
+        assert!(AdapterOptions::from_computer_config(&computer).allow_headless);
     }
 }

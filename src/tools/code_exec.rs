@@ -986,7 +986,8 @@ mod tests {
     #[tokio::test]
     async fn test_execute_python_simple() {
         let tool = CodeExecutionTool::new();
-        let ctx = ToolContext::new("user1", "conv1");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = ToolContext::new("user1", "conv1").with_workspace_root(dir.path().to_path_buf());
         let args = serde_json::json!({"code": "print('hello world')"});
         let result = tool.execute(args, &ctx).await.unwrap();
         assert!(result.success);
@@ -996,7 +997,8 @@ mod tests {
     #[tokio::test]
     async fn test_execute_python_error() {
         let tool = CodeExecutionTool::new();
-        let ctx = ToolContext::new("user1", "conv1");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = ToolContext::new("user1", "conv1").with_workspace_root(dir.path().to_path_buf());
         let args = serde_json::json!({"code": "raise ValueError('boom')"});
         let result = tool.execute(args, &ctx).await.unwrap();
         assert!(!result.success);
@@ -1015,7 +1017,8 @@ mod tests {
         }
 
         let tool = CodeExecutionTool::new();
-        let ctx = ToolContext::new("user1", "conv1");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = ToolContext::new("user1", "conv1").with_workspace_root(dir.path().to_path_buf());
         let args = serde_json::json!({
             "code": "import time\ntime.sleep(100)",
             "timeout": 1

@@ -1,4 +1,5 @@
-//! Windows screenshot tool using PowerShell and .NET.
+//! Windows screenshot tool: native compositor capture by default, legacy
+//! PowerShell + .NET only behind the explicit rollback switch.
 
 use async_trait::async_trait;
 use base64::Engine;
@@ -9,10 +10,13 @@ use tracing::{info, warn};
 
 use crate::platform_tools::{create_schema, Tool, ToolContext, ToolExecutionResult};
 
-/// Take screenshots on Windows using PowerShell + .NET System.Drawing.
+/// Take screenshots on Windows.
 ///
-/// Falls back to `nircmd` if available. Compresses to JPEG to keep base64
-/// small.
+/// The default path uses the native capture service (screen pixels with region
+/// and cursor metadata); `SYSCITY_WINDOWS_NATIVE_CAPTURE=0` selects the legacy
+/// PowerShell + .NET `System.Drawing` capture. Native capture falls back to the
+/// legacy path only when the native runtime reports an unsupported desktop
+/// environment and no capture backend was explicitly forced.
 #[derive(Debug)]
 pub struct ScreenshotTool;
 
@@ -98,60 +102,171 @@ $bmp.Dispose()
 "#
         )
     }
-}
 
-#[async_trait]
-impl Tool for ScreenshotTool {
-    fn name(&self) -> &str {
-        "windows_screenshot"
+    #[cfg(any(target_os = "windows", test))]
+    fn requested_region(args: &Value) -> std::result::Result<Option<crate::types::Rect>, String> {
+        let Some((x, y, width, height)) = crate::platform_common::screenshot_region(args) else {
+            return Ok(None);
+        };
+        let x = i32::try_from(x).map_err(|_| format!("region x {x} is outside i32 range"))?;
+        let y = i32::try_from(y).map_err(|_| format!("region y {y} is outside i32 range"))?;
+        let width = u32::try_from(width)
+            .map_err(|_| format!("region width {width} is outside u32 range"))?;
+        let height = u32::try_from(height)
+            .map_err(|_| format!("region height {height} is outside u32 range"))?;
+        Ok(Some(crate::types::Rect::new(x, y, width, height)))
     }
 
-    fn description(&self) -> &str {
-        "Take a screenshot on Windows. Returns a base64-encoded image. Uses PowerShell + .NET \
-         System.Drawing, or nircmd if available."
+    fn flag(args: &Value, name: &str) -> bool {
+        args.get(name).and_then(Value::as_bool).unwrap_or(false)
     }
 
-    fn capabilities(&self) -> crate::platform_tools::ToolCapabilities {
-        crate::platform_tools::capabilities::observe(&["computer", "windows", "screenshot"])
-    }
-
-    fn parameters_schema(&self) -> Value {
-        create_schema(
-            "Take a screenshot",
-            serde_json::json!({
-                "window": {
-                    "type": "string",
-                    "description": "Optional window title to capture instead of full screen"
-                },
-                "region": {
-                    "type": "object",
-                    "description": "Optional region to capture, as {\"x\", \"y\", \"width\", \
-                                    \"height\"} in screen points",
-                    "properties": {
-                        "x": { "type": "integer" },
-                        "y": { "type": "integer" },
-                        "width": { "type": "integer" },
-                        "height": { "type": "integer" }
-                    },
-                    "required": ["x", "y", "width", "height"]
-                }
-            }),
-            Vec::<String>::new(),
+    /// Errors that mean the desktop environment cannot run native capture at
+    /// all. Explicitly forcing a backend disables fallback: the caller asked
+    /// for that backend and must see its failure rather than a silent switch.
+    #[cfg(any(target_os = "windows", test))]
+    fn native_fallback_eligible(
+        error: &crate::platform_windows::capture::CaptureError,
+        forced_backend: bool,
+    ) -> bool {
+        if forced_backend {
+            return false;
+        }
+        matches!(
+            error,
+            crate::platform_windows::capture::CaptureError::GeometryUnknown
+                | crate::platform_windows::capture::CaptureError::BackendUnavailable(_)
         )
     }
 
-    async fn execute(
+    #[cfg(target_os = "windows")]
+    fn native_screenshot_result(
+        captured: &crate::platform_windows::capture::CaptureResult,
+        fresh: bool,
+    ) -> ToolExecutionResult {
+        let metadata = &captured.metadata;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&captured.png);
+        let data_url = format!("data:image/png;base64,{}", b64);
+        let data = serde_json::json!({
+            "image_base64": b64,
+            "data_url": data_url,
+            "format": "png",
+            "size": captured.png.len(),
+            "width": metadata.width,
+            "height": metadata.height,
+            "capture_backend": metadata.backend.as_str(),
+            "backend_path": "native",
+            "region": metadata.region,
+            "display_id": metadata.display_id,
+            "display_scale": metadata.display_scale,
+            "scale": metadata.display_scale,
+            "include_cursor": metadata.cursor.included,
+            "cursor": {
+                "included": metadata.cursor.included,
+                "position_known": metadata.cursor.position_known,
+                "x": metadata.cursor.x,
+                "y": metadata.cursor.y,
+                "visible": metadata.cursor.visible,
+            },
+            "capture_seq": metadata.capture_seq,
+            "captured_at_ms": metadata.captured_at_ms,
+            "coordinate_space_known": metadata.coordinate_space_known,
+            "fresh": fresh,
+        });
+        ToolExecutionResult::success(format!(
+            "Screenshot captured ({} bytes, base64: {}...)",
+            captured.png.len(),
+            &data_url[..data_url.len().min(80)]
+        ))
+        .with_data(data)
+    }
+
+    fn native_capture_error(error: impl std::fmt::Display) -> ToolExecutionResult {
+        let detail = error.to_string();
+        ToolExecutionResult::error(format!("Native screenshot failed: {detail}")).with_data(
+            serde_json::json!({
+                "capture_backend": "native",
+                "backend_path": "native",
+                "error": detail,
+            }),
+        )
+    }
+
+    #[cfg(target_os = "windows")]
+    async fn try_native_capture(&self, args: &Value) -> Option<crate::Result<ToolExecutionResult>> {
+        let switches = crate::platform_windows::env::WindowsNativeSwitches::from_env();
+        if !switches.native_capture {
+            return None;
+        }
+        let include_cursor = Self::flag(args, "include_cursor");
+        let fresh = Self::flag(args, "fresh");
+        let region = match Self::requested_region(args) {
+            Ok(region) => region,
+            Err(error) => {
+                return Some(Ok(Self::native_capture_error(format!("invalid region: {error}"))));
+            }
+        };
+        let runtime = match crate::platform_windows::runtime::shared_windows_runtime() {
+            Ok(runtime) => runtime,
+            Err(error) => {
+                if switches.capture_backend.is_some() || include_cursor {
+                    return Some(Ok(Self::native_capture_error(format!(
+                        "native runtime unavailable: {error}"
+                    ))));
+                }
+                warn!(
+                    "Native Windows runtime unavailable ({error}); falling back to legacy PowerShell capture"
+                );
+                return None;
+            }
+        };
+        let window = args.get("window").and_then(Value::as_str);
+        let result = match (region, window) {
+            (Some(region), _) => runtime.capture(Some(region), include_cursor, fresh),
+            (None, Some(title)) => runtime.capture_window(title, include_cursor, fresh),
+            (None, None) => runtime.capture(None, include_cursor, fresh),
+        };
+        match result {
+            Ok(captured) => Some(Ok(Self::native_screenshot_result(&captured, fresh))),
+            Err(error)
+                if Self::native_fallback_eligible(&error, switches.capture_backend.is_some()) =>
+            {
+                if include_cursor {
+                    return Some(Ok(Self::native_capture_error(format!(
+                        "{}; include_cursor is unavailable in legacy PowerShell capture",
+                        error.detail()
+                    ))));
+                }
+                warn!(
+                    "Native Windows capture unavailable ({}); falling back to legacy PowerShell capture",
+                    error.detail()
+                );
+                None
+            }
+            Err(error) => Some(Ok(Self::native_capture_error(error.detail()))),
+        }
+    }
+
+    async fn execute_legacy(
         &self,
         args: Value,
-        _context: &ToolContext,
+        context: &ToolContext,
     ) -> crate::Result<ToolExecutionResult> {
-        let screenshot_dir = _context.workspace_root().join("files");
-        let _ = tokio::fs::create_dir_all(&screenshot_dir).await;
+        let include_cursor = Self::flag(&args, "include_cursor");
+        if include_cursor {
+            return Ok(Self::native_capture_error(
+                "include_cursor requires native Windows capture; the legacy PowerShell path cannot composite the cursor",
+            ));
+        }
+        let screenshot_dir = context.workspace_root().join("files");
+        if let Err(e) = tokio::fs::create_dir_all(&screenshot_dir).await {
+            warn!("Failed to create screenshot directory '{}': {}", screenshot_dir.display(), e);
+        }
         let temp_path =
             screenshot_dir.join(format!("screenshot_{}.png", crate::paths::ms_timestamp()));
         let temp_str = temp_path.to_string_lossy();
 
-        info!("Taking Windows screenshot: {}", temp_str);
+        info!("Taking legacy PowerShell Windows screenshot: {}", temp_str);
 
         // A region was silently ignored here: the adapter has always sent one,
         // and the copy below only ever captured `PrimaryScreen.Bounds`. That
@@ -192,6 +307,7 @@ impl Tool for ScreenshotTool {
                         e,
                     )
                 })?;
+                let (width, height) = crate::platform_common::image_dimensions(&bytes);
 
                 if let Err(e) = tokio::fs::remove_file(&temp_path).await {
                     tracing::warn!("Failed to cleanup temp file '{}': {}", temp_path.display(), e);
@@ -218,7 +334,13 @@ impl Tool for ScreenshotTool {
                     "image_base64": b64,
                     "data_url": data_url,
                     "format": format,
-                    "size": bytes.len()
+                    "size": bytes.len(),
+                    "width": width,
+                    "height": height,
+                    "capture_backend": "powershell",
+                    "backend_path": "legacy",
+                    "include_cursor": false,
+                    "fresh": true
                 })))
             }
             Ok(Ok(output)) => {
@@ -231,6 +353,68 @@ impl Tool for ScreenshotTool {
             }
             Err(_) => Ok(ToolExecutionResult::error("Screenshot timed out".to_string())),
         }
+    }
+}
+
+#[async_trait]
+impl Tool for ScreenshotTool {
+    fn name(&self) -> &str {
+        "windows_screenshot"
+    }
+
+    fn description(&self) -> &str {
+        "Take a screenshot on Windows. Returns a base64-encoded image. Uses native Windows \
+         capture by default; the legacy PowerShell + .NET System.Drawing path is available \
+         with SYSCITY_WINDOWS_NATIVE_CAPTURE=0."
+    }
+
+    fn capabilities(&self) -> crate::platform_tools::ToolCapabilities {
+        crate::platform_tools::capabilities::observe(&["computer", "windows", "screenshot"])
+    }
+
+    fn parameters_schema(&self) -> Value {
+        create_schema(
+            "Take a screenshot",
+            serde_json::json!({
+                "window": {
+                    "type": "string",
+                    "description": "Optional window title to capture instead of full screen"
+                },
+                "region": {
+                    "type": "object",
+                    "description": "Optional region to capture, as {\"x\", \"y\", \"width\", \
+                                    \"height\"} in screen points",
+                    "properties": {
+                        "x": { "type": "integer" },
+                        "y": { "type": "integer" },
+                        "width": { "type": "integer" },
+                        "height": { "type": "integer" }
+                    },
+                    "required": ["x", "y", "width", "height"]
+                },
+                "include_cursor": {
+                    "type": "boolean",
+                    "description": "Composite the cursor into the capture when supported"
+                },
+                "fresh": {
+                    "type": "boolean",
+                    "description": "Bypass any cached frame and capture the current desktop"
+                }
+            }),
+            Vec::<String>::new(),
+        )
+    }
+
+    async fn execute(
+        &self,
+        args: Value,
+        context: &ToolContext,
+    ) -> crate::Result<ToolExecutionResult> {
+        #[cfg(target_os = "windows")]
+        if let Some(result) = self.try_native_capture(&args).await {
+            return result;
+        }
+        self.execute_legacy(args, context).await
     }
 
     fn is_available(&self, _context: &ToolContext) -> bool {
@@ -303,5 +487,53 @@ mod tests {
     fn no_region_and_no_window_is_the_whole_screen() {
         let script = ScreenshotTool::capture_script(&serde_json::json!({}), "C:\\o.png");
         assert!(script.contains("PrimaryScreen.Bounds"), "{script}");
+    }
+
+    #[test]
+    fn native_region_accepts_negative_origins_and_rejects_overflow() {
+        let region = ScreenshotTool::requested_region(&serde_json::json!({
+            "region": { "x": -1920, "y": 50, "width": 800, "height": 600 }
+        }))
+        .expect("valid region");
+        assert_eq!(region, Some(crate::types::Rect::new(-1920, 50, 800, 600)));
+        assert_eq!(
+            ScreenshotTool::requested_region(&serde_json::json!({})).expect("no region"),
+            None
+        );
+        let overflow = ScreenshotTool::requested_region(&serde_json::json!({
+            "region": { "x": 3_000_000_000i64, "y": 0, "width": 10, "height": 10 }
+        }))
+        .expect_err("x out of range");
+        assert!(overflow.contains("outside i32 range"), "{overflow}");
+        let width = ScreenshotTool::requested_region(&serde_json::json!({
+            "region": { "x": 0, "y": 0, "width": 5_000_000_000i64, "height": 10 }
+        }))
+        .expect_err("width out of range");
+        assert!(width.contains("outside u32 range"), "{width}");
+    }
+
+    #[test]
+    fn native_capture_falls_back_only_for_unsupported_environment() {
+        use crate::platform_windows::capture::CaptureError;
+        assert!(ScreenshotTool::native_fallback_eligible(&CaptureError::GeometryUnknown, false));
+        assert!(ScreenshotTool::native_fallback_eligible(
+            &CaptureError::BackendUnavailable("no capture backend".to_string()),
+            false
+        ));
+        assert!(
+            !ScreenshotTool::native_fallback_eligible(
+                &CaptureError::BackendUnavailable("forced backend failed".to_string()),
+                true
+            ),
+            "a caller-forced backend must surface its failure"
+        );
+        assert!(!ScreenshotTool::native_fallback_eligible(
+            &CaptureError::TargetNotFound("minimized".to_string()),
+            false
+        ));
+        assert!(!ScreenshotTool::native_fallback_eligible(
+            &CaptureError::InvalidDimensions,
+            false
+        ));
     }
 }

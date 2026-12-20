@@ -59,6 +59,206 @@ impl ComputerSession {
             sensitive_target: false,
             reflection,
             snapshots_taken,
+            rollback_snapshot_id: None,
+            rolled_back,
+            settle_ms: None,
+            budget: Some(budget.summary()),
+            timing: StepTiming::default(),
+        }
+    }
+
+    /// A structured refusal that carries a stable refusal code, optional
+    /// occluder and the app that would have received the action.
+    ///
+    /// Nothing was delivered, so the retry disposition is `Safe` and the step
+    /// is accounted as `Refused`: it does not count toward auto-rollback.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn coded_refusal_outcome(
+        &self,
+        action: DesktopAction,
+        code: &str,
+        reason: &str,
+        recovery: &str,
+        rung: Rung,
+        tried: Vec<Rung>,
+        occluder: Option<crate::types::Occluder>,
+        current_app: Option<String>,
+        snapshots_taken: usize,
+        budget: &StepBudget,
+    ) -> StepOutcome {
+        let mut evidence = crate::ActionEvidence::new(rung, ActionEffect::Refused)
+            .with_delivery(crate::DeliveryDisposition::NotDelivered)
+            .with_recovery(recovery.to_string())
+            .with_tried(tried);
+        if let Some(occluder) = occluder.clone() {
+            evidence = evidence.with_occluder(occluder);
+        }
+        evidence.escalation = None;
+        let mut data = serde_json::json!({
+            "refusal_code": code,
+            "reason": reason,
+            "recovery": recovery,
+        });
+        if let Some(obj) = data.as_object_mut() {
+            if let Some(occluder) = occluder.as_ref() {
+                obj.insert(
+                    "occluder".to_string(),
+                    serde_json::to_value(occluder).unwrap_or_default(),
+                );
+            }
+            if let Some(app) = current_app.as_ref() {
+                obj.insert("current_app".to_string(), serde_json::json!(app));
+            }
+        }
+        let mut result = ActionResult::error(format!("refused: {reason} — {recovery}"))
+            .with_data(data)
+            .with_evidence(evidence.clone());
+        // The refusal is visible to a caller that only reads `result.data`;
+        // `with_evidence` does not overwrite the fields inserted above.
+        if let Some(obj) = result.data.as_mut().and_then(|d| d.as_object_mut()) {
+            obj.insert("refusal_code".to_string(), serde_json::json!(code));
+        }
+        let verification = StepVerification::Unverifiable;
+        let (rolled_back, reflection) = self
+            .account(&action, &result, verification, ActionEffect::Refused)
+            .await;
+        StepOutcome {
+            action,
+            result,
+            verification,
+            evidence: Some(evidence),
+            state_after: None,
+            screenshot_before: None,
+            diff: None,
+            sensitive_before: Vec::new(),
+            sensitive_after: self.sensitive_findings().await,
+            sensitive_target: false,
+            reflection,
+            snapshots_taken,
+            rollback_snapshot_id: None,
+            rolled_back,
+            settle_ms: None,
+            budget: Some(budget.summary()),
+            timing: StepTiming::default(),
+        }
+    }
+
+    /// A preflight-refused step: nothing was dispatched, so nothing failed.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn preflight_refused_outcome(
+        &self,
+        action: DesktopAction,
+        rung: Rung,
+        refusal: PreflightRefusal,
+        tried: Vec<Rung>,
+        binding: Option<ObservationBinding>,
+        epoch: u64,
+        snapshots_taken: usize,
+        budget: &StepBudget,
+    ) -> StepOutcome {
+        self.record_preflight_refusal(Some(refusal.clone())).await;
+        let message = refusal.message();
+        let recovery = refusal.recovery.clone();
+        let reason = refusal.code.clone();
+        let cleanup = if self.input_ready().await {
+            CleanupState::NotNeeded
+        } else {
+            CleanupState::Pending
+        };
+        let mut evidence = crate::ActionEvidence::new(rung, ActionEffect::Refused)
+            .with_delivery(crate::DeliveryDisposition::NotDelivered)
+            .with_recovery(recovery.clone())
+            .with_tried(tried)
+            .with_preflight_refusal(refusal.clone())
+            .with_observation(binding, epoch)
+            .with_dispatched(false)
+            .with_cleanup(cleanup);
+        evidence.escalation = None;
+        if let Some(occluder) = refusal.occluder {
+            evidence.occluder = Some(occluder);
+        }
+        let mut result = ActionResult::error(message).with_data(serde_json::json!({
+            "refusal_code": reason.clone(),
+            "reason": reason,
+            "recovery": recovery,
+        }));
+        result.evidence = Some(evidence.clone());
+        let verification = StepVerification::Unverifiable;
+        let (rolled_back, reflection) = self
+            .account(&action, &result, verification, ActionEffect::Refused)
+            .await;
+        StepOutcome {
+            action,
+            result,
+            verification,
+            evidence: Some(evidence),
+            state_after: None,
+            screenshot_before: None,
+            diff: None,
+            sensitive_before: Vec::new(),
+            sensitive_after: self.sensitive_findings().await,
+            sensitive_target: false,
+            reflection,
+            snapshots_taken,
+            rollback_snapshot_id: self.last_rollback_snapshot_id().await,
+            rolled_back,
+            settle_ms: None,
+            budget: Some(budget.summary()),
+            timing: StepTiming::default(),
+        }
+    }
+
+    /// A mutating dispatch that errored or timed out after reaching the
+    /// backend: side effects may have happened, so delivery is uncertain and
+    /// retrying is unsafe until a fresh observation.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn uncertain_mutation_outcome(
+        &self,
+        action: DesktopAction,
+        rung: Rung,
+        error: ComputerError,
+        safe_backend: Option<String>,
+        binding: Option<ObservationBinding>,
+        epoch: u64,
+        tried: Vec<Rung>,
+        snapshots_taken: usize,
+        budget: &StepBudget,
+    ) -> StepOutcome {
+        let recovery = "the action may have partly happened — re-observe the screen before \
+                        deciding whether to act again; do not retry blindly";
+        let mut evidence = crate::ActionEvidence::new(rung, ActionEffect::Unverifiable)
+            .with_uncertain_mutation(None)
+            .with_recovery(recovery.to_string())
+            .with_tried(tried)
+            .with_observation(binding, epoch)
+            .with_cleanup(CleanupState::Pending);
+        if let Some(backend) = safe_backend {
+            evidence = evidence.with_native_backend(backend);
+        }
+        evidence.escalation = None;
+        let mut result = ActionResult::error(format!(
+            "uncertain: mutation may have partly happened ({error}) — {recovery}"
+        ))
+        .with_data(serde_json::json!({ "uncertain": true }));
+        result.evidence = Some(evidence.clone());
+        let verification = StepVerification::Unverifiable;
+        let (rolled_back, reflection) = self
+            .account(&action, &result, verification, ActionEffect::Unverifiable)
+            .await;
+        StepOutcome {
+            action,
+            result,
+            verification,
+            evidence: Some(evidence),
+            state_after: None,
+            screenshot_before: None,
+            diff: None,
+            sensitive_before: Vec::new(),
+            sensitive_after: self.sensitive_findings().await,
+            sensitive_target: false,
+            reflection,
+            snapshots_taken,
+            rollback_snapshot_id: self.last_rollback_snapshot_id().await,
             rolled_back,
             settle_ms: None,
             budget: Some(budget.summary()),
@@ -99,6 +299,18 @@ impl ComputerSession {
             (state.consecutive_failures, state.consecutive_failures as u32)
         };
 
+        // Share the action evidence with the rollback manager without tying
+        // it to snapshots: file rollback stays independent, but the manager
+        // keeps what each accounted action established.
+        let observed_evidence = result
+            .evidence
+            .clone()
+            .unwrap_or_else(|| score_evidence(verification, None));
+        if let Some(ref mgr) = self.rollback_manager {
+            let mut manager = mgr.lock().await;
+            manager.record_action_evidence(observed_evidence);
+        }
+
         if verification == StepVerification::Failed {
             let analysis = self.reflection.analyze_failure(
                 &VerificationCriteria::Success,
@@ -130,6 +342,18 @@ impl ComputerSession {
                     }
                 }
             }
+        }
+
+        // Refusals also feed reflection: the next decision should see why the
+        // boundary said no and what recovery it asked for, without counting
+        // the refusal as a failed action or triggering auto-rollback.
+        if effect == ActionEffect::Refused && reflection.is_none() {
+            reflection = Some(self.reflection.analyze_failure(
+                &VerificationCriteria::Success,
+                action,
+                result,
+                attempt,
+            ));
         }
 
         (rolled_back, reflection)
@@ -183,7 +407,7 @@ pub fn score_evidence(
 
     // The delivery disposition follows the final effect: an effect that was
     // observed is a delivery that was verified, whatever the driver thought.
-    let delivery = match effect {
+    let mut delivery = match effect {
         ActionEffect::Confirmed => crate::DeliveryDisposition::DeliveredVerified,
         ActionEffect::Refused => crate::DeliveryDisposition::NotDelivered,
         ActionEffect::SuspectedNoop | ActionEffect::Partial => {
@@ -204,6 +428,14 @@ pub fn score_evidence(
         }
     };
 
+    let mutation_uncertain = driver.is_some_and(|d| {
+        d.delivery == crate::DeliveryDisposition::DeliveryUncertain
+            || d.mutation_may_have_occurred == Some(true)
+    });
+    if mutation_uncertain {
+        delivery = crate::DeliveryDisposition::DeliveryUncertain;
+    }
+
     let escalation = match (effect, rung) {
         // Partial and Refused never escalate: one already changed the screen,
         // the other never ran; another rung either doubles or repeats.
@@ -219,7 +451,7 @@ pub fn score_evidence(
         (ActionEffect::Unverifiable, _) => None,
     };
 
-    crate::ActionEvidence {
+    let mut evidence = crate::ActionEvidence {
         rung,
         effect,
         delivery,
@@ -228,5 +460,31 @@ pub fn score_evidence(
         tried,
         recovery: driver.and_then(|d| d.recovery.clone()),
         occluder: driver.and_then(|d| d.occluder.clone()),
+        cleanup: driver.and_then(|d| d.cleanup),
+        dispatched: driver.and_then(|d| d.dispatched),
+        mutation_may_have_occurred: driver.and_then(|d| d.mutation_may_have_occurred),
+        accepted_prefix: driver.and_then(|d| d.accepted_prefix),
+        backend: driver.and_then(|d| d.backend.clone()),
+        preflight_refusal: driver.and_then(|d| d.preflight_refusal.clone()),
+        observation: driver.and_then(|d| d.observation.clone()),
+        mutation_epoch: driver.and_then(|d| d.mutation_epoch),
+        held_input: driver.and_then(|d| d.held_input.clone()),
+        rollback_snapshot_id: driver.and_then(|d| d.rollback_snapshot_id.clone()),
+    };
+    // An adapter that admitted the delivery outcome is uncertain is never
+    // upgraded to a confirmed delivery by a missing observation and is never
+    // marked safe to retry. Its escalation disposition is still scored from
+    // the rung/effect above: a pixel delivery that may have landed has no
+    // safer fallback, which the escalation ceiling reports instead of
+    // pretending the outcome is known.
+    if driver_delivery == crate::DeliveryDisposition::DeliveryUncertain
+        && evidence.effect != ActionEffect::Refused
+    {
+        if evidence.effect != ActionEffect::Confirmed {
+            evidence.effect = ActionEffect::Unverifiable;
+        }
+        evidence.delivery = crate::DeliveryDisposition::DeliveryUncertain;
+        evidence.retry = crate::RetryDisposition::Unsafe;
     }
+    evidence
 }

@@ -32,6 +32,8 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use serde::{Deserialize, Serialize};
+
 use crate::types::{AxAction, ClickTarget, Point, Tri, UiElement};
 
 /// Monotonic snapshot counter, process-wide.
@@ -124,7 +126,7 @@ pub fn find_by_path<'a>(roots: &'a [UiElement], path: &[usize]) -> Option<&'a Ui
 
 /// An element resolved from a snapshot, with everything an action rung needs:
 /// where it is, and how to address it again inside its application.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResolvedElement {
     pub id: String,
     pub role: String,
@@ -148,6 +150,8 @@ pub struct ResolvedElement {
     /// must not turn into a pre-check that rejects a perfectly clickable
     /// control.
     pub enabled: Tri,
+    /// Platform-marked protected/sensitive control (password input etc.).
+    pub protected: bool,
 }
 
 impl ResolvedElement {
@@ -161,6 +165,7 @@ impl ResolvedElement {
             path,
             actions: element.actions.clone(),
             enabled: element.enabled,
+            protected: element.protected,
         }
     }
 
@@ -189,7 +194,7 @@ impl ResolvedElement {
 }
 
 /// Where an action should be aimed, and what the caller may do about it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActionTarget {
     /// The point to aim at, when the target has one.
     ///
@@ -778,6 +783,7 @@ mod tests {
             children: vec![],
             children_count: None,
             truncated: false,
+            protected: false,
         }
     }
 

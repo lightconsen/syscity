@@ -33,9 +33,13 @@ use crate::computer::run_registry::{finalize, ComputerRun, RunPhase};
 use crate::computer::tree_budget::prune;
 use crate::computer::types::{ActionEffect, Rung};
 use crate::computer::use_loop::{
-    ComputerUseLoop, LoopConfig, LoopDecision, LoopResult, LoopState, StepRecord, StepVerification,
+    ComputerUseLoop, LoopConfig, LoopDecision, LoopResult, LoopState, ResumePosture, StepRecord,
+    StepVerification,
 };
-use crate::computer::{ComputerAdapter, ComputerError, Screenshot};
+use crate::computer::{
+    rejection_message, Assessment, Assessor, ComputerAdapter, ComputerError, DesktopAuthority,
+    GateAction, RunBlockers, Screenshot,
+};
 
 /// How many unparseable answers a run tolerates before it asks for a person.
 ///
@@ -159,6 +163,13 @@ pub struct RunPlan {
     /// The conversation the run belongs to, which an inherited grant is
     /// checked against.
     pub conversation_id: String,
+    /// Optional goal-level Assessor. Only completion (`Done`) invokes it; no
+    /// per-step cost is incurred and ordinary chat never constructs a run.
+    pub assessor: Option<Assessor>,
+    /// Admission boundary shared with other desktop sessions. `None` uses the
+    /// process-wide [`DesktopAuthority::global`]; tests and embedded callers
+    /// can pass a fresh authority to stay isolated.
+    pub desktop_authority: Option<DesktopAuthority>,
 }
 
 /// The outcome of a run, as the caller reports it.
@@ -180,6 +191,9 @@ pub struct RunOutcome {
     pub stop_reason: StopReason,
     /// Present when the run stopped without meeting the goal.
     pub handoff: Option<crate::computer::handoff::HandoffNote>,
+    /// Goal-level assessment, when the optional Assessor ran.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub assessment: Option<Assessment>,
 }
 
 impl RunOutcome {
@@ -321,7 +335,22 @@ async fn run_loop(
         .filter(|c| c.is_resumable())
         .map(|c| c.resume_state())
         .unwrap_or_default();
+    let resume_posture = plan
+        .checkpoint
+        .as_ref()
+        .filter(|c| c.is_resumable())
+        .map(|c| ResumePosture {
+            mutation_epoch: c.resume_mutation_epoch(),
+            held_input: c.held_input.clone(),
+        });
+    let desktop_authority = plan
+        .desktop_authority
+        .clone()
+        .unwrap_or_else(|| DesktopAuthority::global().clone());
     let mut computer_loop = ComputerUseLoop::new(plan.adapter.clone())
+        // Every desktop session in the gateway shares one admission boundary,
+        // so two runs cannot interleave input on the same desktop.
+        .with_desktop_authority(desktop_authority)
         .with_config(plan.loop_config)
         // Every step gets a ceiling; without one a single hung adapter call
         // could hold a run forever. 120 s matches the computer tool's default
@@ -331,6 +360,17 @@ async fn run_loop(
         .with_read_back(plan.read_back.clone())
         .with_approval_provenance(plan.approved_by.clone(), plan.conversation_id.clone())
         .with_execution_controller(controller.clone());
+    // The checkpoint is also the session's durable posture sink: pending
+    // held-input state must reach disk before each native dispatch so a
+    // cancelled or killed worker cannot resume into a held gesture.
+    if let Some(checkpointer) = checkpointer.as_ref() {
+        computer_loop = computer_loop
+            .with_posture_sink(checkpointer.clone())
+            .with_checkpointer(checkpointer.clone());
+    }
+    if let Some(posture) = resume_posture {
+        computer_loop = computer_loop.with_resume_posture(posture);
+    }
     if !plan.snapshot_paths.is_empty() {
         match crate::computer::RollbackManager::new() {
             Ok(manager) => {
@@ -384,6 +424,10 @@ async fn run_loop(
     let closure_vision = vision.clone();
     let closure_observer = observer.clone();
     let closure_checkpointer = checkpointer.clone();
+    let assessor = plan.assessor;
+    let closure_assessor = assessor.clone();
+    let assessment_slot: Arc<Mutex<Option<Assessment>>> = Arc::new(Mutex::new(None));
+    let closure_assessment = assessment_slot.clone();
     let goal = run.goal.clone();
 
     let decided = computer_loop
@@ -397,6 +441,8 @@ async fn run_loop(
             let parse_failures = closure_failures.clone();
             let our_stop = closure_stop.clone();
             let vision = closure_vision.clone();
+            let assessor = closure_assessor.clone();
+            let assessment_slot = closure_assessment.clone();
             async move {
                 // Announce the step that just finished (the first iteration
                 // has none). Doing it here means the report carries the
@@ -443,7 +489,7 @@ async fn run_loop(
                 )
                 .await;
 
-                match driver.decide_reporting(&state, &ctx).await {
+                let decision = match driver.decide_reporting(&state, &ctx).await {
                     Ok(report) => {
                         parse_failures.store(0, std::sync::atomic::Ordering::Release);
                         record_decision(&budget, &run, &report).await;
@@ -454,6 +500,12 @@ async fn run_loop(
                         Ok(rewrite_vision_target(report.decision, ctx.vision.as_ref()))
                     }
                     Err(e) => handle_driver_error(e, &parse_failures, &our_stop, &run).await,
+                }?;
+                if let Some(assessor) = assessor.as_ref() {
+                    Ok(gate_completion(decision, &state, assessor, &assessment_slot, &our_stop)
+                        .await)
+                } else {
+                    Ok(decision)
                 }
             }
         })
@@ -462,6 +514,15 @@ async fn run_loop(
     // The loop is done; report any step it executed after the last decision.
     announce_new_steps(&run, &decided.history, observer.as_ref(), checkpointer.as_ref(), &budget)
         .await;
+
+    let assessment = assessment_slot.lock().await.clone();
+    if let Some(assessment) = assessment.as_ref() {
+        run.update(|s| s.assessment = Some(assessment.clone()))
+            .await;
+        if let Some(checkpointer) = checkpointer.as_ref() {
+            checkpointer.record_assessment(assessment.clone()).await;
+        }
+    }
 
     let runtime_state = controller.current_state().await;
     let stop_reason = {
@@ -508,9 +569,45 @@ async fn run_loop(
             tokens_out: spent.tokens_out(),
             stop_reason,
             handoff,
+            assessment,
         },
         spent,
     ))
+}
+
+/// Gate a model's `Done` decision through the optional Assessor. Any other
+/// decision passes through untouched, so no per-step assessment cost exists.
+async fn gate_completion(
+    decision: LoopDecision,
+    state: &LoopState,
+    assessor: &Assessor,
+    slot: &Mutex<Option<Assessment>>,
+    our_stop: &Mutex<Option<StopReason>>,
+) -> LoopDecision {
+    if !matches!(decision, LoopDecision::Done { .. })
+        || !assessor.should_assess(state.history.len())
+    {
+        return decision;
+    }
+    let assessment = assessor
+        .assess(&state.goal, &state.steers, &state.history, &RunBlockers::default())
+        .await;
+    let accepted = assessment.accepted_done;
+    let gate = assessment.gate_action;
+    let message = rejection_message(&assessment);
+    *slot.lock().await = Some(assessment);
+    if accepted {
+        return decision;
+    }
+    *our_stop.lock().await = Some(StopReason::NeedHelp);
+    let next = match gate {
+        GateAction::AskHuman => "ask a person",
+        GateAction::Continue => "continue observing/cleaning up",
+        GateAction::Replan | GateAction::AcceptDone => "replan",
+    };
+    LoopDecision::NeedHelp {
+        reason: format!("{message}; next: {next}"),
+    }
 }
 
 /// Read the screen for one step: the tree, whether it is whole, and a capture.
@@ -858,6 +955,33 @@ async fn announce_new_steps(
                 // click was "unchecked", never that its change landed away
                 // from where it pointed.
                 aim_missed: record.aim_missed,
+                mutation_epoch: record
+                    .result
+                    .evidence
+                    .as_ref()
+                    .and_then(|e| e.mutation_epoch),
+                backend: record
+                    .result
+                    .evidence
+                    .as_ref()
+                    .and_then(|e| e.backend.clone()),
+                observation: record
+                    .result
+                    .evidence
+                    .as_ref()
+                    .and_then(|e| e.observation.clone()),
+                cleanup: record.result.evidence.as_ref().and_then(|e| e.cleanup),
+                held_input: record
+                    .result
+                    .evidence
+                    .as_ref()
+                    .and_then(|e| e.held_input.clone()),
+                rollback_snapshot_id: record
+                    .result
+                    .evidence
+                    .as_ref()
+                    .and_then(|e| e.rollback_snapshot_id.clone()),
+                evidence: record.result.evidence.clone(),
             };
             let spent = { budget.lock().await.clone() };
             checkpointer.step(&completed, &spent).await;
@@ -1298,6 +1422,7 @@ mod tests {
                 children: Vec::new(),
                 children_count: None,
                 truncated: self.tree_incomplete,
+                protected: false,
             }])
         }
 
@@ -1380,6 +1505,8 @@ mod tests {
             // that reaches no registry, so nothing inherits this.
             approved_by: String::new(),
             conversation_id: String::new(),
+            assessor: None,
+            desktop_authority: Some(DesktopAuthority::new()),
         }
     }
 
@@ -1417,6 +1544,132 @@ mod tests {
         assert_eq!(outcome.images_attached, 0);
         assert_eq!(outcome.stop_reason, StopReason::Done);
         assert!(outcome.handoff.is_none(), "a finished run needs no handover");
+    }
+
+    /// The optional Assessor gate is connected to the real run loop: when the
+    /// model claims done citing evidence the current run does not have, the
+    /// run is stopped as `NeedHelp`, not reported as success, and the rejected
+    /// assessment travels back on the outcome.
+    #[tokio::test]
+    async fn assessor_gate_rejects_a_false_done_claim() {
+        let provider = ScriptedProvider::new(vec![
+            click_answer(),
+            r#"{"decision": "done", "message": "opened it"}"#,
+        ]);
+        let adapter = FakeDesktop::new(false);
+        let model = crate::computer::MockAssessorModel::new()
+            .satisfy("req-1", vec!["forged-evidence".to_string()]);
+        let assessor = Assessor::new(crate::computer::AssessorConfig {
+            enabled: true,
+            min_steps: 0,
+            ..Default::default()
+        })
+        .with_model(Arc::new(model));
+        let run = ComputerRun::new("r1", "open the calculator");
+        let mut plan = fast_plan(provider, adapter, 4, true);
+        plan.assessor = Some(assessor);
+
+        let outcome = execute(run, plan).await.expect("the run machinery works");
+
+        assert!(!outcome.success, "a false done claim must not succeed");
+        assert_eq!(outcome.stop_reason, StopReason::NeedHelp);
+        let assessment = outcome.assessment.expect("rejected assessment is recorded");
+        assert!(!assessment.accepted_done);
+        assert!(
+            matches!(assessment.gate_action, GateAction::Continue | GateAction::Replan),
+            "rejected completion must ask to continue or replan, got {:?}",
+            assessment.gate_action
+        );
+        assert!(
+            assessment
+                .reasons
+                .iter()
+                .any(|r| r.contains("unknown evidence")),
+            "forged evidence must be named: {:?}",
+            assessment.reasons
+        );
+    }
+
+    /// The gate is skipped until `min_steps` is reached: a short run does not
+    /// pay for an assessment at all.
+    #[tokio::test]
+    async fn assessor_gate_does_not_run_before_min_steps() {
+        let provider = ScriptedProvider::new(vec![
+            click_answer(),
+            r#"{"decision": "done", "message": "opened it"}"#,
+        ]);
+        let adapter = FakeDesktop::new(false);
+        let assessor = Assessor::new(crate::computer::AssessorConfig {
+            enabled: true,
+            min_steps: 5,
+            ..Default::default()
+        });
+        let run = ComputerRun::new("r1", "open the calculator");
+        let mut plan = fast_plan(provider.clone(), adapter, 4, true);
+        plan.assessor = Some(assessor);
+
+        let outcome = execute(run, plan).await.expect("the run machinery works");
+
+        assert!(outcome.success, "{}", outcome.message);
+        assert!(outcome.assessment.is_none(), "below min_steps there is no assessment");
+        assert_eq!(provider.calls(), 2, "no extra model call for assessment");
+    }
+
+    /// Positive path of the gate: a verified step's `step-1` evidence is
+    /// eligible, so a fully satisfied checklist citing it passes and `Done`
+    /// survives the gate.
+    #[tokio::test]
+    async fn assessor_gate_accepts_verified_current_run_evidence() {
+        let step = StepRecord {
+            step: 1,
+            action: crate::computer::DesktopAction::Screenshot { region: None },
+            result: ActionResult::success("captured"),
+            verification: StepVerification::Verified,
+            screenshot_before: None,
+            screenshot_after: None,
+            snapshots_taken: 0,
+            sensitive: false,
+            aim_missed: None,
+        };
+        let state = LoopState {
+            step: 1,
+            goal: "open the calculator".to_string(),
+            screenshot: Screenshot::new(String::new(), 0, 0),
+            capture_error: None,
+            history: vec![step],
+            last_verified: Some(true),
+            last_error: None,
+            consecutive_failures: 0,
+            capture_region: None,
+            steers: Vec::new(),
+        };
+        let model =
+            crate::computer::MockAssessorModel::new().satisfy("req-1", vec!["step-1".to_string()]);
+        let assessor = Assessor::new(crate::computer::AssessorConfig {
+            enabled: true,
+            min_steps: 0,
+            ..Default::default()
+        })
+        .with_model(Arc::new(model));
+        let slot = Mutex::new(None);
+        let stop = Mutex::new(None);
+
+        let decision = gate_completion(
+            LoopDecision::Done {
+                message: "opened it".to_string(),
+            },
+            &state,
+            &assessor,
+            &slot,
+            &stop,
+        )
+        .await;
+
+        assert!(matches!(decision, LoopDecision::Done { .. }));
+        let assessment = slot.lock().await.clone().expect("assessment recorded");
+        assert!(assessment.accepted_done);
+        assert_eq!(assessment.gate_action, GateAction::AcceptDone);
+        assert!(stop.lock().await.is_none(), "an accepted completion sets no override");
     }
 
     /// An incomplete tree asks for an image, and the image ceiling stops it

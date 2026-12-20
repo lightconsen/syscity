@@ -38,6 +38,86 @@
 
 use std::sync::{Arc, RwLock};
 
+use serde::{Deserialize, Serialize};
+
+/// Stable refusal code when the app allowlist is configured and the receiving
+/// app could not be established.
+pub const ALLOWLIST_UNRESOLVED: &str = crate::platform_linux::preflight::ALLOWLIST_UNRESOLVED;
+/// Stable refusal code when an identified app is not on the allowlist.
+pub const ALLOWLIST_DENIED: &str = "allowlist_denied";
+
+/// Who an action would actually touch, beyond a caller-supplied app name.
+///
+/// Windows can establish the target process id, executable path and window
+/// identity. The allowlist must judge that identity — a claimed name alone is
+/// not proof that the window at the point belongs to the listed app.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppTargetIdentity {
+    pub app: Option<String>,
+    pub pid: Option<u32>,
+    pub exe_path: Option<String>,
+    pub hwnd: Option<u64>,
+}
+
+impl AppTargetIdentity {
+    pub fn new(app: Option<String>) -> Self {
+        Self { app, ..Self::default() }
+    }
+
+    pub fn with_pid(mut self, pid: Option<u32>) -> Self {
+        self.pid = pid;
+        self
+    }
+
+    pub fn with_exe_path(mut self, exe_path: Option<String>) -> Self {
+        self.exe_path = exe_path;
+        self
+    }
+
+    pub fn with_hwnd(mut self, hwnd: Option<u64>) -> Self {
+        self.hwnd = hwnd;
+        self
+    }
+
+    /// Names the allowlist can match against: app display name, exe path and
+    /// executable basename. None of these is accepted as proof of identity
+    /// beyond what the platform supplied.
+    pub fn match_candidates(&self) -> Vec<&str> {
+        let mut candidates = Vec::new();
+        if let Some(app) = self.app.as_deref().filter(|v| !v.is_empty()) {
+            candidates.push(app);
+        }
+        if let Some(path) = self.exe_path.as_deref().filter(|v| !v.is_empty()) {
+            candidates.push(path);
+            if let Some(base) = path.rsplit(['/', '\\']).next().filter(|v| !v.is_empty()) {
+                candidates.push(base);
+            }
+        }
+        candidates
+    }
+
+    pub fn summary(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(app) = &self.app {
+            parts.push(app.clone());
+        }
+        if let Some(pid) = self.pid {
+            parts.push(format!("pid={pid}"));
+        }
+        if let Some(exe) = &self.exe_path {
+            parts.push(exe.clone());
+        }
+        if let Some(hwnd) = self.hwnd {
+            parts.push(format!("hwnd=0x{hwnd:x}"));
+        }
+        if parts.is_empty() {
+            "unknown application identity".to_string()
+        } else {
+            parts.join(", ")
+        }
+    }
+}
+
 /// The apps a session may act on, shared with whoever can change the answer.
 ///
 /// Shared rather than copied because the tool's session outlives a `config.set`:
@@ -89,6 +169,15 @@ impl AppAllowlist {
     /// says `Safari` and Windows says `safari`, and a list that cared about the
     /// difference would refuse the app it names.
     pub fn refusal(&self, app: Option<&str>) -> Option<String> {
+        self.refusal_detailed(app).map(|(_, message)| message)
+    }
+
+    /// Like [`refusal`](Self::refusal), but with the stable refusal code the
+    /// upper layers put in evidence and result payloads.
+    ///
+    /// `allowlist_unresolved` is used only when the receiver is unknown; an
+    /// app that is positively identified but off the list is a plain denial.
+    pub fn refusal_detailed(&self, app: Option<&str>) -> Option<(&'static str, String)> {
         let entries = self
             .entries
             .read()
@@ -100,15 +189,22 @@ impl AppAllowlist {
         let listed = entries.join(", ");
         match app {
             Some(app) if entries.iter().any(|entry| matches(entry, app)) => None,
-            Some(app) => Some(format!(
-                "{app:?} is not on the [computer] allow_apps list ({listed}); the action was not \
-                 sent"
+            Some(app) => Some((
+                ALLOWLIST_DENIED,
+                format!(
+                    "{app:?} is not on the [computer] allow_apps list ({listed}); the action was \
+                     not sent"
+                ),
             )),
-            None => Some(format!(
-                "this action names no application, and [computer] allow_apps is set ({listed}) — a \
-                 coordinate click, a bare key press and typing into whatever holds focus reach \
-                 whatever is in front, so none of them can be shown to stay inside the list. \
-                 Target an element in an allowed app instead; the action was not sent"
+            None => Some((
+                ALLOWLIST_UNRESOLVED,
+                format!(
+                    "this action names no application, and [computer] allow_apps is set \
+                     ({listed}) — a coordinate click, a bare key press and typing into whatever \
+                     holds focus reach whatever is in front, so none of them can be shown to stay \
+                     inside the list. Target an element in an allowed app instead; the action \
+                     was not sent"
+                ),
             )),
         }
     }
@@ -136,6 +232,15 @@ impl AppAllowlist {
     /// passing `None` means the platform could not answer that question, and
     /// the honest verdict for that is the old one — refuse, and say why.
     pub fn refusal_reaching(&self, receiving: Option<&str>) -> Option<String> {
+        self.refusal_reaching_detailed(receiving)
+            .map(|(_, message)| message)
+    }
+
+    /// Like [`refusal_reaching`](Self::refusal_reaching), with a stable code.
+    pub fn refusal_reaching_detailed(
+        &self,
+        receiving: Option<&str>,
+    ) -> Option<(&'static str, String)> {
         let entries = self
             .entries
             .read()
@@ -147,17 +252,125 @@ impl AppAllowlist {
         let listed = entries.join(", ");
         match receiving {
             Some(app) if entries.iter().any(|entry| matches(entry, app)) => None,
-            Some(app) => Some(format!(
-                "this action names no application, and the one that would receive it — {app:?} — \
-                 is not on the [computer] allow_apps list ({listed}); the action was not sent"
+            Some(app) => Some((
+                ALLOWLIST_DENIED,
+                format!(
+                    "this action names no application, and the one that would receive it — \
+                     {app:?} — is not on the [computer] allow_apps list ({listed}); the action \
+                     was not sent"
+                ),
             )),
-            None => Some(format!(
-                "this action names no application, and the platform could not say which one would \
-                 receive it, so it cannot be shown to stay inside [computer] allow_apps \
-                 ({listed}). Target an element in an allowed app instead; the action was not sent"
+            None => Some((
+                ALLOWLIST_UNRESOLVED,
+                format!(
+                    "this action names no application, and the platform could not say which one \
+                     would receive it, so it cannot be shown to stay inside [computer] allow_apps \
+                     ({listed}). Target an element in an allowed app instead; the action was not \
+                     sent"
+                ),
             )),
         }
     }
+
+    /// Whether a concrete target identity (name, executable path, PID/window)
+    /// matches an allowlist entry.
+    pub fn identity_allowed(&self, identity: &AppTargetIdentity) -> bool {
+        let entries = self
+            .entries
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if entries.is_empty() {
+            return true;
+        }
+        entries
+            .iter()
+            .any(|entry| identity_matches(entry, identity))
+    }
+
+    /// Refuse when the claimed app is listed but the actual target identity is
+    /// not, or when identity is unknown and the list is active.
+    ///
+    /// A claimed name must not launder an unlisted executable: both the claim
+    /// and every identity component the platform supplied have to be inside
+    /// the list. Unknown identity is refused, never treated as clearance.
+    pub fn refusal_for_identity(
+        &self,
+        claimed: Option<&str>,
+        identity: Option<&AppTargetIdentity>,
+    ) -> Option<String> {
+        let entries = self
+            .entries
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if entries.is_empty() {
+            return None;
+        }
+        let listed = entries.join(", ");
+        if let Some(app) = claimed {
+            if !entries.iter().any(|entry| matches(entry, app)) {
+                return Some(format!(
+                    "{app:?} is not on the [computer] allow_apps list ({listed}); the action \
+                     was not sent"
+                ));
+            }
+        }
+        let Some(identity) = identity else {
+            if claimed.is_some() {
+                return Some(format!(
+                    "the target's process/executable identity could not be established, so it \
+                     cannot be shown to be the listed app ({listed}); the action was not sent"
+                ));
+            }
+            return self.refusal_reaching(None);
+        };
+        // The proven platform identity must itself match an entry. A claimed
+        // name that matches but whose actual executable does not is refused.
+        if !entries
+            .iter()
+            .any(|entry| identity_matches(entry, identity))
+        {
+            let described = identity.summary();
+            return Some(format!(
+                "target identity ({described}) is not on the [computer] allow_apps list \
+                 ({listed}); the action was not sent"
+            ));
+        }
+        // If both a name and executable path are known, they must agree on an
+        // entry; a listed display name cannot excuse an unlisted executable.
+        if let Some(exe) = identity.exe_path.as_deref().filter(|p| !p.is_empty()) {
+            let exe_listed = entries.iter().any(|entry| {
+                matches(entry, exe)
+                    || exe
+                        .rsplit(['/', '\\'])
+                        .next()
+                        .is_some_and(|base| matches(entry, base))
+            });
+            if !exe_listed {
+                return Some(format!(
+                    "target executable {exe:?} is not on the [computer] allow_apps list \
+                     ({listed}); the action was not sent"
+                ));
+            }
+        }
+        None
+    }
+
+    /// Identity-aware counterpart to [`refusal_reaching`](Self::refusal_reaching).
+    pub fn refusal_reaching_identity(
+        &self,
+        identity: Option<&AppTargetIdentity>,
+    ) -> Option<String> {
+        self.refusal_for_identity(None, identity)
+    }
+}
+
+fn identity_matches(entry: &str, identity: &AppTargetIdentity) -> bool {
+    identity
+        .match_candidates()
+        .into_iter()
+        .any(|candidate| matches(entry, candidate))
 }
 
 fn clean(entries: Vec<String>) -> Vec<String> {
@@ -170,6 +383,22 @@ fn clean(entries: Vec<String>) -> Vec<String> {
 
 fn matches(entry: &str, app: &str) -> bool {
     glob_match(&entry.to_lowercase(), &app.to_lowercase())
+}
+
+fn glob_match(pattern: &str, text: &str) -> bool {
+    if pattern == "*" {
+        return true;
+    }
+    if let Some(rest) = pattern.strip_prefix('*') {
+        if let Some(needle) = rest.strip_suffix('*') {
+            return text.contains(needle);
+        }
+        return text.ends_with(rest);
+    }
+    if let Some(prefix) = pattern.strip_suffix('*') {
+        return text.starts_with(prefix);
+    }
+    text == pattern
 }
 
 #[cfg(test)]
@@ -271,20 +500,89 @@ mod tests {
         assert!(shared.refusal(Some("Safari")).is_some(), "the clone sees the new list");
         assert_eq!(shared.refusal(Some("Finder")), None);
     }
-}
 
-fn glob_match(pattern: &str, text: &str) -> bool {
-    if pattern == "*" {
-        return true;
+    #[test]
+    fn target_identity_matching_uses_pid_exe_path_and_window_identity() {
+        let allow = AppAllowlist::new(vec!["Notepad".to_string(), "notepad.exe".to_string()]);
+        let listed = AppTargetIdentity::new(Some("Notepad".to_string()))
+            .with_pid(Some(4242))
+            .with_exe_path(Some(r"C:\Windows\System32\notepad.exe".to_string()))
+            .with_hwnd(Some(0x1234));
+        assert_eq!(
+            listed.match_candidates(),
+            vec!["Notepad", r"C:\Windows\System32\notepad.exe", "notepad.exe"]
+        );
+        assert!(allow.identity_allowed(&listed));
+        assert_eq!(allow.refusal_for_identity(Some("Notepad"), Some(&listed)), None);
+        assert_eq!(allow.refusal_reaching_identity(Some(&listed)), None);
+        assert_eq!(
+            listed.summary(),
+            r"Notepad, pid=4242, C:\Windows\System32\notepad.exe, hwnd=0x1234"
+        );
+
+        // A claimed listed app cannot launder an unlisted executable.
+        let swapped_exe = AppTargetIdentity::new(Some("Notepad".to_string()))
+            .with_pid(Some(4242))
+            .with_exe_path(Some(r"C:\Temp\evil.exe".to_string()));
+        let refusal = allow
+            .refusal_for_identity(Some("Notepad"), Some(&swapped_exe))
+            .expect("swapped exe refused");
+        assert!(refusal.contains("evil.exe"), "{refusal}");
+        assert!(refusal.contains("not on the [computer] allow_apps list"), "{refusal}");
+        assert!(refusal.contains("was not sent"), "{refusal}");
+
+        // An unlisted claim is refused even if identity looks plausible.
+        let refused_claim = allow
+            .refusal_for_identity(Some("Safari"), Some(&listed))
+            .expect("unlisted claim refused");
+        assert!(refused_claim.contains("Safari"), "{refused_claim}");
+
+        // Unknown identity must fail closed while the list is active.
+        let unknown = allow
+            .refusal_for_identity(Some("Notepad"), None)
+            .expect("unknown identity refused");
+        assert!(unknown.contains("could not be established"), "{unknown}");
+        let unknown_unnamed = allow
+            .refusal_for_identity(None, None)
+            .expect("unknown receiver refused");
+        assert!(unknown_unnamed.contains("names no application"), "{unknown_unnamed}");
+
+        // A receiver identity with no name or executable cannot match the list,
+        // and its refusal summary carries the platform fields it did supply.
+        let pid_only = AppTargetIdentity::new(None)
+            .with_pid(Some(99))
+            .with_hwnd(Some(0xabc));
+        assert!(pid_only.match_candidates().is_empty());
+        assert!(!allow.identity_allowed(&pid_only));
+        let refusal = allow
+            .refusal_reaching_identity(Some(&pid_only))
+            .expect("pid-only identity refused");
+        assert!(refusal.contains("pid=99"), "{refusal}");
+        assert!(refusal.contains("hwnd=0xabc"), "{refusal}");
+
+        // An empty list never refuses any identity.
+        let open = AppAllowlist::default();
+        assert!(open.identity_allowed(&pid_only));
+        assert_eq!(open.refusal_for_identity(Some("anything"), None), None);
+        assert_eq!(open.refusal_reaching_identity(None), None);
     }
-    if let Some(rest) = pattern.strip_prefix('*') {
-        if let Some(needle) = rest.strip_suffix('*') {
-            return text.contains(needle);
-        }
-        return text.ends_with(rest);
+
+    #[test]
+    fn identity_builders_default_to_unknown_fields() {
+        let empty = AppTargetIdentity::new(None);
+        assert_eq!(empty.app, None);
+        assert_eq!(empty.pid, None);
+        assert_eq!(empty.exe_path, None);
+        assert_eq!(empty.hwnd, None);
+        assert!(empty.match_candidates().is_empty());
+        assert_eq!(empty.summary(), "unknown application identity");
+
+        let unix_path = AppTargetIdentity::new(Some("Notes".to_string()))
+            .with_exe_path(Some("/usr/bin/notes".to_string()));
+        assert_eq!(unix_path.match_candidates(), vec!["Notes", "/usr/bin/notes", "notes"]);
+        // Empty strings are not candidates.
+        let blank = AppTargetIdentity::new(Some(String::new()))
+            .with_exe_path(Some(r"C:\Tools\notes.exe".to_string()));
+        assert_eq!(blank.match_candidates(), vec![r"C:\Tools\notes.exe", "notes.exe"]);
     }
-    if let Some(prefix) = pattern.strip_suffix('*') {
-        return text.starts_with(prefix);
-    }
-    text == pattern
 }

@@ -14,6 +14,38 @@
 
 let cachedBase: string | null = null;
 
+/** Why a configured gateway base URL is unusable (null when it is usable). */
+export type GatewayBaseProblem = "invalid" | "insecure" | null;
+
+function isLoopbackHostname(hostname: string): boolean {
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  return host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "0:0:0:0:0:0:0:1";
+}
+
+/**
+ * Validate a gateway base URL before it is saved or dialed.
+ *
+ * Remote gateway connections must use HTTPS/WSS: the bearer token and the
+ * desktop control plane cannot cross the network in the clear. Plaintext
+ * `http://` is allowed only for loopback (local development / embedded use)
+ * and over the TLS upgrade path where the gateway itself refuses plaintext
+ * non-loopback binds. A blank value means "same-origin" and is valid here.
+ */
+export function gatewayBaseProblem(raw: string): GatewayBaseProblem {
+  const value = raw.trim();
+  if (!value) return null;
+  if (value.includes("://") && !/^https?:\/\//i.test(value)) return "insecure";
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    return "invalid";
+  }
+  if (url.protocol !== "https:" && url.protocol !== "http:") return "insecure";
+  if (url.protocol === "http:" && !isLoopbackHostname(url.hostname)) return "insecure";
+  return null;
+}
+
 /** Set (and normalize) the current gateway base URL. */
 export function setGatewayBase(url: string): void {
   cachedBase = url.replace(/\/+$/, "");
@@ -98,7 +130,16 @@ export async function apiFetch(
 ): Promise<Response> {
   let url = typeof input === "string" ? input : input.toString();
   if (url.startsWith("/")) {
-    url = `${getGatewayBase()}${url}`;
+    const base = getGatewayBase();
+    const problem = gatewayBaseProblem(base);
+    if (problem) {
+      throw new Error(
+        problem === "insecure"
+          ? "Insecure gateway URL refused: remote connections require HTTPS/WSS (https://)."
+          : `Invalid gateway URL: ${base}`,
+      );
+    }
+    url = `${base}${url}`;
   }
   const headers = new Headers(init?.headers);
   const token = getGatewayToken();

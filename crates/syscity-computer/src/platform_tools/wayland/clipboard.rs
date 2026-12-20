@@ -66,6 +66,32 @@ impl Tool for ClipboardTool {
 
         info!("Wayland clipboard action: {}", action);
 
+        let caps = crate::platform_linux::wayland::probe();
+        let diagnostics = caps.diagnostics();
+        let required = match action {
+            "get" => Some((&caps.clipboard_read, "read")),
+            "set" => Some((&caps.clipboard_write, "write")),
+            _ => None,
+        };
+        if let Some((capability, verb)) = required {
+            if !capability.available {
+                let reason = capability
+                    .reason
+                    .clone()
+                    .unwrap_or_else(|| format!("Wayland clipboard {verb} unavailable"));
+                let message =
+                    format!("Wayland clipboard {verb} unavailable: {reason}. {diagnostics}");
+                return Ok(ToolExecutionResult::error(message).with_data(serde_json::json!({
+                    "backend": "wayland_cli",
+                    "capability_available": false,
+                    "action": action,
+                    "reason": reason,
+                    "diagnostics": diagnostics,
+                    "capabilities": caps,
+                })));
+            }
+        }
+
         match action {
             "get" => {
                 let output = timeout(
@@ -84,7 +110,9 @@ impl Tool for ClipboardTool {
                         ))
                         .with_data(serde_json::json!({
                             "text": text.as_ref(),
-                            "length": text.len()
+                            "length": text.len(),
+                            "backend": "wayland_cli",
+                            "diagnostics": diagnostics
                         })))
                     }
                     Ok(Ok(out)) => {
@@ -124,7 +152,12 @@ impl Tool for ClipboardTool {
                 match output {
                     Ok(Ok(status)) if status.success() => Ok(ToolExecutionResult::success(
                         format!("Clipboard set ({} chars)", text.len()),
-                    )),
+                    )
+                    .with_data(serde_json::json!({
+                        "length": text.len(),
+                        "backend": "wayland_cli",
+                        "diagnostics": diagnostics
+                    }))),
                     Ok(Ok(_)) => {
                         Ok(ToolExecutionResult::error("wl-copy exited with error".to_string()))
                     }
