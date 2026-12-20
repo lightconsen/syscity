@@ -841,19 +841,19 @@ def child_count(acc):
     getter = getattr(acc, "get_child_count", None)
     if callable(getter):
         return int(getter())
-    return int(child_count(acc))
+    return int(acc.childCount)
 
 def child_at(acc, index):
     getter = getattr(acc, "get_child_at_index", None)
     if callable(getter):
         return getter(index)
-    return child_at(acc, index)
+    return acc.getChildAtIndex(index)
 
 def role_name(acc):
     getter = getattr(acc, "get_role_name", None)
     if callable(getter):
         return getter() or ""
-    return role_name(acc) or ""
+    return acc.getRoleName() or ""
 
 def accessible_name(acc):
     getter = getattr(acc, "get_name", None)
@@ -1657,6 +1657,9 @@ mod tests {
             "def child_at(acc, index):",
             "def role_name(acc):",
             "def accessible_name(acc):",
+            "return int(acc.childCount)",
+            "return acc.getChildAtIndex(index)",
+            "return acc.getRoleName() or \"\"",
         ] {
             assert!(script.contains(helper), "worker script must define {helper}");
         }

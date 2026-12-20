@@ -674,9 +674,11 @@ developer's primary desktop) should still cover:
   `syscity-desktop.exe`; development/source runs must build it and put it next
   to the gateway executable or set `SYSCITY_WINDOWS_UIA_WORKER`, otherwise
   native UIA calls report unavailable. Live child-process/COM isolation is
-  verified only by cross-compilation, fake-launcher tests and the CI probe on
-  a real Windows desktop. `SYSCITY_WINDOWS_UIA_INPROCESS=1` remains the limited
-  in-process MTA fallback without process-kill isolation.
+  covered only by cross-compilation and fake-launcher tests; the CI probe
+  verifies the interactive desktop/DPI/permission baseline, while full worker
+  restart/generation/protected-control behavior remains on the manual matrix.
+  `SYSCITY_WINDOWS_UIA_INPROCESS=1` remains the limited in-process MTA fallback
+  without process-kill isolation.
 - **Native window/clipboard/notification behavior has known platform limits.**
   Window selection mirrors visible, unowned top-level `MainWindowTitle`
   lookup, not PowerShell `-like` wildcards; list is capped at 4096 and skips
