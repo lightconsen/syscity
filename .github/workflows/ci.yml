@@ -301,6 +301,11 @@ jobs:
           # interactive desktop/per-monitor DPI is unavailable.
           cargo test -p syscity-computer --all-features live_windows_desktop_qualification_probe -- --nocapture
 
+      - name: Run Windows fixture qualification
+        shell: pwsh
+        run: |
+          cargo test -p syscity-computer --all-features --test windows_fixture_live -- --ignored --nocapture --test-threads=1
+
   release-link:
     name: Release Link (macOS)
     # Every other job runs `cargo check`, which stops at metadata — nothing in
@@ -356,7 +361,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y protobuf-compiler pkg-config libasound2-dev libdbus-1-dev \
-            xvfb dbus-x11 at-spi2-core python3-gi gir1.2-atspi-2.0
+            xvfb dbus-x11 at-spi2-core python3-gi gir1.2-atspi-2.0 \
+            openbox gir1.2-gtk-3.0
 
       - name: Install pnpm
         uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
@@ -430,10 +436,11 @@ jobs:
             echo "AT-SPI launcher: $launcher"
             test -n "$launcher"
             "$launcher" --launch-immediately >/tmp/atspi-bus.log 2>&1 &
+            openbox >/tmp/openbox.log 2>&1 &
             sleep 1
             SYSCITY_REQUIRE_LIVE_X11=1 \
             SYSCITY_REQUIRE_LIVE_ATSPI=1 \
-              cargo test -p syscity-computer --test linux_live -- --nocapture
+              cargo test -p syscity-computer --test linux_live -- --nocapture --test-threads=1
           '
 
       - name: Run E2E tests (mock + no-provider)

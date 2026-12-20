@@ -23,11 +23,16 @@ if no section matches, the release falls back to auto-generated notes.
   Authenticode-sign and package `syscity-uia-worker.exe` as a Tauri sidecar
   beside `syscity-desktop.exe` (`desktop/tauri.windows.conf.json`), and verify
   its signature alongside the installers.
-- **Live qualification gates:** CI runs Linux Xvfb/AT-SPI live tests with
-  `SYSCITY_REQUIRE_LIVE_X11=1` / `SYSCITY_REQUIRE_LIVE_ATSPI=1`, and Windows
-  runs the desktop qualification probe with
-  `SYSCITY_REQUIRE_LIVE_WINDOWS=1`; missing prerequisites fail instead of
-  green-skipping in those jobs.
+- **Live qualification gates and fixtures:** CI runs Linux Xvfb/AT-SPI live
+  tests with `SYSCITY_REQUIRE_LIVE_X11=1` / `SYSCITY_REQUIRE_LIVE_ATSPI=1`,
+  including a controlled GTK3 fixture for XTest click/type/drag, AT-SPI
+  Press/protected refusal and cross-process window occlusion; Windows runs the
+  desktop probe with `SYSCITY_REQUIRE_LIVE_WINDOWS=1` plus a WinForms fixture
+  for capture, UIA Press/protected refusal, SendInput and worker kill/restart.
+  Missing prerequisites fail instead of green-skipping in those jobs.
+- **macOS live fixes:** system-wide `AXFocusedApplication` failure falls back
+  to `NSWorkspace`; JXA invocations pass `osascript -l JavaScript`; generated
+  click scripts post the real CoreGraphics event constants instead of `$.$`.
 
 ## [0.4.0] - 2026-12-20
 
