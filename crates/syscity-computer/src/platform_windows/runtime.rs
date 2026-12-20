@@ -1215,6 +1215,23 @@ impl NativeRuntime {
     /// failed look-store invalidation is logged; the observation epoch has
     /// still advanced so stale bindings cannot be replayed.
     fn invalidate_uia_best_effort(&self) {
+        if let Some(worker) = self.worker.as_ref() {
+            match worker.restart() {
+                Ok(generation) => {
+                    if let Err(error) = self.uia.invalidate_to_generation(generation) {
+                        tracing::warn!(
+                            "native UIA look invalidation after worker generation bump failed:                              {error}"
+                        );
+                    }
+                    return;
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        "native UIA worker generation bump failed; invalidating local looks: {error}"
+                    );
+                }
+            }
+        }
         if let Err(error) = self.uia.invalidate() {
             tracing::warn!("native UIA look invalidation failed: {error}");
         }

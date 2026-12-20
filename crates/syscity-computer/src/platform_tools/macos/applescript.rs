@@ -24,14 +24,16 @@ pub enum ScriptLanguage {
 }
 
 impl ScriptLanguage {
-    /// The `osascript` flag that selects this language, when one is needed.
+    /// The `osascript` arguments that select this language.
     ///
     /// AppleScript is the default, so passing its flag would only be a
-    /// second way to say nothing.
-    pub fn flag(self) -> Option<&'static str> {
+    /// second way to say nothing. JavaScript needs both the `-l` option and
+    /// its language name; passing only the name makes `osascript` treat
+    /// "JavaScript" as the script file path.
+    pub fn args(self) -> &'static [&'static str] {
         match self {
-            Self::AppleScript => None,
-            Self::JavaScript => Some("JavaScript"),
+            Self::AppleScript => &[],
+            Self::JavaScript => &["-l", "JavaScript"],
         }
     }
 }
@@ -86,9 +88,7 @@ impl AppleScriptTool {
         // manual kill branch never saw the taken handle).
         let mut command = Command::new("osascript");
         command.kill_on_drop(true);
-        if let Some(flag) = language.flag() {
-            command.arg(flag);
-        }
+        command.args(language.args());
         let mut child = match command
             .arg("-")
             .stdin(std::process::Stdio::piped())
@@ -250,5 +250,11 @@ mod tests {
         let tool = AppleScriptTool::new();
         assert_eq!(tool.name(), "applescript");
         assert!(tool.description().contains("AppleScript"));
+    }
+
+    #[test]
+    fn javascript_language_passes_the_osascript_l_flag() {
+        assert!(ScriptLanguage::AppleScript.args().is_empty());
+        assert_eq!(ScriptLanguage::JavaScript.args(), &["-l", "JavaScript"]);
     }
 }

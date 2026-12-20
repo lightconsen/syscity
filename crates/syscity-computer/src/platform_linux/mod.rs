@@ -1613,6 +1613,10 @@ impl ComputerAdapter for X11ComputerAdapter {
         result
     }
 
+    async fn resolve_target(&self, target: &ClickTarget) -> Result<ActionTarget> {
+        crate::platform_common::resolve_snapshot_target(self, &self.snapshots, target).await
+    }
+
     async fn wait_for(&self, condition: WaitCondition, timeout: Duration) -> Result<bool> {
         crate::platform_common::wait_for_condition(self, &condition, timeout).await
     }
@@ -2271,6 +2275,10 @@ impl ComputerAdapter for WaylandComputerAdapter {
             self.tracker.bump_epoch();
         }
         result
+    }
+
+    async fn resolve_target(&self, target: &ClickTarget) -> Result<ActionTarget> {
+        crate::platform_common::resolve_snapshot_target(self, &self.snapshots, target).await
     }
 
     async fn wait_for(&self, condition: WaitCondition, timeout: Duration) -> Result<bool> {

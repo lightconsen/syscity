@@ -632,6 +632,19 @@ reports display count, awareness, input desktop and permission. The Windows CI
 job runs this probe with `SYSCITY_REQUIRE_LIVE_WINDOWS=1`, which turns any skip
 into a failure, and verifies the sidecar configuration and worker build first.
 
+The CI job also runs the ignored controlled WinForms fixture test:
+
+```powershell
+cargo test -p syscity-computer --all-features --test windows_fixture_live -- --ignored --nocapture --test-threads=1
+```
+
+It launches `tests/fixtures/windows_fixture.ps1`, then exercises native capture
++ `screenshot_fresh`, out-of-process UIA tree read/Press, protected password
+refusal, real `SendInput` click/type/drag, and killing/restarting
+`syscity-uia-worker.exe` before issuing a fresh UIA Press. Hosted-runner limits
+(single display/DPI, no secure desktop or lock screen, no release signing
+secrets) keep the multi-display/DPI/UIPI matrix below manual.
+
 A full manual qualification on a disposable Windows 10/11 VM (never a
 developer's primary desktop) should still cover:
 
@@ -658,10 +671,12 @@ developer's primary desktop) should still cover:
 
 ### Gaps in this build
 
-- **No live Windows run was possible on the macOS arm64 development host.**
-  Win32/COM, capture-provider and process-worker behavior is cross-compiled
-  and pure logic is host-tested; the probe and manual matrix above remain
-  required before claiming Windows qualification.
+- **The macOS arm64 development host cannot run Windows code.** Windows CI
+  covers the interactive desktop probe and the controlled WinForms fixture
+  (capture/freshness, UIA tree/Press/protected refusal, SendInput click/type/
+  drag and worker kill/restart); mixed-DPI/multi-monitor, UIPI/secure desktop,
+  lock/cleanup, clipboard/notification and checkpoint/resume remain on the
+  manual Windows 10/11 VM matrix above.
 - **Capture has no continuous frame stream.** WGC and DXGI are implemented as
   real per-capture providers in the WGC → DXGI → GDI ladder, but each request
   opens per-monitor capture sessions/duplication and tears them down. There is
@@ -673,12 +688,11 @@ developer's primary desktop) should still cover:
   Authenticode-signs it and packages it as a Tauri sidecar beside
   `syscity-desktop.exe`; development/source runs must build it and put it next
   to the gateway executable or set `SYSCITY_WINDOWS_UIA_WORKER`, otherwise
-  native UIA calls report unavailable. Live child-process/COM isolation is
-  covered only by cross-compilation and fake-launcher tests; the CI probe
-  verifies the interactive desktop/DPI/permission baseline, while full worker
-  restart/generation/protected-control behavior remains on the manual matrix.
-  `SYSCITY_WINDOWS_UIA_INPROCESS=1` remains the limited in-process MTA fallback
-  without process-kill isolation.
+  native UIA calls report unavailable. CI builds and runs the worker for the
+  live probe and fixture tests, including a forced kill/restart with a fresh
+  token; full concurrent/partial mutation and generation edge cases remain on
+  the manual matrix. `SYSCITY_WINDOWS_UIA_INPROCESS=1` remains the limited
+  in-process MTA fallback without process-kill isolation.
 - **Native window/clipboard/notification behavior has known platform limits.**
   Window selection mirrors visible, unowned top-level `MainWindowTitle`
   lookup, not PowerShell `-like` wildcards; list is capped at 4096 and skips

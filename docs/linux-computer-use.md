@@ -348,11 +348,14 @@ every host. Real display behaviour is covered by
 prints a loud `SKIP ...` reason whenever a prerequisite is absent — a green run
 on a headless macOS host does not mean the Linux desktop stack was exercised.
 
-The Linux `Test` CI job runs this suite under `xvfb-run` plus `dbus-run-session`
-with `at-spi-bus-launcher`, `python3-gi` and `gir1.2-atspi-2.0` installed.
-CI sets `SYSCITY_REQUIRE_LIVE_X11=1` and
+The Linux `Linux Live Qualification` CI job runs this suite under `xvfb-run` plus `dbus-run-session`
+with `at-spi-bus-launcher`, `openbox`, `python3-gi`, `gir1.2-atspi-2.0` and
+`gir1.2-gtk-3.0` installed. CI sets `SYSCITY_REQUIRE_LIVE_X11=1` and
 `SYSCITY_REQUIRE_LIVE_ATSPI=1`; with those flags a missing prerequisite fails
-the test instead of turning into a green skip.
+the test instead of turning into a green skip. The suite launches a controlled
+GTK3 fixture (`tests/fixtures/gtk_fixture.py`) and exercises real XTest
+click/type/drag, AT-SPI tree read/Press/protected-control refusal and a
+separate-process cover window that must be refused as `occluded`.
 
 On a Linux host with a real X11 session:
 
@@ -360,12 +363,19 @@ On a Linux host with a real X11 session:
 DISPLAY=:0 cargo test -p syscity-computer --all-features --test linux_live -- --nocapture
 ```
 
-For a virtual X server:
+For a virtual X server (start an EWMH window manager and AT-SPI bus too so
+the GTK fixture controls are registered and stacked):
 
 ```bash
 Xvfb :99 -screen 0 1280x800x24 +extension RANDR -nolisten tcp &
 export DISPLAY=:99
-cargo test -p syscity-computer --all-features --test linux_live -- --nocapture
+dbus-run-session -- bash -c '
+  at-spi-bus-launcher --launch-immediately &
+  openbox &
+  sleep 1
+  SYSCITY_REQUIRE_LIVE_X11=1 SYSCITY_REQUIRE_LIVE_ATSPI=1 \
+    cargo test -p syscity-computer --all-features --test linux_live -- --nocapture --test-threads=1
+'
 ```
 
 To require the X11/Xvfb assertions locally, set

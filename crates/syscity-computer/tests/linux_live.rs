@@ -13,7 +13,8 @@
 //! Wayland qualification uses `SYSCITY_REQUIRE_LIVE_WAYLAND=1` on a Wayland
 //! host.
 
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -21,11 +22,16 @@ use std::time::{Duration, Instant};
 use syscity_computer::backend::NativePlatformBackend;
 use syscity_computer::headless::{HeadlessComputerAdapter, HeadlessOptions};
 use syscity_computer::platform_linux::atspi::shared_service;
+use syscity_computer::platform_linux::atspi_worker::AtspiEnvironment;
 use syscity_computer::platform_linux::preflight::ObservationTracker;
 use syscity_computer::platform_linux::wayland;
 use syscity_computer::platform_linux::x11_native::{LinuxNativeBackend, BACKEND_X11_NATIVE};
 use syscity_computer::platform_linux::X11ComputerAdapter;
-use syscity_computer::{ComputerAdapter, DesktopAction, HitTestResult, IsolationTarget, Point};
+use syscity_computer::{
+    ActionEffect, AxAction, ClickTarget, ComputerAdapter, DeliveryMode, DesktopAction,
+    HitTestResult, IsolationTarget, MouseButton, Point, PreflightRequest, PreflightVerdict, Rung,
+    UiElement,
+};
 
 fn command_on_path(name: &str) -> bool {
     std::env::var_os("PATH")
@@ -364,4 +370,372 @@ fn live_atspi_worker_handshakes_or_reports_skip_reason() {
     assert!(service.generation() > 0);
     assert!(readiness.worker_slot > 0);
     assert!(readiness.registry_children.is_some());
+}
+
+const GTK_FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/gtk_fixture.py");
+
+struct FixtureProcess(Child);
+
+impl Drop for FixtureProcess {
+    fn drop(&mut self) {
+        if let Err(error) = self.0.kill() {
+            eprintln!("failed to kill GTK fixture: {error}");
+        }
+        if let Err(error) = self.0.wait() {
+            eprintln!("failed to reap GTK fixture: {error}");
+        }
+    }
+}
+
+fn python_has_gtk() -> bool {
+    Command::new("python3")
+        .args([
+            "-c",
+            "import gi; gi.require_version('Gtk', '3.0'); from gi.repository import Gtk, Gdk",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+fn spawn_gtk_fixture(state: &Path, cover: bool) -> FixtureProcess {
+    let mut command = Command::new("python3");
+    command
+        .arg(GTK_FIXTURE)
+        .arg("--state")
+        .arg(state)
+        .env_remove("NO_AT_BRIDGE")
+        .env("GNOME_ACCESSIBILITY", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit());
+    if cover {
+        command.arg("--cover");
+    }
+    FixtureProcess(command.spawn().expect("spawn GTK fixture"))
+}
+
+fn read_state(path: &Path) -> String {
+    fs::read_to_string(path).unwrap_or_default()
+}
+
+fn wait_state(path: &Path, needle: &str, timeout: Duration) -> String {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let text = read_state(path);
+        if text.contains(needle) {
+            return text;
+        }
+        if Instant::now() >= deadline {
+            panic!("timed out waiting for fixture state {needle:?}; state={text:?}");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn find_label<'a>(roots: &'a [UiElement], label: &str) -> Option<&'a UiElement> {
+    roots.iter().find_map(|element| {
+        if element.label.as_deref() == Some(label) {
+            Some(element)
+        } else {
+            find_label(&element.children, label)
+        }
+    })
+}
+
+fn find_protected(roots: &[UiElement]) -> Option<&UiElement> {
+    roots.iter().find_map(|element| {
+        if element.protected {
+            Some(element)
+        } else {
+            find_protected(&element.children)
+        }
+    })
+}
+
+fn describe_tree(roots: &[UiElement], depth: usize) -> String {
+    if depth > 3 {
+        return "...".to_string();
+    }
+    roots
+        .iter()
+        .map(|element| {
+            let mut out = format!(
+                "{}{}{}",
+                "  ".repeat(depth),
+                element.role,
+                element
+                    .label
+                    .as_deref()
+                    .map(|label| format!(" {label:?}"))
+                    .unwrap_or_default()
+            );
+            if !element.children.is_empty() {
+                out.push_str(&format!(" [{}]", describe_tree(&element.children, depth + 1)));
+            }
+            out
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+async fn wait_fixture_label(
+    adapter: &X11ComputerAdapter,
+    pid: &str,
+    label: &str,
+    state_path: &Path,
+) -> Vec<UiElement> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut errors: Vec<String> = Vec::new();
+    loop {
+        match adapter.read_ui_tree(Some(pid)).await {
+            Ok(roots) if find_label(&roots, label).is_some() => return roots,
+            Ok(roots) => {
+                errors.push(format!("label {label:?} not in tree: {}", describe_tree(&roots, 0)))
+            }
+            Err(error) => errors.push(error.to_string()),
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "GTK fixture tree/label {label:?} did not appear: {}; state={:?}",
+                errors
+                    .last()
+                    .map(String::as_str)
+                    .unwrap_or("no read attempt"),
+                read_state(state_path)
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+}
+
+/// Live GTK3 fixture qualification: real XTest input and AT-SPI semantic
+/// actions on controlled controls, plus multi-process occlusion refusal.
+#[tokio::test]
+async fn live_gtk_fixture_actions_atspi_and_occlusion() {
+    if !cfg!(target_os = "linux") {
+        skip_live(
+            "SYSCITY_REQUIRE_LIVE_X11",
+            format!("GTK fixture live test needs Linux, host is {}", std::env::consts::OS),
+        );
+        return;
+    }
+    if std::env::var("DISPLAY")
+        .ok()
+        .filter(|d| !d.trim().is_empty())
+        .is_none()
+    {
+        skip_live("SYSCITY_REQUIRE_LIVE_X11", "GTK fixture test: DISPLAY is not set".to_string());
+        return;
+    }
+    let atspi_env = AtspiEnvironment::from_env();
+    let atspi_problems = atspi_env.problems();
+    if !atspi_problems.is_empty() {
+        skip_live(
+            "SYSCITY_REQUIRE_LIVE_ATSPI",
+            format!(
+                "GTK fixture test: AT-SPI prerequisites missing: {}",
+                atspi_problems.join("; ")
+            ),
+        );
+        return;
+    }
+    if !command_on_path("python3") || !python_has_gtk() {
+        skip_live(
+            "SYSCITY_REQUIRE_LIVE_X11",
+            "GTK fixture test: python3 cannot import gi/Gtk 3.0".to_string(),
+        );
+        return;
+    }
+    let native = LinuxNativeBackend::connect();
+    if !native.is_available() {
+        skip_live(
+            "SYSCITY_REQUIRE_LIVE_X11",
+            format!(
+                "GTK fixture test: native X11 backend unavailable: {}",
+                native
+                    .diagnostics()
+                    .error
+                    .as_deref()
+                    .unwrap_or("no reason reported")
+            ),
+        );
+        return;
+    }
+    let workspace = tempfile::tempdir().expect("fixture adapter workspace");
+    let adapter = X11ComputerAdapter::with_native(
+        Arc::new(NativePlatformBackend::new(workspace.path())),
+        Arc::new(native),
+        Arc::new(ObservationTracker::new()),
+    );
+
+    // ── Clear fixture: AXPress, protected refusal, XTest click/type/drag ──
+    let state_dir = tempfile::tempdir().expect("fixture state dir");
+    let state_path = state_dir.path().join("target.log");
+    let target = spawn_gtk_fixture(&state_path, false);
+    let target_pid = target.0.id().to_string();
+    wait_state(&state_path, "ready covered=false", Duration::from_secs(5));
+    let roots = wait_fixture_label(&adapter, &target_pid, "Press Me", &state_path).await;
+
+    let button = find_label(&roots, "Press Me").expect("Press Me button");
+    let ax_target = adapter
+        .resolve_target(&ClickTarget::ElementId(button.id.clone()))
+        .await
+        .expect("resolve AT-SPI button target");
+    let pressed = adapter
+        .perform_ax_action(&ax_target, AxAction::Press)
+        .await
+        .expect("AT-SPI Press result");
+    assert!(pressed.success, "AT-SPI Press failed: {pressed:?}");
+    wait_state(&state_path, "press count=1", Duration::from_secs(2));
+    println!("[LIVE GTK] AT-SPI Press ok");
+
+    let password = find_protected(&roots).expect("protected password entry in AT-SPI tree");
+    let password_target = adapter
+        .resolve_target(&ClickTarget::ElementId(password.id.clone()))
+        .await
+        .expect("resolve protected target");
+    let refused = adapter
+        .perform_ax_action(&password_target, AxAction::SetValue { value: "hacked".to_string() })
+        .await
+        .expect("protected refusal result");
+    assert!(!refused.success, "protected SetValue unexpectedly succeeded");
+    assert_eq!(
+        refused.evidence.as_ref().map(|e| e.effect),
+        Some(ActionEffect::Refused),
+        "protected refusal must carry Refused evidence: {refused:?}"
+    );
+    println!("[LIVE GTK] protected control refused");
+
+    let rename = find_label(&roots, "Rename Target").expect("Rename Target button");
+    let rename_center = rename.center().expect("rename center");
+    let clicked = adapter
+        .execute(DesktopAction::Click {
+            target: ClickTarget::Coordinate(rename_center),
+            button: MouseButton::Left,
+        })
+        .await
+        .expect("XTest click Rename Target");
+    assert!(clicked.success, "rename click failed: {clicked:?}");
+    wait_state(&state_path, "rename label=Press Me Changed", Duration::from_secs(2));
+    println!("[LIVE GTK] XTest click ok");
+
+    let roots = wait_fixture_label(&adapter, &target_pid, "Press Me Changed", &state_path).await;
+    let renamed = find_label(&roots, "Press Me Changed").expect("renamed button");
+    let renamed_center = renamed.center().expect("renamed button center");
+    let clicked = adapter
+        .execute(DesktopAction::Click {
+            target: ClickTarget::Coordinate(renamed_center),
+            button: MouseButton::Left,
+        })
+        .await
+        .expect("XTest click renamed button");
+    assert!(clicked.success, "renamed button click failed: {clicked:?}");
+    wait_state(&state_path, "press count=2", Duration::from_secs(2));
+
+    let entry = find_label(&roots, "Input Field").expect("Input Field entry");
+    let entry_center = entry.center().expect("entry center");
+    let focused = adapter
+        .execute(DesktopAction::Click {
+            target: ClickTarget::Coordinate(entry_center),
+            button: MouseButton::Left,
+        })
+        .await
+        .expect("XTest click Input Field");
+    assert!(focused.success, "entry click failed: {focused:?}");
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let typed = adapter
+        .execute(DesktopAction::Type {
+            text: "xyz".to_string(),
+            target: None,
+        })
+        .await
+        .expect("XTest type");
+    assert!(typed.success, "type failed: {typed:?}");
+    wait_state(&state_path, "xyz", Duration::from_secs(3));
+    println!("[LIVE GTK] XTest type ok");
+
+    let drag = find_label(&roots, "Drag Area").expect("Drag Area control");
+    let drag_center = drag.center().expect("drag center");
+    let dragged = adapter
+        .execute(DesktopAction::Drag {
+            from: ClickTarget::Coordinate(drag_center),
+            to: ClickTarget::Coordinate(Point::new(drag_center.x + 60, drag_center.y + 5)),
+        })
+        .await
+        .expect("XTest drag");
+    assert!(dragged.success, "drag failed: {dragged:?}");
+    let drag_state = wait_state(&state_path, "mouse_up", Duration::from_secs(3));
+    assert!(drag_state.contains("mouse_down"), "missing mouse_down: {drag_state:?}");
+    assert!(drag_state.contains("mouse_dragged"), "missing mouse_dragged: {drag_state:?}");
+    println!("[LIVE GTK] XTest drag ok");
+    drop(target);
+
+    // ── Separate cover process: real EWMH stacking occlusion refusal ──
+    let cover_dir = tempfile::tempdir().expect("cover fixture state dir");
+    let target_state = cover_dir.path().join("target.log");
+    let cover_state = cover_dir.path().join("cover.log");
+    let target = spawn_gtk_fixture(&target_state, false);
+    let target_pid = target.0.id().to_string();
+    wait_state(&target_state, "ready covered=false", Duration::from_secs(5));
+    let roots = wait_fixture_label(&adapter, &target_pid, "Press Me", &target_state).await;
+    let _cover = spawn_gtk_fixture(&cover_state, true);
+    wait_state(&cover_state, "ready covered=true", Duration::from_secs(5));
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let activated = adapter
+        .execute(DesktopAction::ActivateWindow {
+            title_pattern: "Syscity Gtk Fixture Target".to_string(),
+        })
+        .await
+        .expect("activate target fixture window");
+    assert!(activated.success, "activating target failed: {activated:?}");
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let _shot = adapter
+        .screenshot(None)
+        .await
+        .expect("screenshot for binding");
+    let binding = adapter.observation_binding().expect("observation binding");
+    let button = find_label(&roots, "Press Me").expect("Press Me button");
+    let center = button.center().expect("button center");
+    let target = adapter
+        .resolve_target(&ClickTarget::ElementId(button.id.clone()))
+        .await
+        .expect("resolve occluded target");
+    let request = PreflightRequest {
+        action: DesktopAction::Click {
+            target: ClickTarget::Coordinate(center),
+            button: MouseButton::Left,
+        },
+        target: Some(target),
+        binding: Some(binding.clone()),
+        expected_epoch: adapter.mutation_epoch(),
+        current_epoch: Some(adapter.mutation_epoch()),
+        delivery: DeliveryMode::Foreground,
+        rung: Some(Rung::Pixel),
+        session_id: None,
+        sensitive: false,
+    };
+    let verdict = adapter.preflight(&request).await.expect("Linux preflight");
+    println!(
+        "[LIVE GTK] occlusion binding_window={:?} pid={:?} verdict={verdict:?}",
+        binding.window_id, binding.app_pid
+    );
+    match &verdict {
+        PreflightVerdict::Refused(refusal) => {
+            assert_eq!(refusal.code, "occluded", "unexpected refusal: {refusal:?}");
+            assert!(
+                refusal.occluder.is_some(),
+                "occluded refusal must name the occluder: {refusal:?}"
+            );
+        }
+        PreflightVerdict::Proceed => panic!("covered GTK target was not refused"),
+    }
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(
+        !read_state(&target_state).contains("press count="),
+        "preflight refusal must not dispatch input"
+    );
+    println!("[LIVE GTK] separate-process occlusion refused");
 }

@@ -1,0 +1,117 @@
+param(
+    [Parameter(Mandatory = $true)][string]$StatePath
+)
+
+$ErrorActionPreference = "Stop"
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public static class SyscityFixtureWin32 {
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr hWnd);
+}
+"@
+
+$script:StatePath = $StatePath
+[System.IO.File]::WriteAllText($script:StatePath, "")
+$script:PressCount = 0
+$script:DragDown = $false
+
+function Write-FixtureState([string]$Line) {
+    [System.IO.File]::AppendAllText($script:StatePath, "$Line`r`n")
+}
+
+$script:form = New-Object System.Windows.Forms.Form
+$form = $script:form
+$form.Text = "Syscity Win Fixture Target"
+$form.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual
+$form.Location = New-Object System.Drawing.Point(180, 180)
+$form.Size = New-Object System.Drawing.Size(520, 340)
+$form.BackColor = [System.Drawing.Color]::WhiteSmoke
+
+$pressButton = New-Object System.Windows.Forms.Button
+$pressButton.Text = "Press Me"
+$pressButton.AccessibleName = "Press Me"
+$pressButton.Location = New-Object System.Drawing.Point(20, 20)
+$pressButton.Size = New-Object System.Drawing.Size(140, 34)
+$script:pressButton = $pressButton
+$pressButton.Add_Click({
+    $script:PressCount += 1
+    $script:countLabel.Text = "count=$($script:PressCount)"
+    Write-FixtureState "press count=$($script:PressCount)"
+})
+
+$renameButton = New-Object System.Windows.Forms.Button
+$renameButton.Text = "Rename Target"
+$renameButton.AccessibleName = "Rename Target"
+$renameButton.Location = New-Object System.Drawing.Point(180, 20)
+$renameButton.Size = New-Object System.Drawing.Size(150, 34)
+$renameButton.Add_Click({
+    $script:pressButton.Text = "Press Me Changed"
+    $script:pressButton.AccessibleName = "Press Me Changed"
+    Write-FixtureState "rename label=Press Me Changed"
+})
+
+$countLabel = New-Object System.Windows.Forms.Label
+$countLabel.Text = "count=0"
+$countLabel.AccessibleName = "Count Label"
+$countLabel.Location = New-Object System.Drawing.Point(20, 66)
+$countLabel.Size = New-Object System.Drawing.Size(220, 24)
+$script:countLabel = $countLabel
+
+$inputField = New-Object System.Windows.Forms.TextBox
+$inputField.Text = "seed"
+$inputField.AccessibleName = "Input Field"
+$inputField.Location = New-Object System.Drawing.Point(20, 100)
+$inputField.Size = New-Object System.Drawing.Size(320, 26)
+$script:inputField = $inputField
+$inputField.Add_TextChanged({
+    Write-FixtureState "text=$($script:inputField.Text)"
+})
+
+$passwordField = New-Object System.Windows.Forms.TextBox
+$passwordField.UseSystemPasswordChar = $true
+$passwordField.Text = "secret"
+$passwordField.AccessibleName = "Password Field"
+$passwordField.Location = New-Object System.Drawing.Point(20, 138)
+$passwordField.Size = New-Object System.Drawing.Size(320, 26)
+$passwordField.Add_TextChanged({
+    Write-FixtureState "password_changed"
+})
+
+$dragPanel = New-Object System.Windows.Forms.Panel
+$dragPanel.AccessibleName = "Drag Area"
+$dragPanel.BackColor = [System.Drawing.Color]::LightSteelBlue
+$dragPanel.Location = New-Object System.Drawing.Point(20, 184)
+$dragPanel.Size = New-Object System.Drawing.Size(320, 60)
+$dragPanel.Add_MouseDown({
+    $script:DragDown = $true
+    Write-FixtureState "mouse_down"
+})
+$dragPanel.Add_MouseMove({
+    if ($script:DragDown) {
+        Write-FixtureState "mouse_dragged"
+    }
+})
+$dragPanel.Add_MouseUp({
+    if ($script:DragDown) {
+        $script:DragDown = $false
+        Write-FixtureState "mouse_up"
+    }
+})
+
+$form.Controls.AddRange(@(
+    $pressButton, $renameButton, $countLabel, $inputField, $passwordField, $dragPanel
+))
+
+$form.Add_Shown({
+    $script:form.Activate()
+    [SyscityFixtureWin32]::SetForegroundWindow($script:form.Handle) | Out-Null
+    [SyscityFixtureWin32]::BringWindowToTop($script:form.Handle) | Out-Null
+    Write-FixtureState "ready pid=$PID"
+})
+
+[System.Windows.Forms.Application]::Run($script:form)

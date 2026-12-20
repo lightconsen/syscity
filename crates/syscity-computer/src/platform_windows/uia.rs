@@ -600,10 +600,13 @@ impl LookStore {
         self.generation
     }
 
-    /// Invalidate every look/token and move the generation forward to at
-    /// least `generation` (used when a worker reports a newer generation).
+    /// Invalidate every look/token and align the generation with the worker's
+    /// reported generation (moving forward only when the worker is ahead).
     pub fn invalidate_to(&mut self, generation: u64) -> u64 {
-        self.generation = self.generation.saturating_add(1).max(generation.max(1));
+        // Align exactly with a worker that already advanced its generation.
+        // Forcing an extra +1 here made the runtime and worker chase each
+        // other forever after the first invalidation.
+        self.generation = self.generation.max(generation.max(1));
         self.clear_looks();
         self.generation
     }
@@ -1929,6 +1932,17 @@ mod tests {
             .resolve_token(&token_of_look[1])
             .expect_err("evicted token must be stale");
         assert!(matches!(err, UiaError::LookEvicted(_)), "{err:?}");
+    }
+
+    #[test]
+    fn aligning_to_worker_generation_does_not_outrun_it() {
+        let mut store = LookStore::new();
+        assert_eq!(store.generation(), 1);
+        assert_eq!(store.invalidate_to(5), 5);
+        assert_eq!(store.generation(), 5);
+        // A stale report must not lower or overshoot the current generation.
+        assert_eq!(store.invalidate_to(3), 5);
+        assert_eq!(store.invalidate_to(5), 5);
     }
 
     #[test]

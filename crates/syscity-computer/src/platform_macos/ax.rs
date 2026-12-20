@@ -1407,20 +1407,61 @@ pub struct FocusedApp {
 }
 
 /// Blocking focused-application lookup, suitable for preflight's own worker.
+///
+/// The system-wide `AXFocusedApplication` attribute is the primary source.
+/// Some hosts (observed on macOS when the focused app is a terminal) answer
+/// it with `kAXErrorCannotComplete` even though application-level AX queries
+/// work; fall back to `NSWorkspace.frontmostApplication` for the app identity
+/// and use that PID's AX element for the focused window number.
 pub(crate) fn focused_application_sync() -> Result<Option<FocusedApp>, AxError> {
     let mut source = NativeAxSource::new();
-    let app = source.focused_application()?;
-    let pid = source.pid(app).ok();
-    let name = source
-        .label(app)?
-        .or_else(|| pid.and_then(|p| source.name_of_pid(p)));
-    let window_number = match source.focused_window(app) {
-        Ok(Some(window)) => source.window_number(window).ok().flatten(),
-        _ => None,
+    match source.focused_application() {
+        Ok(app) => {
+            let pid = source.pid(app).ok();
+            let name = source
+                .label(app)
+                .ok()
+                .flatten()
+                .or_else(|| pid.and_then(|p| source.name_of_pid(p)));
+            let window_number = match source.focused_window(app) {
+                Ok(Some(window)) => source.window_number(window).ok().flatten(),
+                _ => None,
+            };
+            Ok(Some(FocusedApp {
+                pid,
+                name: name.filter(|name| !name.trim().is_empty()),
+                window_number,
+            }))
+        }
+        Err(AxError::PermissionDenied) => Err(AxError::PermissionDenied),
+        Err(_) => frontmost_application_fallback(),
+    }
+}
+
+/// AppKit fallback for the focused app identity when the system-wide AX
+/// attribute cannot complete.
+fn frontmost_application_fallback() -> Result<Option<FocusedApp>, AxError> {
+    let Some(frontmost) = objc2_app_kit::NSWorkspace::sharedWorkspace().frontmostApplication()
+    else {
+        return Ok(None);
     };
+    let pid = frontmost.processIdentifier();
+    if pid <= 0 {
+        return Ok(None);
+    }
+    let name = frontmost
+        .localizedName()
+        .map(|name| name.to_string())
+        .filter(|name| !name.trim().is_empty());
+    let mut source = NativeAxSource::new();
+    let window_number = source
+        .application(pid)
+        .ok()
+        .and_then(|app| source.focused_window(app).ok().flatten())
+        .and_then(|window| source.window_number(window).ok().flatten());
     Ok(Some(FocusedApp {
-        pid,
-        name: name.filter(|name| !name.trim().is_empty()),
+        pid: Some(pid),
+        name,
         window_number,
     }))
 }
