@@ -1,7 +1,7 @@
 {
   "name": "syscity-chat-ui",
   "private": true,
-  "version": "0.3.29",
+  "version": "0.4.0",
   "type": "module",
   "packageManager": "pnpm@9.15.9",
   "scripts": {

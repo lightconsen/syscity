@@ -11,6 +11,58 @@ if no section matches, the release falls back to auto-generated notes.
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-20
+
+### Added
+
+- **Native platform computer-use drivers**:
+  - **macOS:** native Accessibility (`AXUIElement`) tree/actions with exact
+    native look validation, native permission preflight for Accessibility,
+    Screen Recording, Post Events and Listen Events, ScreenCaptureKit capture
+    (`SCScreenshotManager` on macOS 14+, single-frame `SCStream` on 12.3–13)
+    with window-level capture, cursor/scale geometry, and legacy
+    `osascript`/`screencapture` fallbacks behind explicit switches.
+  - **Linux:** native `x11rb` X11 capture/geometry/EWMH root discovery and
+    window management, XTest input with held-input ledger/cleanup, persistent
+    AT-SPI semantic worker (exact roots/looks, action/interface capabilities,
+    protected-control redaction, readback), honest Wayland capability
+    reporting/fail-closed behavior, and unified headless Xvfb/remote boundaries.
+  - **Windows:** native WGC → DXGI → GDI capture ladder, `SendInput` with
+    accepted-prefix/held-input cleanup, out-of-process COM UI Automation worker
+    (`syscity-uia-worker`), native window management/clipboard/notifications,
+    and explicit legacy PowerShell fallback switches.
+- **Unified action safety contracts:** `ObservationBinding`, preflight
+  request/verdict/refusal, `ActionEvidence`, mutation epochs, held-input
+  cleanup, and `DesktopAuthority` admission wired through the session ladder,
+  app scope, sensitive UI, rollback, `RunStore`, batch admission, and resume.
+- **Goal-level Assessor:** optional requirement/evidence completion gate wired
+  to the configured model provider; disabled for ordinary chat and single-step
+  computer calls.
+- **Isolation boundary:** remote SSH/OSWorld/headless targets share the
+  approval, observation, preflight, and cleanup boundary; process-runner write
+  fences protect `.git`, `.syscity`, and `.ssh` across platforms.
+- **Remote access safety:** TLS/WSS is required for Desktop remote mode,
+  agent/device token scopes and expiry are enforced fail-closed, and gateway
+  auth/audit records rejected/expired credentials.
+- **Windows release signing:** `release.yml` Authenticode-signs Windows `.msi`
+  and NSIS `.exe` installers with Azure Artifact Signing (OIDC via GitHub
+  `release` environment), verifies signatures with `signtool`, and regenerates
+  Tauri updater minisign signatures after signing.
+
+### Changed
+
+- Desktop remote connections without TLS are refused instead of falling back
+  to plaintext HTTP/WS.
+- Shell and code-execution tests use isolated temporary workspaces for the
+  protected-path write fence.
+
+### Fixed
+
+- Android desktop device bridge now returns the `syscity-computer` error type
+  expected by the native device trait.
+- Preserved legacy CLI fallback behavior behind explicit environment switches
+  while making hard-failure conditions structured and fail-closed.
+
 ## [0.3.29] - 2026-12-19
 
 ### Security
