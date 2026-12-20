@@ -21,9 +21,20 @@
 //!    default Medium-labelled workspace would reject the child even with a
 //!    permissive DACL. Labelling it Low makes equal-integrity writes legal.
 //! 3. A **DACL ACE** grants the AppContainer SID
-//!    `FILE_GENERIC_READ|WRITE|EXECUTE|DELETE|FILE_DELETE_CHILD` (inherited).
+//!    `FILE_GENERIC_READ|WRITE|EXECUTE|DELETE` (inherited). It deliberately
+//!    omits `FILE_DELETE_CHILD`: that right on a parent lets the child delete
+//!    a named child even when the child denies `DELETE`. Ordinary deletion
+//!    still works through the inherited `DELETE` on each object.
 //!    Integrity alone is not enough — AppContainer SIDs are not in arbitrary
 //!    directories' DACLs by default.
+//!
+//!    Existing protected paths (`.git`, `.syscity`, `.ssh` —
+//!    [`super::process_runner::PROTECTED_WRITE_NAMES`]) inside a granted root
+//!    receive an explicit, inheritable **DENY** ACE for the AppContainer SID
+//!    (write, delete, delete-child, write-DAC, write-owner). The deny is
+//!    ordered before any inherited workspace grant, so protected trees and
+//!    their descendants cannot be written or removed. A protected path that
+//!    is a symlink is refused rather than left open.
 //! 4. Network is opt-in: an AppContainer token without capabilities has **no
 //!    network access at all**, so the token is given the three well-known
 //!    internet/private-network capability SIDs (otherwise every networked tool
@@ -84,15 +95,15 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSidToSidW, GetNamedSecurityInfoW, SetEntriesInAclW, SetNamedSecurityInfoW,
-    EXPLICIT_ACCESS_W, GRANT_ACCESS, NO_MULTIPLE_TRUSTEE, SE_FILE_OBJECT, TRUSTEE_IS_SID,
-    TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
+    DENY_ACCESS, EXPLICIT_ACCESS_W, GRANT_ACCESS, NO_MULTIPLE_TRUSTEE, REVOKE_ACCESS,
+    SE_FILE_OBJECT, TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
 };
 use windows_sys::Win32::Security::Isolation::{
     CreateAppContainerProfile, DeriveAppContainerSidFromAppContainerName,
 };
 use windows_sys::Win32::Security::{
     AddMandatoryAce, CopySid, GetLengthSid, InitializeAcl, ACL, ACL_REVISION,
-    CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, LABEL_SECURITY_INFORMATION,
+    CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, LABEL_SECURITY_INFORMATION, NO_INHERITANCE,
     OBJECT_INHERIT_ACE, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, SECURITY_CAPABILITIES,
     SID_AND_ATTRIBUTES, SUB_CONTAINERS_AND_OBJECTS_INHERIT, TOKEN_MANDATORY_POLICY_NO_WRITE_UP,
 };
@@ -101,6 +112,7 @@ use windows_sys::Win32::Security::{GetAce, ACE_HEADER};
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, DELETE, FILE_ATTRIBUTE_NORMAL, FILE_DELETE_CHILD, FILE_GENERIC_EXECUTE,
     FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    WRITE_DAC, WRITE_OWNER,
 };
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
@@ -333,18 +345,50 @@ pub(crate) fn available() -> bool {
     AppContainerProfile::create_or_open().is_ok()
 }
 
-/// Grant an AppContainer SID write access to `path` (a directory) and label it
-/// Low integrity — the two halves of the *reversed* Windows fence.
+/// Trustee descriptor pointing at an owned AppContainer SID.
+fn sid_trustee(sid: &AppContainerSid) -> TRUSTEE_W {
+    TRUSTEE_W {
+        pMultipleTrustee: null_mut(),
+        MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,
+        TrusteeForm: TRUSTEE_IS_SID,
+        TrusteeType: TRUSTEE_IS_UNKNOWN,
+        ptstrName: sid.as_ptr() as PWSTR,
+    }
+}
+
+/// Rights granted to the fenced child on a workspace root.
 ///
-/// Both security updates are applied in one `SetNamedSecurityInfoW` call so the
-/// path never sits in an intermediate state (all-denied, or writable-but-not-
-/// yet-low). Any failure leaves the path's previous security untouched and
-/// returns an error (fail-closed).
-pub(crate) fn grant_write_acl(path: &Path, sid: &AppContainerSid) -> Result<(), WinFenceError> {
+/// `FILE_DELETE_CHILD` is deliberately absent: that right on a parent allows
+/// deleting a named child even when the child itself denies `DELETE`, which
+/// would let the child remove a protected `.git`/`.syscity`/`.ssh` subtree.
+/// Ordinary deletion still works through the inherited `DELETE` right on each
+/// object.
+const ROOT_GRANT_RIGHTS: u32 =
+    FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | DELETE;
+
+/// Rights denied to the AppContainer SID on protected paths. Includes ACL
+/// rights (`WRITE_DAC` / `WRITE_OWNER`) so the child cannot rewrite the deny
+/// into an allow.
+const PROTECTED_DENY_RIGHTS: u32 =
+    FILE_GENERIC_WRITE | DELETE | FILE_DELETE_CHILD | WRITE_DAC | WRITE_OWNER;
+
+/// Merge `explicit` into `path`'s current DACL and apply it together with
+/// (optionally) a Low mandatory label in one `SetNamedSecurityInfoW` call.
+///
+/// `REVOKE_ACCESS` entries strip any older ACEs for the AppContainer SID, so
+/// upgrading from the previous grant (which included `FILE_DELETE_CHILD`)
+/// cannot leave the stale right behind. The mandatory label is applied
+/// atomically with the DACL so a workspace never sits in an intermediate
+/// all-denied or wrong-integrity state.
+fn apply_acl_entries(
+    path: &Path,
+    explicit: &[EXPLICIT_ACCESS_W],
+    label_low: bool,
+) -> Result<(), WinFenceError> {
     let wide = to_wide_nul(&path.to_string_lossy());
     unsafe {
-        // --- 1. Read the object's current DACL (and the descriptor that owns
-        // ---    it; the DACL pointer is only valid while the SD is alive).
+        // Read the object's current DACL (and the descriptor that owns it;
+        // the DACL pointer is only valid while the SD is alive).
         let mut pp_dacl: *mut ACL = null_mut();
         let mut pp_sd: PSECURITY_DESCRIPTOR = null_mut();
         let status = GetNamedSecurityInfoW(
@@ -361,73 +405,53 @@ pub(crate) fn grant_write_acl(path: &Path, sid: &AppContainerSid) -> Result<(), 
             return Err(WinFenceError::acl(path, format!("GetNamedSecurityInfoW: {status}")));
         }
 
-        // --- 2. Build a merged ACL: current DACL + one grant ACE for the
-        // ---    AppContainer SID. The ACE inherits to children so files the
-        // ---    child creates in the workspace stay writable.
         let old_dacl: *const ACL = if pp_dacl.is_null() { null() } else { pp_dacl };
-        let trustee = TRUSTEE_W {
-            pMultipleTrustee: null_mut(),
-            MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,
-            TrusteeForm: TRUSTEE_IS_SID,
-            TrusteeType: TRUSTEE_IS_UNKNOWN,
-            ptstrName: sid.as_ptr() as PWSTR,
-        };
-        let explicit = EXPLICIT_ACCESS_W {
-            grfAccessPermissions: FILE_GENERIC_READ
-                | FILE_GENERIC_WRITE
-                | FILE_GENERIC_EXECUTE
-                | DELETE
-                | FILE_DELETE_CHILD,
-            grfAccessMode: GRANT_ACCESS,
-            grfInheritance: SUB_CONTAINERS_AND_OBJECTS_INHERIT,
-            Trustee: trustee,
-        };
         let mut new_dacl: *mut ACL = null_mut();
-        let status = SetEntriesInAclW(1, &explicit, old_dacl, &mut new_dacl);
+        let status =
+            SetEntriesInAclW(explicit.len() as u32, explicit.as_ptr(), old_dacl, &mut new_dacl);
         if status != ERROR_SUCCESS {
             let reason = format!("SetEntriesInAclW: {status}");
             LocalFree(pp_sd as HLOCAL);
             return Err(WinFenceError::acl(path, reason));
         }
 
-        // --- 3. Build the mandatory Low integrity label ACE. Placed on the
-        // ---    workspace's system ACL with container+object inheritance so
-        // ---    children inherit Low.
-        let low_wide = to_wide_nul(LOW_MANDATORY_LABEL_SID);
-        let mut low_sid: PSID = null_mut();
-        if ConvertStringSidToSidW(low_wide.as_ptr(), &mut low_sid) == 0 {
-            let reason = format!("ConvertStringSidToSidW(Low): {}", GetLastError());
-            LocalFree(new_dacl as HLOCAL);
-            LocalFree(pp_sd as HLOCAL);
-            return Err(WinFenceError::acl(path, reason));
-        }
         let mut label_acl = vec![0u8; 256];
         let p_label_acl = label_acl.as_mut_ptr() as *mut ACL;
-        let acl_ok = InitializeAcl(p_label_acl, label_acl.len() as u32, ACL_REVISION) != 0
-            && AddMandatoryAce(
-                p_label_acl,
-                ACL_REVISION,
-                CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE,
-                TOKEN_MANDATORY_POLICY_NO_WRITE_UP,
-                low_sid,
-            ) != 0;
-        LocalFree(low_sid as HLOCAL);
-        if !acl_ok {
-            let reason = format!("InitializeAcl/AddMandatoryAce: {}", GetLastError());
-            LocalFree(new_dacl as HLOCAL);
-            LocalFree(pp_sd as HLOCAL);
-            return Err(WinFenceError::acl(path, reason));
+        if label_low {
+            let low_wide = to_wide_nul(LOW_MANDATORY_LABEL_SID);
+            let mut low_sid: PSID = null_mut();
+            if ConvertStringSidToSidW(low_wide.as_ptr(), &mut low_sid) == 0 {
+                let reason = format!("ConvertStringSidToSidW(Low): {}", GetLastError());
+                LocalFree(new_dacl as HLOCAL);
+                LocalFree(pp_sd as HLOCAL);
+                return Err(WinFenceError::acl(path, reason));
+            }
+            let acl_ok = InitializeAcl(p_label_acl, label_acl.len() as u32, ACL_REVISION) != 0
+                && AddMandatoryAce(
+                    p_label_acl,
+                    ACL_REVISION,
+                    CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE,
+                    TOKEN_MANDATORY_POLICY_NO_WRITE_UP,
+                    low_sid,
+                ) != 0;
+            LocalFree(low_sid as HLOCAL);
+            if !acl_ok {
+                let reason = format!("InitializeAcl/AddMandatoryAce: {}", GetLastError());
+                LocalFree(new_dacl as HLOCAL);
+                LocalFree(pp_sd as HLOCAL);
+                return Err(WinFenceError::acl(path, reason));
+            }
         }
 
-        // --- 4. Apply DACL + mandatory label atomically (one call).
+        let flags = DACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION;
         let status = SetNamedSecurityInfoW(
             wide.as_ptr(),
             SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION,
+            flags,
             null_mut(),
             null_mut(),
             new_dacl,
-            p_label_acl,
+            if label_low { p_label_acl } else { null_mut() },
         );
         LocalFree(new_dacl as HLOCAL);
         LocalFree(pp_sd as HLOCAL);
@@ -436,6 +460,60 @@ pub(crate) fn grant_write_acl(path: &Path, sid: &AppContainerSid) -> Result<(), 
         }
         Ok(())
     }
+}
+
+/// Grant an AppContainer SID write access to `path` (a directory) and label it
+/// Low integrity — the two halves of the *reversed* Windows fence.
+///
+/// Existing ACEs for this SID are revoked and replaced with one inheritable
+/// grant ACE (without `FILE_DELETE_CHILD`; see [`ROOT_GRANT_RIGHTS`]), so
+/// files the child creates in the workspace stay writable. Any failure leaves
+/// the path's previous security untouched and returns an error (fail-closed).
+pub(crate) fn grant_write_acl(path: &Path, sid: &AppContainerSid) -> Result<(), WinFenceError> {
+    let revoke = EXPLICIT_ACCESS_W {
+        grfAccessPermissions: 0,
+        grfAccessMode: REVOKE_ACCESS,
+        grfInheritance: NO_INHERITANCE,
+        Trustee: sid_trustee(sid),
+    };
+    let grant = EXPLICIT_ACCESS_W {
+        grfAccessPermissions: ROOT_GRANT_RIGHTS,
+        grfAccessMode: GRANT_ACCESS,
+        grfInheritance: SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+        Trustee: sid_trustee(sid),
+    };
+    apply_acl_entries(path, &[revoke, grant], true)
+}
+
+/// Deny the AppContainer SID all write/delete/ACL rights on an existing
+/// protected path (`.git`, `.syscity`, `.ssh`) inside a granted root.
+///
+/// The explicit deny is placed ahead of any inherited grant from the parent
+/// workspace and inherits to children so a file inside `.git` cannot be
+/// rewritten either. No Low label is applied here: the deny works regardless
+/// of the inherited integrity label.
+pub(crate) fn deny_write_acl(
+    path: &Path,
+    sid: &AppContainerSid,
+    is_dir: bool,
+) -> Result<(), WinFenceError> {
+    let revoke = EXPLICIT_ACCESS_W {
+        grfAccessPermissions: 0,
+        grfAccessMode: REVOKE_ACCESS,
+        grfInheritance: NO_INHERITANCE,
+        Trustee: sid_trustee(sid),
+    };
+    let deny = EXPLICIT_ACCESS_W {
+        grfAccessPermissions: PROTECTED_DENY_RIGHTS,
+        grfAccessMode: DENY_ACCESS,
+        grfInheritance: if is_dir {
+            SUB_CONTAINERS_AND_OBJECTS_INHERIT
+        } else {
+            NO_INHERITANCE
+        },
+        Trustee: sid_trustee(sid),
+    };
+    apply_acl_entries(path, &[revoke, deny], false)
 }
 
 /// A Windows Job object configured with `KILL_ON_JOB_CLOSE`.

@@ -25,6 +25,7 @@ enum AxBehavior {
 enum CleanupBehavior {
     Completed,
     Failed,
+    Unknown,
     Error,
 }
 
@@ -38,6 +39,8 @@ struct SafetyAdapter {
     executes: AtomicUsize,
     ax_calls: AtomicUsize,
     cleanups: AtomicUsize,
+    preflight_calls: AtomicUsize,
+    isolation_target: crate::IsolationTarget,
     binding: StdMutex<Option<ObservationBinding>>,
     preflight_refusal: StdMutex<Option<PreflightRefusal>>,
 }
@@ -53,6 +56,8 @@ impl SafetyAdapter {
             executes: AtomicUsize::new(0),
             ax_calls: AtomicUsize::new(0),
             cleanups: AtomicUsize::new(0),
+            preflight_calls: AtomicUsize::new(0),
+            isolation_target: crate::IsolationTarget::Local,
             binding: StdMutex::new(None),
             preflight_refusal: StdMutex::new(None),
         })
@@ -72,6 +77,10 @@ impl SafetyAdapter {
 
     fn cleanups(&self) -> usize {
         self.cleanups.load(Ordering::SeqCst)
+    }
+
+    fn preflight_calls(&self) -> usize {
+        self.preflight_calls.load(Ordering::SeqCst)
     }
 }
 
@@ -105,7 +114,12 @@ impl ComputerAdapter for SafetyAdapter {
         self.binding.lock().unwrap().clone()
     }
 
+    fn isolation_target(&self) -> crate::IsolationTarget {
+        self.isolation_target
+    }
+
     async fn preflight(&self, _request: &PreflightRequest) -> crate::Result<PreflightVerdict> {
+        self.preflight_calls.fetch_add(1, Ordering::SeqCst);
         Ok(match self.preflight_refusal.lock().unwrap().clone() {
             Some(refusal) => PreflightVerdict::Refused(refusal),
             None => PreflightVerdict::Proceed,
@@ -120,6 +134,7 @@ impl ComputerAdapter for SafetyAdapter {
         match *self.cleanup_behavior.lock().unwrap() {
             CleanupBehavior::Completed => Ok(CleanupState::Completed),
             CleanupBehavior::Failed => Ok(CleanupState::Failed),
+            CleanupBehavior::Unknown => Ok(CleanupState::Unknown),
             CleanupBehavior::Error => {
                 Err(ComputerError::ToolFailed("cannot confirm release".to_string()))
             }
@@ -385,4 +400,274 @@ async fn resumed_pending_cleanup_blocks_input_until_confirmed() {
     // Cleanup failed, so the pending state remains.
     assert!(!session.input_ready().await);
     assert!(session.pending_cleanup().await.is_some());
+}
+
+/// A cancelled mid-dispatch worker leaves the pending held-input state on
+/// disk before the native call began. A fresh process resuming that
+/// checkpoint refuses new input until cleanup is confirmed, then persists
+/// the cleared posture.
+#[tokio::test]
+async fn cancelled_dispatch_persists_pending_cleanup_and_resume_blocks_until_released() {
+    use crate::run_store::{Checkpoint, RunCheckpointer, RunStore};
+    use crate::use_loop::LoopConfig;
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let store = Arc::new(RunStore::with_dir(dir.path().to_path_buf()));
+    let checkpoint = Checkpoint::new("cancel-run", "click", &LoopConfig::default());
+    let checkpointer = Arc::new(RunCheckpointer::new(store.clone(), checkpoint));
+
+    let mut adapter = Arc::try_unwrap(SafetyAdapter::new()).expect("unique");
+    adapter.execute_behavior = ExecuteBehavior::HangThenOk;
+    *adapter.binding.lock().unwrap() = Some(ObservationBinding {
+        backend: Some("fake_native".to_string()),
+        observation_seq: 3,
+        ..Default::default()
+    });
+    let adapter = Arc::new(adapter);
+    let session = fast_session(adapter.clone()).with_posture_sink(checkpointer.clone());
+
+    {
+        let fut = session.execute(coordinate_click());
+        tokio::pin!(fut);
+        tokio::select! {
+            _ = adapter.started.notified() => {}
+            result = &mut fut => panic!("step finished while the adapter was hung: {result:?}"),
+        }
+    }
+    assert_eq!(adapter.executes(), 1);
+
+    let persisted = store
+        .load("cancel-run")
+        .await
+        .expect("posture checkpoint was persisted before dispatch");
+    assert!(persisted.has_pending_cleanup());
+    assert!(!persisted.held_input_ready());
+    let held = persisted.held_input.as_ref().expect("held input record");
+    assert_eq!(held.cleanup, CleanupState::Pending);
+    assert_eq!(held.backend.as_deref(), Some("fake_native"));
+    assert_eq!(persisted.backend.as_deref(), Some("fake_native"));
+    assert_eq!(persisted.mutation_epoch, 1);
+
+    // Next process: load the checkpoint, restore its posture, and fail
+    // cleanup once. Input must remain blocked without reaching dispatch.
+    let resumed_adapter = SafetyAdapter::new();
+    resumed_adapter.set_cleanup(CleanupBehavior::Error);
+    let resumed_store = Arc::new(RunStore::with_dir(dir.path().to_path_buf()));
+    let resumed_checkpointer =
+        Arc::new(RunCheckpointer::new(resumed_store.clone(), persisted.clone()));
+    let resumed = fast_session(resumed_adapter.clone()).with_posture_sink(resumed_checkpointer);
+    resumed
+        .adopt_resume_posture(persisted.resume_mutation_epoch(), persisted.held_input.clone())
+        .await;
+    assert!(!resumed.input_ready().await);
+    assert!(resumed.pending_cleanup().await.is_some());
+
+    let refused = resumed
+        .execute(coordinate_click())
+        .await
+        .expect("refusal outcome");
+    let evidence = refused.evidence.expect("evidence");
+    assert_eq!(evidence.preflight_refusal.expect("refusal").code, "held_input_pending");
+    assert_eq!(resumed_adapter.executes(), 0, "resume must not dispatch while pending");
+    let still_pending = resumed_store
+        .load("cancel-run")
+        .await
+        .expect("posture remains persisted");
+    assert!(still_pending.has_pending_cleanup());
+
+    // Once cleanup is confirmed the next action may dispatch, and the
+    // completed gesture clears the persisted pending state.
+    resumed_adapter.set_cleanup(CleanupBehavior::Completed);
+    let allowed = resumed
+        .execute(coordinate_click())
+        .await
+        .expect("allowed after cleanup");
+    assert!(allowed.result.success);
+    assert_eq!(resumed_adapter.executes(), 1);
+    let cleared = resumed_store
+        .load("cancel-run")
+        .await
+        .expect("cleared posture persisted");
+    assert!(!cleared.has_pending_cleanup());
+    assert!(cleared.held_input_ready());
+}
+
+fn isolated_hover() -> DesktopAction {
+    DesktopAction::Hover {
+        target: ClickTarget::Coordinate(crate::Point::new(5, 5)),
+    }
+}
+
+fn isolated_binding(backend: &str) -> ObservationBinding {
+    ObservationBinding {
+        backend: Some(backend.to_string()),
+        observation_seq: 1,
+        display_id: Some("isolated-display".to_string()),
+        display_bounds: Some(Rect::new(0, 0, 100, 100)),
+        display_scale: 1.0,
+        coordinate_space_known: true,
+        ..Default::default()
+    }
+}
+
+fn approved_session<A: ComputerAdapter + 'static>(
+    adapter: Arc<A>,
+    approved_by: &str,
+) -> ComputerSession {
+    ComputerSession::new(adapter)
+        .with_desktop_authority(crate::authority::DesktopAuthority::new())
+        .with_config(SessionConfig {
+            settle: SettleConfig {
+                initial_delay_ms: 0,
+                poll_interval_ms: 0,
+                max_rounds: 1,
+                stable_threshold: 0.5,
+                min_window_ms: 0,
+            },
+            approved_by: approved_by.to_string(),
+            ..SessionConfig::default()
+        })
+}
+
+/// An isolated target may not skip approval for an effectful action, even a
+/// non-mutating one (hover is not a screen mutation, but it moves the remote
+/// pointer). With no approval provenance it is refused before preflight or
+/// dispatch.
+#[tokio::test]
+async fn isolated_effectful_action_without_approval_is_refused_before_preflight() {
+    let mut adapter = Arc::try_unwrap(SafetyAdapter::new()).expect("unique");
+    adapter.isolation_target = crate::IsolationTarget::SshRemote;
+    let adapter = Arc::new(adapter);
+    let session = fast_session(adapter.clone());
+
+    let outcome = session
+        .execute(isolated_hover())
+        .await
+        .expect("refusal outcome");
+    let evidence = outcome.evidence.expect("evidence");
+    assert_eq!(evidence.effect, ActionEffect::Refused);
+    assert_eq!(evidence.dispatched, Some(false));
+    assert_eq!(evidence.preflight_refusal.expect("refusal").code, "isolation_approval_required");
+    assert_eq!(adapter.preflight_calls(), 0, "refused before preflight");
+    assert_eq!(adapter.executes(), 0, "refused before dispatch");
+    assert_eq!(session.mutation_epoch().await, 0);
+    assert!(session.pending_cleanup().await.is_none());
+    assert!(session.input_ready().await);
+}
+
+/// With approval provenance and a published binding, an isolated effectful
+/// non-mutating action goes through preflight, advances the mutation epoch,
+/// and completes its held-input record.
+#[tokio::test]
+async fn isolated_effectful_action_with_approval_runs_preflight_and_dispatch() {
+    let mut adapter = Arc::try_unwrap(SafetyAdapter::new()).expect("unique");
+    adapter.isolation_target = crate::IsolationTarget::OsworldVm;
+    *adapter.binding.lock().unwrap() = Some(isolated_binding("osworld_vm"));
+    let adapter = Arc::new(adapter);
+    let session = approved_session(adapter.clone(), "computer");
+
+    let outcome = session
+        .execute(isolated_hover())
+        .await
+        .expect("allowed outcome");
+    let evidence = outcome.evidence.expect("evidence");
+    assert!(outcome.result.success);
+    assert_eq!(evidence.dispatched, Some(true));
+    assert_eq!(evidence.mutation_epoch, Some(1));
+    assert_eq!(evidence.cleanup, Some(CleanupState::Completed));
+    assert_eq!(evidence.observation.expect("binding").backend.as_deref(), Some("osworld_vm"));
+    assert_eq!(adapter.preflight_calls(), 1);
+    assert_eq!(adapter.executes(), 1);
+    assert_eq!(session.mutation_epoch().await, 1);
+    assert!(
+        session.observation_binding().await.is_none(),
+        "the epoch advance invalidates the prior observation"
+    );
+    assert!(session.input_ready().await);
+}
+
+/// A preflight refusal on an isolated target stops the action before native
+/// dispatch and leaves the epoch and held-input ledger untouched.
+#[tokio::test]
+async fn isolated_preflight_refusal_blocks_dispatch_without_advancing_epoch() {
+    let mut adapter = Arc::try_unwrap(SafetyAdapter::new()).expect("unique");
+    adapter.isolation_target = crate::IsolationTarget::HeadlessXvfb;
+    *adapter.binding.lock().unwrap() = Some(isolated_binding("headless_xvfb"));
+    *adapter.preflight_refusal.lock().unwrap() = Some(PreflightRefusal::new(
+        "isolated_observation_required",
+        "re-observe the isolated target",
+    ));
+    let adapter = Arc::new(adapter);
+    let session = approved_session(adapter.clone(), "computer");
+
+    let outcome = session
+        .execute(isolated_hover())
+        .await
+        .expect("refusal outcome");
+    let evidence = outcome.evidence.expect("evidence");
+    assert_eq!(evidence.effect, ActionEffect::Refused);
+    assert_eq!(evidence.dispatched, Some(false));
+    assert_eq!(
+        evidence.preflight_refusal.expect("refusal").code,
+        "isolated_observation_required"
+    );
+    assert_eq!(adapter.preflight_calls(), 1);
+    assert_eq!(adapter.executes(), 0);
+    assert_eq!(session.mutation_epoch().await, 0);
+    assert!(session.pending_cleanup().await.is_none());
+    assert!(session.input_ready().await);
+}
+
+/// An isolated backend that cannot confirm held-input release keeps the
+/// input ledger blocked after a cancelled gesture, and the next isolated
+/// action is refused before preflight or dispatch.
+#[tokio::test]
+async fn isolated_cancelled_gesture_stays_blocked_when_cleanup_is_unknown() {
+    let mut adapter = Arc::try_unwrap(SafetyAdapter::new()).expect("unique");
+    adapter.isolation_target = crate::IsolationTarget::SshRemote;
+    adapter.execute_behavior = ExecuteBehavior::HangThenOk;
+    adapter.set_cleanup(CleanupBehavior::Unknown);
+    *adapter.binding.lock().unwrap() = Some(isolated_binding("ssh_remote"));
+    let adapter = Arc::new(adapter);
+    let session = approved_session(adapter.clone(), "computer");
+
+    {
+        let fut = session.execute(isolated_hover());
+        tokio::pin!(fut);
+        tokio::select! {
+            _ = adapter.started.notified() => {}
+            result = &mut fut => panic!("step finished while the adapter was hung: {result:?}"),
+        }
+    }
+    assert_eq!(adapter.executes(), 1);
+    assert!(!session.input_ready().await);
+    let pending = session.pending_cleanup().await.expect("pending cleanup");
+    assert_eq!(pending.cleanup, CleanupState::Pending);
+
+    let refused = session
+        .execute(isolated_hover())
+        .await
+        .expect("refusal outcome");
+    let evidence = refused.evidence.expect("evidence");
+    assert_eq!(evidence.preflight_refusal.expect("refusal").code, "held_input_pending");
+    assert_eq!(adapter.executes(), 1, "no second dispatch while input is held");
+    assert_eq!(adapter.cleanups(), 1, "cleanup was tried once");
+    assert_eq!(session.cleanup_held_input().await, CleanupState::Unknown);
+    assert!(!session.input_ready().await);
+}
+
+/// A bare (non-isolated) headless adapter keeps its local behavior: no
+/// approval provenance is required to run a headless test session.
+#[tokio::test]
+async fn local_adapter_does_not_require_isolation_approval() {
+    let adapter = Arc::new(HeadlessComputerAdapter::new());
+    let session = fast_session(adapter);
+    let outcome = session
+        .execute(coordinate_click())
+        .await
+        .expect("local outcome");
+    assert!(
+        outcome.evidence.and_then(|e| e.preflight_refusal).is_none(),
+        "local adapter must not be refused by the isolated-target gate"
+    );
 }

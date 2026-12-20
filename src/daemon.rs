@@ -1032,7 +1032,14 @@ async fn run_startup_recovery(gateway: &crate::gateway::Gateway) -> crate::Resul
         tracing::info!("Auto-resume enabled — resuming interrupted plans");
 
         let registry = gateway.tool_registry();
-        let adapter = crate::computer::create_adapter(registry).await?;
+        // Respect the same explicit opt-in as normal startup: auto-resume must
+        // not silently start a private Xvfb when the config did not ask for one.
+        let adapter_options = {
+            let config = gateway.state().config.read().await.clone();
+            crate::computer::AdapterOptions::from_computer_config(&config.computer)
+        };
+        let adapter =
+            crate::computer::create_adapter_with_options(registry, adapter_options).await?;
         let adapter: std::sync::Arc<dyn crate::computer::ComputerAdapter> =
             std::sync::Arc::from(adapter);
 

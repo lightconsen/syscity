@@ -14,6 +14,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
+use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 use crate::types::{ActionEffect, CleanupState, DeliveryDisposition, ObservationBinding};
@@ -30,6 +31,15 @@ pub struct AssessorConfig {
     /// assesses even an immediate `Done` claim; ordinary chat never reaches
     /// this gate, so only goal runs pay for it.
     pub min_steps: usize,
+    /// Optional provider name from `[model_router.providers]`. When set, the
+    /// provider must exist and the assessor model resolves against it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    /// Optional concrete model id for the assessor. Missing/empty leaves the
+    /// assessor without a model, so it reports `unknown` and never accepts a
+    /// completion (the conservative no-model fallback).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 impl AssessorConfig {
@@ -171,8 +181,9 @@ pub struct AssessmentRequest {
 ///
 /// It has no tools and returns only a proposal; [`validate_proposal`] decides
 /// whether the proposal can be accepted.
+#[async_trait]
 pub trait AssessmentModel: Send + Sync {
-    fn assess(&self, request: &AssessmentRequest) -> Result<AssessmentProposal, String>;
+    async fn assess(&self, request: &AssessmentRequest) -> Result<AssessmentProposal, String>;
 }
 
 /// Extracts explicit requirements from the goal and later steers.
@@ -495,7 +506,7 @@ impl Assessor {
     }
 
     /// Assess completion against current-run evidence and blockers.
-    pub fn assess(
+    pub async fn assess(
         &self,
         goal: &str,
         steers: &[String],
@@ -517,7 +528,7 @@ impl Assessor {
                 "no assessor model configured; completion cannot be verified",
             );
         };
-        match model.assess(&request) {
+        match model.assess(&request).await {
             Ok(proposal) => validate_proposal(&requirements, proposal, &catalog),
             Err(error) => {
                 unassessed(&requirements, &catalog, &format!("assessor model failed: {error}"))
@@ -756,8 +767,9 @@ impl MockAssessorModel {
     }
 }
 
+#[async_trait]
 impl AssessmentModel for MockAssessorModel {
-    fn assess(&self, request: &AssessmentRequest) -> Result<AssessmentProposal, String> {
+    async fn assess(&self, request: &AssessmentRequest) -> Result<AssessmentProposal, String> {
         let mut rows = Vec::new();
         for requirement in &request.requirements {
             if let Some((_, status, refs)) = self
@@ -850,8 +862,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn heuristic_extracts_explicit_clauses_but_not_file_dots() {
+    #[tokio::test]
+    async fn heuristic_extracts_explicit_clauses_but_not_file_dots() {
         let extractor = HeuristicRequirementExtractor;
         let reqs = extractor.extract(
             "save the file as hello.txt; click Submit。不要关闭浏览器",
@@ -864,19 +876,23 @@ mod tests {
         assert_eq!(reqs[3].text, "keep the path unchanged");
     }
 
-    #[test]
-    fn config_gate_does_not_run_when_disabled_and_honours_min_steps() {
+    #[tokio::test]
+    async fn config_gate_does_not_run_when_disabled_and_honours_min_steps() {
         let disabled = AssessorConfig::default();
         assert!(!disabled.should_assess(5));
         assert!(config().should_assess(0));
         assert!(config().should_assess(1));
-        let long_only = AssessorConfig { enabled: true, min_steps: 2 };
+        let long_only = AssessorConfig {
+            enabled: true,
+            min_steps: 2,
+            ..Default::default()
+        };
         assert!(!long_only.should_assess(1));
         assert!(long_only.should_assess(2));
     }
 
-    #[test]
-    fn model_claim_without_evidence_is_rejected() {
+    #[tokio::test]
+    async fn model_claim_without_evidence_is_rejected() {
         let history = vec![step(
             0,
             "clicked submit",
@@ -887,8 +903,9 @@ mod tests {
             .satisfy("req-1", vec![])
             .overall(AssessmentOverall::Satisfied);
         let assessor = Assessor::new(config()).with_model(Arc::new(model));
-        let assessment =
-            assessor.assess("save the file as hello.txt", &[], &history, &RunBlockers::default());
+        let assessment = assessor
+            .assess("save the file as hello.txt", &[], &history, &RunBlockers::default())
+            .await;
         assert!(!assessment.accepted_done);
         assert_eq!(assessment.overall, AssessmentOverall::Unknown);
         assert_eq!(assessment.gate_action, GateAction::Replan);
@@ -899,8 +916,8 @@ mod tests {
             .any(|r| r.contains("without eligible evidence")));
     }
 
-    #[test]
-    fn forged_observation_reference_is_rejected() {
+    #[tokio::test]
+    async fn forged_observation_reference_is_rejected() {
         let history = vec![step(
             0,
             "clicked submit",
@@ -915,8 +932,9 @@ mod tests {
             .satisfy("req-1", vec!["obs-999".to_string()])
             .overall(AssessmentOverall::Satisfied);
         let assessor = Assessor::new(config()).with_model(Arc::new(model));
-        let assessment =
-            assessor.assess("save the file as hello.txt", &[], &history, &RunBlockers::default());
+        let assessment = assessor
+            .assess("save the file as hello.txt", &[], &history, &RunBlockers::default())
+            .await;
         assert!(!assessment.accepted_done);
         assert_eq!(assessment.requirements[0].status, RequirementStatus::Unknown);
         assert!(assessment
@@ -925,8 +943,8 @@ mod tests {
             .any(|r| r.contains("unknown evidence obs-999")));
     }
 
-    #[test]
-    fn real_verified_observation_passes_checklist() {
+    #[tokio::test]
+    async fn real_verified_observation_passes_checklist() {
         let history = vec![step(
             0,
             "saved hello.txt",
@@ -941,15 +959,16 @@ mod tests {
             .satisfy("req-1", vec!["step-0".to_string(), "obs-7".to_string()])
             .overall(AssessmentOverall::Satisfied);
         let assessor = Assessor::new(config()).with_model(Arc::new(model));
-        let assessment =
-            assessor.assess("save the file as hello.txt", &[], &history, &RunBlockers::default());
+        let assessment = assessor
+            .assess("save the file as hello.txt", &[], &history, &RunBlockers::default())
+            .await;
         assert!(assessment.accepted_done);
         assert_eq!(assessment.overall, AssessmentOverall::Satisfied);
         assert_eq!(assessment.gate_action, GateAction::AcceptDone);
     }
 
-    #[test]
-    fn unmet_requirement_prevents_satisfied_overall() {
+    #[tokio::test]
+    async fn unmet_requirement_prevents_satisfied_overall() {
         let history = vec![step(
             0,
             "clicked submit",
@@ -972,19 +991,16 @@ mod tests {
                 },
             ])
             .with_model(Arc::new(model));
-        let assessment = assessor.assess(
-            "click Submit; confirm the dialog",
-            &[],
-            &history,
-            &RunBlockers::default(),
-        );
+        let assessment = assessor
+            .assess("click Submit; confirm the dialog", &[], &history, &RunBlockers::default())
+            .await;
         assert!(!assessment.accepted_done);
         assert_eq!(assessment.overall, AssessmentOverall::Unmet);
         assert_eq!(assessment.requirements[1].status, RequirementStatus::Unmet);
     }
 
-    #[test]
-    fn missing_requirement_in_model_output_is_rejected() {
+    #[tokio::test]
+    async fn missing_requirement_in_model_output_is_rejected() {
         let history = vec![step(
             0,
             "clicked submit",
@@ -1022,8 +1038,8 @@ mod tests {
             .any(|r| r.contains("was not assessed")));
     }
 
-    #[test]
-    fn uncertain_mutation_blocks_done_even_with_model_claim() {
+    #[tokio::test]
+    async fn uncertain_mutation_blocks_done_even_with_model_claim() {
         let uncertain = crate::types::ActionEvidence::new(Rung::Pixel, ActionEffect::Unverifiable)
             .with_uncertain_mutation(None)
             .with_cleanup(CleanupState::Pending);
@@ -1037,7 +1053,9 @@ mod tests {
             .satisfy("req-1", vec!["step-0".to_string()])
             .overall(AssessmentOverall::Satisfied);
         let assessor = Assessor::new(config()).with_model(Arc::new(model));
-        let assessment = assessor.assess("click Submit", &[], &history, &RunBlockers::default());
+        let assessment = assessor
+            .assess("click Submit", &[], &history, &RunBlockers::default())
+            .await;
         assert!(!assessment.accepted_done);
         assert_eq!(assessment.gate_action, GateAction::Continue);
         assert!(assessment
@@ -1047,8 +1065,8 @@ mod tests {
         assert!(assessment.blockers.iter().any(|b| b.contains("cleanup")));
     }
 
-    #[test]
-    fn pending_approval_asks_human() {
+    #[tokio::test]
+    async fn pending_approval_asks_human() {
         let history = vec![step(
             0,
             "clicked submit",
@@ -1063,13 +1081,15 @@ mod tests {
             unanswered_questions: Vec::new(),
             pending_approvals: vec!["delete file".to_string()],
         };
-        let assessment = assessor.assess("click Submit", &[], &history, &blockers);
+        let assessment = assessor
+            .assess("click Submit", &[], &history, &blockers)
+            .await;
         assert!(!assessment.accepted_done);
         assert_eq!(assessment.gate_action, GateAction::AskHuman);
     }
 
-    #[test]
-    fn no_model_reports_unknown_and_cannot_accept() {
+    #[tokio::test]
+    async fn no_model_reports_unknown_and_cannot_accept() {
         let history = vec![step(
             0,
             "clicked submit",
@@ -1077,7 +1097,9 @@ mod tests {
             Some(confirmed(None)),
         )];
         let assessor = Assessor::new(config());
-        let assessment = assessor.assess("click Submit", &[], &history, &RunBlockers::default());
+        let assessment = assessor
+            .assess("click Submit", &[], &history, &RunBlockers::default())
+            .await;
         assert!(!assessment.accepted_done);
         assert_eq!(assessment.overall, AssessmentOverall::Unknown);
         assert!(assessment
@@ -1086,19 +1108,21 @@ mod tests {
             .any(|r| r.contains("no assessor model")));
     }
 
-    #[test]
-    fn old_history_without_new_evidence_fields_is_safe_unknown() {
+    #[tokio::test]
+    async fn old_history_without_new_evidence_fields_is_safe_unknown() {
         let history = vec![step(0, "legacy step", StepVerification::Verified, None)];
         let model = MockAssessorModel::new()
             .satisfy("req-1", vec!["step-0".to_string()])
             .overall(AssessmentOverall::Satisfied);
         let assessor = Assessor::new(config()).with_model(Arc::new(model));
-        let assessment = assessor.assess("do the thing", &[], &history, &RunBlockers::default());
+        let assessment = assessor
+            .assess("do the thing", &[], &history, &RunBlockers::default())
+            .await;
         assert!(assessment.accepted_done);
     }
 
-    #[test]
-    fn forged_evidence_ref_is_rejected_even_when_other_ref_valid() {
+    #[tokio::test]
+    async fn forged_evidence_ref_is_rejected_even_when_other_ref_valid() {
         let history = vec![step(
             0,
             "clicked submit",
@@ -1113,13 +1137,15 @@ mod tests {
             .satisfy("req-1", vec!["step-0".to_string(), "obs-999".to_string()])
             .overall(AssessmentOverall::Satisfied);
         let assessor = Assessor::new(config()).with_model(Arc::new(model));
-        let assessment = assessor.assess("click Submit", &[], &history, &RunBlockers::default());
+        let assessment = assessor
+            .assess("click Submit", &[], &history, &RunBlockers::default())
+            .await;
         assert!(!assessment.accepted_done);
         assert_eq!(assessment.requirements[0].status, RequirementStatus::Unknown);
     }
 
-    #[test]
-    fn failed_last_step_blocks_done() {
+    #[tokio::test]
+    async fn failed_last_step_blocks_done() {
         let history = vec![
             step(0, "clicked submit", StepVerification::Verified, Some(confirmed(None))),
             step(1, "click failed", StepVerification::Failed, None),
@@ -1128,7 +1154,9 @@ mod tests {
             .satisfy("req-1", vec!["step-0".to_string()])
             .overall(AssessmentOverall::Satisfied);
         let assessor = Assessor::new(config()).with_model(Arc::new(model));
-        let assessment = assessor.assess("click Submit", &[], &history, &RunBlockers::default());
+        let assessment = assessor
+            .assess("click Submit", &[], &history, &RunBlockers::default())
+            .await;
         assert!(!assessment.accepted_done);
         assert_eq!(assessment.gate_action, GateAction::Continue);
         assert!(assessment
@@ -1137,8 +1165,8 @@ mod tests {
             .any(|b| b.contains("failed verification")));
     }
 
-    #[test]
-    fn preflight_approval_blocker_asks_human() {
+    #[tokio::test]
+    async fn preflight_approval_blocker_asks_human() {
         let refusal = crate::types::PreflightRefusal::new("approval_required", "ask");
         let evidence = crate::types::ActionEvidence::new(Rung::Pixel, ActionEffect::Refused)
             .with_preflight_refusal(refusal);

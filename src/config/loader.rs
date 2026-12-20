@@ -403,6 +403,33 @@ impl Config {
             .into());
         }
 
+        // Headless mode is an explicit opt-in isolated display target; when
+        // enabled its settings must be usable.
+        if self.computer.headless.enabled {
+            let headless = &self.computer.headless;
+            if headless.display.trim().is_empty() {
+                return Err(ConfigError::InvalidValue {
+                    key: "computer.headless.display".to_string(),
+                    message: "Headless display must not be empty (for example \":99\")".to_string(),
+                }
+                .into());
+            }
+            if headless.width == 0 || headless.height == 0 {
+                return Err(ConfigError::InvalidValue {
+                    key: "computer.headless.width".to_string(),
+                    message: "Headless display width and height must be greater than 0".to_string(),
+                }
+                .into());
+            }
+            if headless.depth == 0 || headless.depth > 32 {
+                return Err(ConfigError::InvalidValue {
+                    key: "computer.headless.depth".to_string(),
+                    message: "Headless display depth must be between 1 and 32".to_string(),
+                }
+                .into());
+            }
+        }
+
         Ok(())
     }
 
@@ -549,6 +576,26 @@ mod tests {
     fn test_computer_config_invalid_port() {
         let mut config = Config::default();
         config.computer.remote_control.port = 0;
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn test_headless_config_validation() {
+        let mut config = Config::default();
+        config.computer.headless.enabled = true;
+        assert!(config.validate().is_ok());
+
+        config.computer.headless.display = String::new();
+        assert!(config.validate().is_err());
+        config.computer.headless.display = ":99".to_string();
+
+        config.computer.headless.width = 0;
+        assert!(config.validate().is_err());
+        config.computer.headless.width = 1920;
+
+        config.computer.headless.depth = 0;
+        assert!(config.validate().is_err());
+        config.computer.headless.depth = 33;
         assert!(config.validate().is_err());
     }
 }

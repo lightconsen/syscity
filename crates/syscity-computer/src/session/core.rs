@@ -30,7 +30,14 @@ impl ComputerSession {
             perception: std::sync::RwLock::new(None),
             owner,
             authority: DesktopAuthority::new(),
+            posture_sink: None,
         }
+    }
+
+    /// Attach a durable posture sink (a run checkpoint, in production).
+    pub fn with_posture_sink(mut self, sink: Arc<dyn PostureSink>) -> Self {
+        self.posture_sink = Some(sink);
+        self
     }
 
     /// Stable owner identity of this session.
@@ -273,6 +280,30 @@ impl ComputerSession {
             authority_key,
             authority_button,
         );
+        self.persist_posture().await;
+    }
+
+    /// Write the current safety posture to the attached sink, if any.
+    ///
+    /// Callers drop the session state lock before awaiting: the sink may
+    /// write a checkpoint file.
+    async fn persist_posture(&self) {
+        let Some(sink) = self.posture_sink.clone() else {
+            return;
+        };
+        let posture = {
+            let state = self.state.lock().await;
+            SessionPosture {
+                mutation_epoch: state.mutation_epoch,
+                observation: state.observation.clone(),
+                backend: state.held_input.backend.clone(),
+                held_input: state
+                    .held_input
+                    .blocks_input()
+                    .then(|| state.held_input.clone()),
+            }
+        };
+        sink.persist_posture(posture).await;
     }
 
     /// Attempt cleanup of held input. Only confirmed cleanup unblocks input;
@@ -308,16 +339,19 @@ impl ComputerSession {
         if !accepted && outcome == CleanupState::Completed {
             tracing::warn!("authority rejected cleanup confirmation from {}", self.owner);
         }
-        let mut state = self.state.lock().await;
-        match outcome {
-            CleanupState::Completed | CleanupState::NotNeeded => {
-                state.held_input = HeldInputState {
-                    cleanup: CleanupState::Completed,
-                    ..HeldInputState::default()
-                };
+        {
+            let mut state = self.state.lock().await;
+            match outcome {
+                CleanupState::Completed | CleanupState::NotNeeded => {
+                    state.held_input = HeldInputState {
+                        cleanup: CleanupState::Completed,
+                        ..HeldInputState::default()
+                    };
+                }
+                other => state.held_input.mark_blocked(other),
             }
-            other => state.held_input.mark_blocked(other),
         }
+        self.persist_posture().await;
         outcome
     }
 
@@ -342,6 +376,7 @@ impl ComputerSession {
         {
             tracing::warn!("authority rejected held-input completion from {}", self.owner);
         }
+        self.persist_posture().await;
     }
 
     /// Record a preflight refusal for diagnostics and checkpointing.

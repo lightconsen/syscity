@@ -1401,7 +1401,7 @@ pub struct PreflightRequest {
 }
 
 /// The adapter's answer to a preflight check.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "verdict", rename_all = "snake_case")]
 pub enum PreflightVerdict {
     /// The action may be dispatched.

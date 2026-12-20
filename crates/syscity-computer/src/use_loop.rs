@@ -268,6 +268,8 @@ pub struct ComputerUseLoop {
     /// A perception hub supplied by a caller (tests, a shared capture task).
     /// A loop with `LoopConfig::perception` starts its own when `run` begins.
     perception_hub: Option<Arc<PerceptionHub>>,
+    /// Durable posture sink forwarded to the session (run checkpoints).
+    posture_sink: Option<Arc<dyn crate::session::PostureSink>>,
 }
 
 /// Stops the background perception capture task when the loop ends, however
@@ -306,7 +308,16 @@ impl ComputerUseLoop {
             resume: None,
             resume_posture: None,
             perception_hub: None,
+            posture_sink: None,
         }
+    }
+
+    /// Attach a durable posture sink so pending held input is checkpointed
+    /// before every native dispatch.
+    pub fn with_posture_sink(mut self, sink: Arc<dyn crate::session::PostureSink>) -> Self {
+        self.posture_sink = Some(sink);
+        self.rebuild_session();
+        self
     }
 
     /// Share one desktop authority across sessions acting on the same desktop.
@@ -326,6 +337,9 @@ impl ComputerUseLoop {
         }
         if let Some(hub) = self.perception_hub.clone() {
             session.attach_perception(hub);
+        }
+        if let Some(sink) = self.posture_sink.clone() {
+            session = session.with_posture_sink(sink);
         }
         self.session = Arc::new(session);
     }

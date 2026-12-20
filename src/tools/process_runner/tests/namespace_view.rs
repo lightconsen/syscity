@@ -203,6 +203,113 @@ mod namespace_view {
         assert!(file.exists(), "the re-bound workspace must be the real directory");
     }
 
+    /// Existing protected carve-outs (`.git`, `.syscity`, `.ssh`) inside the
+    /// workspace are pinned by a read-only bind after the workspace is
+    /// re-bound writable. Landlock alone is additive and would allow these
+    /// writes; the mount layer must return EROFS and leave host files intact.
+    #[tokio::test]
+    async fn protected_paths_are_read_only_under_the_view() {
+        if !full_view_available().await {
+            eprintln!("skipping: full namespace view unavailable here");
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = std::fs::canonicalize(tmp.path()).unwrap();
+        for (dir, file) in [
+            (".git", "config"),
+            (".syscity", "state"),
+            (".ssh", "id_ed25519"),
+        ] {
+            let path = ws.join(dir).join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "original").unwrap();
+        }
+        let script = "for p in .git/config .syscity/state .ssh/id_ed25519; do echo hacked > \"$p\" || exit 1; done";
+        let req = ProcessRequest {
+            argv: vec!["/bin/sh".to_string(), "-c".to_string(), script.to_string()],
+            fence: Some(fence_auto(ws.to_str().unwrap(), &[])),
+            timeout: Some(Duration::from_secs(10)),
+            ..Default::default()
+        };
+        let out = runner().run(&req).await.unwrap();
+        assert!(!out.success(), "writes into protected paths must fail: {}", out.stdout_string());
+        assert!(
+            out.stderr_string()
+                .to_lowercase()
+                .contains("read-only file system"),
+            "expected EROFS from the read-only bind: {}",
+            out.stderr_string()
+        );
+        for file in ["config", "state", "id_ed25519"] {
+            let path = ws.join(file);
+            assert!(!path.exists(), "new file {} must not be created", path.display());
+        }
+        assert_eq!(std::fs::read_to_string(ws.join(".git/config")).unwrap(), "original");
+        assert_eq!(std::fs::read_to_string(ws.join(".syscity/state")).unwrap(), "original");
+        assert_eq!(std::fs::read_to_string(ws.join(".ssh/id_ed25519")).unwrap(), "original");
+
+        // Ordinary workspace writes still work after the protected mounts.
+        let ordinary = ws.join("normal.txt");
+        let req = ProcessRequest {
+            argv: vec![
+                "/bin/sh".to_string(),
+                "-c".to_string(),
+                format!("echo ok > '{}'", ordinary.display()),
+            ],
+            fence: Some(fence_auto(ws.to_str().unwrap(), &[])),
+            timeout: Some(Duration::from_secs(10)),
+            ..Default::default()
+        };
+        let out = runner().run(&req).await.unwrap();
+        assert!(out.success(), "ordinary workspace write must work: {}", out.stderr_string());
+        assert_eq!(std::fs::read_to_string(ordinary).unwrap().trim(), "ok");
+    }
+
+    /// With the namespace view off there is no mount layer to place over an
+    /// existing protected path, so the run is refused before spawning rather
+    /// than continuing with Landlock alone.
+    #[tokio::test]
+    async fn protected_path_with_off_posture_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = std::fs::canonicalize(tmp.path()).unwrap();
+        std::fs::create_dir_all(ws.join(".git")).unwrap();
+        let req = ProcessRequest {
+            argv: vec!["/bin/echo".to_string(), "must-not-run".to_string()],
+            fence: Some(fence_off(ws.to_str().unwrap())),
+            timeout: Some(Duration::from_secs(10)),
+            ..Default::default()
+        };
+        let err = match runner().run(&req).await {
+            Ok(out) => panic!("run must be refused, got {:?}", out.stdout_string()),
+            Err(err) => err,
+        };
+        assert!(err.to_string().contains("protected path"), "{err}");
+        assert!(err.to_string().contains(".git"), "{err}");
+    }
+
+    /// A symlink at a protected name cannot be pinned by a bind mount, so it
+    /// is refused instead of leaving the carve-out open.
+    #[tokio::test]
+    async fn symlinked_protected_path_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = std::fs::canonicalize(tmp.path()).unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), ws.join(".git")).unwrap();
+        let req = ProcessRequest {
+            argv: vec!["/bin/echo".to_string(), "must-not-run".to_string()],
+            fence: Some(fence_auto(ws.to_str().unwrap(), &[])),
+            timeout: Some(Duration::from_secs(10)),
+            ..Default::default()
+        };
+        let err = match runner().run(&req).await {
+            Ok(out) => panic!("run must be refused, got {:?}", out.stdout_string()),
+            Err(err) => err,
+        };
+        let msg = err.to_string();
+        assert!(msg.contains("symlink"), "{msg}");
+        assert!(msg.contains(".git"), "{msg}");
+    }
+
     /// Landlock still fences beneath the view: `/tmp` is writable again
     /// (a fresh tmpfs the view owns), so the ONLY thing that can refuse a
     /// write to a `/tmp` path outside the grant is Landlock.

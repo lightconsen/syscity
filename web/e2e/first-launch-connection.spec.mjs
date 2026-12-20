@@ -60,6 +60,7 @@ test.describe("first-launch gateway connection", () => {
     await dialog.getByRole("radio", { name: "Remote gateway" }).check();
     await dialog.getByLabel("Host", { exact: true }).fill("192.168.1.10");
     await dialog.getByLabel("Port", { exact: true }).fill("18080");
+    await dialog.getByLabel("Use TLS (https / wss)", { exact: true }).check();
     // The token field carries the agent-token promise: an agent access token
     // is accepted here, and the gateway — not this app — decides which agent
     // it binds to (`bound_agent` in the connect handshake).
@@ -84,9 +85,31 @@ test.describe("first-launch gateway connection", () => {
       mode: "remote",
       host: "192.168.1.10",
       port: 18080,
-      tls: false,
+      tls: true,
       token: "e2e-agent-token",
     });
+  });
+
+  test("a plaintext remote config is refused, not written", async ({
+    ui,
+    tauriShell,
+  }) => {
+    const app = await ui.launch(plainText("ok"), {
+      skipModel: true,
+      skipOnboarding: false,
+      waitForChat: false,
+    });
+    await app.page.getByTestId("welcome-connect-gateway").click();
+
+    const dialog = app.page.getByTestId("connect-gateway-dialog");
+    await dialog.getByRole("radio", { name: "Remote gateway" }).check();
+    await dialog.getByLabel("Host", { exact: true }).fill("192.168.1.10");
+    await dialog.getByLabel("Port", { exact: true }).fill("18080");
+    await dialog.getByRole("button", { name: "Save", exact: true }).click();
+
+    await expect(dialog.getByText(/requires TLS/i)).toBeVisible();
+    expect(await tauriShell.saved()).toHaveLength(0);
+    await expect(dialog.getByRole("button", { name: "Save & restart" })).toHaveCount(0);
   });
 
   test("an impossible remote config is refused, not written", async ({

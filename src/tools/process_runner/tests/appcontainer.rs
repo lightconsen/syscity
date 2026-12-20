@@ -76,6 +76,64 @@ mod appcontainer {
         assert!(file.exists());
     }
 
+    /// Existing `.git`/`.syscity`/`.ssh` subtrees inside the workspace keep
+    /// their host content: the explicit deny ACL beats the inherited root
+    /// grant even though the root is writeable.
+    #[tokio::test]
+    async fn fence_blocks_writes_to_existing_protected_paths() {
+        if !win_appcontainer::available() {
+            eprintln!("skipping: AppContainer unavailable");
+            return;
+        }
+        let runner = WindowsAppContainerRunner::default();
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = std::fs::canonicalize(tmp.path()).unwrap();
+        let git = ws.join(".git");
+        std::fs::create_dir_all(&git).unwrap();
+        std::fs::write(git.join("config"), "original").unwrap();
+        std::fs::create_dir_all(ws.join(".syscity")).unwrap();
+        std::fs::write(ws.join(".syscity/state"), "original").unwrap();
+
+        let req = ProcessRequest {
+            argv: vec![
+                "cmd".to_string(),
+                "/C".to_string(),
+                format!(
+                    "echo hacked > \"{}\" & echo hacked > \"{}\"",
+                    git.join("config").display(),
+                    ws.join(".syscity/state").display()
+                ),
+            ],
+            fence: Some(fence(ws.to_str().unwrap(), &[])),
+            timeout: Some(Duration::from_secs(10)),
+            ..Default::default()
+        };
+        let out = runner.run(&req).await.unwrap();
+        assert!(
+            !out.success(),
+            "writes into protected paths must be denied: {}",
+            out.stdout_string()
+        );
+        assert_eq!(std::fs::read_to_string(git.join("config")).unwrap(), "original");
+        assert_eq!(std::fs::read_to_string(ws.join(".syscity/state")).unwrap(), "original");
+
+        // Ordinary workspace writes still work after the both ACL passes.
+        let ordinary = ws.join("ordinary.txt");
+        let req = ProcessRequest {
+            argv: vec![
+                "cmd".to_string(),
+                "/C".to_string(),
+                format!("echo ok > \"{}\"", ordinary.display()),
+            ],
+            fence: Some(fence(ws.to_str().unwrap(), &[])),
+            timeout: Some(Duration::from_secs(10)),
+            ..Default::default()
+        };
+        let out = runner.run(&req).await.unwrap();
+        assert!(out.success(), "ordinary workspace write failed: {}", out.stderr_string());
+        assert_eq!(std::fs::read_to_string(ordinary).unwrap().trim(), "ok");
+    }
+
     #[tokio::test]
     async fn fence_blocks_write_outside_workspace() {
         if !win_appcontainer::available() {

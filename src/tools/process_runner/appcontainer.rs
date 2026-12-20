@@ -13,6 +13,34 @@ use super::{
     ProcessRunner, StdProcessRunner, StdioMode, WriteFence,
 };
 
+/// Existing protected carve-outs inside a granted root, resolved before any
+/// ACL change. Missing paths simply have no object to protect yet; a symlink
+/// (or an inspection failure) is refused because an ACL deny on the link
+/// itself would not protect its target.
+#[cfg(target_os = "windows")]
+fn existing_protected(fence: &WriteFence) -> Result<Vec<(std::path::PathBuf, bool)>, String> {
+    let mut found = Vec::new();
+    for path in &fence.protected_paths {
+        match std::fs::symlink_metadata(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(format!("cannot inspect protected path '{}': {e}", path.display()))
+            }
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(format!(
+                    "protected path '{}' is a symlink; refusing to run a fenced command \
+                     without an enforceable deny ACL",
+                    path.display()
+                ))
+            }
+            Ok(meta) => found.push((path.clone(), meta.is_dir())),
+        }
+    }
+    found.sort_by(|a, b| a.0.cmp(&b.0));
+    found.dedup_by(|a, b| a.0 == b.0);
+    Ok(found)
+}
+
 /// The fence direction is inverted vs. Unix: an AppContainer token denies
 /// writes nearly everywhere, so [`win_appcontainer::grant_write_acl`] *grants*
 /// workspace writes (a DACL ACE + mandatory Low label), and the Job provides
@@ -55,11 +83,25 @@ impl WindowsAppContainerRunner {
         })?;
         // The workspace must exist for the ACL+label to apply, and it is the
         // child's scratch area.
-        let _ = std::fs::create_dir_all(&fence.workspace_root);
+        std::fs::create_dir_all(&fence.workspace_root).map_err(|e| ProcessError::Sandbox {
+            reason: format!("create fenced workspace '{}': {e}", fence.workspace_root.display()),
+        })?;
+        let protected =
+            existing_protected(fence).map_err(|reason| ProcessError::Sandbox { reason })?;
         for path in std::iter::once(&fence.workspace_root).chain(fence.allowed_paths.iter()) {
             win_appcontainer::grant_write_acl(path, profile.sid()).map_err(|e| {
                 ProcessError::Sandbox {
                     reason: format!("grant write ACL on '{}': {e}", path.display()),
+                }
+            })?;
+        }
+        // The root grant inherits into protected subtrees, so deny them
+        // explicitly after the grant. Order matters: the deny ACE must land
+        // on top of the inherited allow.
+        for (path, is_dir) in &protected {
+            win_appcontainer::deny_write_acl(path, profile.sid(), *is_dir).map_err(|e| {
+                ProcessError::Sandbox {
+                    reason: format!("deny write ACL on protected path '{}': {e}", path.display()),
                 }
             })?;
         }

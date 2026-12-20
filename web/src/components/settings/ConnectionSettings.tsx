@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Section } from "@/components/ui/Section";
+import { gatewayBaseProblem } from "@/lib/gatewayBase";
 
 /**
  * Connection settings: which gateway this client talks to.
@@ -51,6 +52,19 @@ function WebConnectionSettings() {
     setSaving(true);
     setMsg(null);
     const normalized = base.trim().replace(/\/+$/, "");
+    const problem = gatewayBaseProblem(normalized);
+    if (problem) {
+      setSaving(false);
+      setMsg({
+        ok: false,
+        text: t(
+          problem === "insecure"
+            ? "ConnectionSettings.errInsecureBase"
+            : "ConnectionSettings.errInvalidBase",
+        ),
+      });
+      return;
+    }
     if (normalized) {
       localStorage.setItem("syscity_gateway_base", normalized);
     } else {
@@ -64,7 +78,7 @@ function WebConnectionSettings() {
     setSaving(false);
     setMsg({ ok: true, text: t("ConnectionSettings.savedReloading") });
     window.setTimeout(() => window.location.reload(), 400);
-  }, [base, token]);
+  }, [base, token, t]);
 
   return (
     <div className="space-y-5">
@@ -82,7 +96,7 @@ function WebConnectionSettings() {
               className={inputCls}
               value={base}
               onChange={(e) => setBase(e.target.value)}
-              placeholder="http://192.168.1.10:18080"
+              placeholder="https://gateway.example:18080"
             />
           </div>
           <div>

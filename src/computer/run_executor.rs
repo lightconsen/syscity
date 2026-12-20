@@ -360,6 +360,12 @@ async fn run_loop(
         .with_read_back(plan.read_back.clone())
         .with_approval_provenance(plan.approved_by.clone(), plan.conversation_id.clone())
         .with_execution_controller(controller.clone());
+    // The checkpoint is also the session's durable posture sink: pending
+    // held-input state must reach disk before each native dispatch so a
+    // cancelled or killed worker cannot resume into a held gesture.
+    if let Some(checkpointer) = checkpointer.as_ref() {
+        computer_loop = computer_loop.with_posture_sink(checkpointer.clone());
+    }
     if let Some(posture) = resume_posture {
         computer_loop = computer_loop.with_resume_posture(posture);
     }
@@ -581,8 +587,9 @@ async fn gate_completion(
     {
         return decision;
     }
-    let assessment =
-        assessor.assess(&state.goal, &state.steers, &state.history, &RunBlockers::default());
+    let assessment = assessor
+        .assess(&state.goal, &state.steers, &state.history, &RunBlockers::default())
+        .await;
     let accepted = assessment.accepted_done;
     let gate = assessment.gate_action;
     let message = rejection_message(&assessment);
@@ -1539,9 +1546,12 @@ mod tests {
         let adapter = FakeDesktop::new(false);
         let model = crate::computer::MockAssessorModel::new()
             .satisfy("req-1", vec!["forged-evidence".to_string()]);
-        let assessor =
-            Assessor::new(crate::computer::AssessorConfig { enabled: true, min_steps: 0 })
-                .with_model(Arc::new(model));
+        let assessor = Assessor::new(crate::computer::AssessorConfig {
+            enabled: true,
+            min_steps: 0,
+            ..Default::default()
+        })
+        .with_model(Arc::new(model));
         let run = ComputerRun::new("r1", "open the calculator");
         let mut plan = fast_plan(provider, adapter, 4, true);
         plan.assessor = Some(assessor);
@@ -1576,8 +1586,11 @@ mod tests {
             r#"{"decision": "done", "message": "opened it"}"#,
         ]);
         let adapter = FakeDesktop::new(false);
-        let assessor =
-            Assessor::new(crate::computer::AssessorConfig { enabled: true, min_steps: 5 });
+        let assessor = Assessor::new(crate::computer::AssessorConfig {
+            enabled: true,
+            min_steps: 5,
+            ..Default::default()
+        });
         let run = ComputerRun::new("r1", "open the calculator");
         let mut plan = fast_plan(provider.clone(), adapter, 4, true);
         plan.assessor = Some(assessor);
@@ -1619,9 +1632,12 @@ mod tests {
         };
         let model =
             crate::computer::MockAssessorModel::new().satisfy("req-1", vec!["step-1".to_string()]);
-        let assessor =
-            Assessor::new(crate::computer::AssessorConfig { enabled: true, min_steps: 0 })
-                .with_model(Arc::new(model));
+        let assessor = Assessor::new(crate::computer::AssessorConfig {
+            enabled: true,
+            min_steps: 0,
+            ..Default::default()
+        })
+        .with_model(Arc::new(model));
         let slot = Mutex::new(None);
         let stop = Mutex::new(None);
 

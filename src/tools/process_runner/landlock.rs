@@ -40,6 +40,9 @@ impl LandlockRunner {
         let Some(fence) = &req.fence else {
             return Ok(req.clone());
         };
+        if let Err(reason) = namespaces::precheck(fence) {
+            return Err(ProcessError::Sandbox { reason });
+        }
         if !landlock_available(fence) {
             return Err(ProcessError::Sandbox {
                 reason: "Landlock write fence requested but not usable (kernel without Landlock, \

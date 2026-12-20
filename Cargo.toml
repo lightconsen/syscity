@@ -102,6 +102,11 @@ bytes = "1.5"
 axum = { version = "0.7", features = ["ws"] }
 tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.7", features = ["fs", "cors", "limit"] }
+# Native HTTPS/WSS listener for remote access (`[security.tls]`). Both are
+# already in the tree via axum's server; declaring them directly lets the TLS
+# acceptor feed a hyper HTTP/1 connection without adding an axum-server crate.
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["service", "tokio"] }
 
 # WebSocket client
 tokio-tungstenite = "0.30"

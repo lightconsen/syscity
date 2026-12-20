@@ -890,6 +890,19 @@ impl RunCheckpointer {
     }
 }
 
+#[async_trait::async_trait]
+impl crate::session::PostureSink for RunCheckpointer {
+    async fn persist_posture(&self, posture: crate::session::SessionPosture) {
+        self.record_posture(
+            posture.mutation_epoch,
+            posture.observation,
+            posture.backend,
+            posture.held_input,
+        )
+        .await;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

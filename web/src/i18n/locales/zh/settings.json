@@ -25,6 +25,8 @@
   "ConnectionSettings.remoteTokenLabel": "令牌（远程网关的共享令牌，或某个 agent 的令牌）",
   "ConnectionSettings.tlsLabel": "使用 TLS（https / wss）",
   "ConnectionSettings.tokenBlankHint": "网关未开启认证时可留空",
+  "ConnectionSettings.errInvalidBase": "请输入有效的网关 URL（例如 https://gateway.example:18080）。",
+  "ConnectionSettings.errInsecureBase": "远程网关连接必须使用 HTTPS/WSS（https://）；明文 http:// 仅允许本机回环地址。",
   "ConnectionSettings.savedReloading": "已保存 — 正在重新加载以应用连接设置…",
   "ConnectionSettings.savedRestart": "已保存 — 请重启应用以应用新连接。",
   "ConnectionSettings.saving": "保存中…",

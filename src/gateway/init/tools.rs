@@ -135,7 +135,9 @@ pub async fn init_computer_adapter(
         }
     }
 
-    match crate::computer::create_adapter(tool_registry.clone()).await {
+    let adapter_options = crate::computer::AdapterOptions::from_computer_config(&config.computer);
+    match crate::computer::create_adapter_with_options(tool_registry.clone(), adapter_options).await
+    {
         Ok(adapter) => {
             info!("Computer adapter initialized for desktop automation");
             Some(Arc::from(adapter))

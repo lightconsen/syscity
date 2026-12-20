@@ -12,6 +12,7 @@ pub use budget::StepBudget;
 pub use display::{CoordinateSpace, DisplayGeometry, DisplayInfo};
 pub use element_index::{ActionTarget, ResolveError, ResolvedElement, SnapshotCache, UiSnapshot};
 pub use headless::{HeadlessComputerAdapter, VirtualDisplay};
+pub use isolation::{IsolationObservation, IsolationTarget};
 pub use keys::{canonical_key, evdev_key_name};
 pub use ocr::{OcrText, ReadBackOcr};
 pub use page::{PageAction, PageActor, PageTarget};
@@ -47,6 +48,7 @@ pub mod failure;
 pub mod handoff;
 pub mod headless;
 pub mod image_budget;
+pub mod isolation;
 pub mod keys;
 pub mod navigation_guard;
 pub mod ocr;
@@ -199,6 +201,17 @@ pub trait ComputerAdapter: Send + Sync {
     /// proven the observed screen is still current.
     fn observation_binding(&self) -> Option<ObservationBinding> {
         None
+    }
+
+    /// Which target this adapter drives.
+    ///
+    /// Defaults to [`IsolationTarget::Local`]. Remote SSH, OSWorld VM and
+    /// Xvfb headless adapters report their isolated target so the session
+    /// enforces approval provenance, `allow_apps`, preflight, mutation epoch
+    /// and held-input tracking on every effectful action. This is an
+    /// opt-in placement boundary, not a sandbox.
+    fn isolation_target(&self) -> IsolationTarget {
+        IsolationTarget::Local
     }
 
     /// Validate, without side effects, that an action may be dispatched.

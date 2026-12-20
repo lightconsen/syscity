@@ -80,6 +80,14 @@ impl ComputerSession {
             None => self.step_budget(),
         };
         let mutating = is_screen_mutating_action(&action);
+        // Isolated targets (SSH remote, OSWorld VM, Xvfb headless) are held to
+        // the same governance even for effectful actions that do not change
+        // the screen: approval provenance, held-input tracking, admission,
+        // preflight and mutation-epoch advancement. Locally, non-mutating
+        // actions keep their historical direct-dispatch path.
+        let isolation = self.adapter.isolation_target();
+        let effectful = action.needs_input_lock();
+        let guarded = mutating || (isolation.is_isolated() && effectful);
         // A baseline is only worth taking when the step will compare against
         // it. In a batch, only the last action is observed.
         let watch_screen = mutating && observed;
@@ -122,10 +130,39 @@ impl ComputerSession {
                 .await);
         }
 
+        // An isolated target may only be driven with approval provenance.
+        // Empty `approved_by` means the session was built outside an approved
+        // call; effectful actions on a remote/VM/headless target must not
+        // therefore become a way around the approval gate.
+        if isolation.is_isolated() && effectful && self.config.approved_by.trim().is_empty() {
+            let binding = self.observation_binding().await;
+            let epoch = self.mutation_epoch().await;
+            let refusal = PreflightRefusal::new(
+                "isolation_approval_required",
+                format!(
+                    "acting on the isolated target ({}) requires approval provenance; run \
+                     through an approved computer tool or run before touching it",
+                    isolation.label()
+                ),
+            );
+            return Ok(self
+                .preflight_refused_outcome(
+                    action,
+                    Rung::AxAction,
+                    refusal,
+                    Vec::new(),
+                    binding,
+                    epoch,
+                    0,
+                    &budget,
+                )
+                .await);
+        }
+
         // Held input from an interrupted/cancelled gesture blocks new input
         // until cleanup is confirmed. Try cleanup once; if it still is not
         // confirmed, refuse before snapshots or dispatch.
-        if mutating && !self.input_ready().await {
+        if guarded && !self.input_ready().await {
             self.cleanup_held_input().await;
             if !self.input_ready().await {
                 let binding = self.observation_binding().await;
@@ -605,7 +642,7 @@ impl ComputerSession {
                     "the step spent its {} ms before rung {rung:?} could dispatch",
                     budget.total().map(|t| t.as_millis()).unwrap_or_default()
                 )))
-            } else if mutating {
+            } else if guarded {
                 // Admission: one mutating owner plus cross-process desktop
                 // serialization for the duration of this dispatch. A busy
                 // desktop is a refusal before any native call.
@@ -782,7 +819,7 @@ impl ComputerSession {
                 .clone()
                 .unwrap_or_else(|| crate::ActionEvidence::new(rung, ActionEffect::Unverifiable));
             driver_evidence.tried = tried.clone();
-            if mutating {
+            if guarded {
                 if driver_evidence.observation.is_none() {
                     driver_evidence.observation = dispatch_observation.clone();
                 }

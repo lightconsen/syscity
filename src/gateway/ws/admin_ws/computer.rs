@@ -476,11 +476,17 @@ async fn launch(
         // has no queue to put a second question on.
         approved_by: "computer.run".to_string(),
         conversation_id: session_id.clone().unwrap_or_default(),
-        assessor: config
-            .computer
-            .assessor
-            .enabled
-            .then(|| crate::computer::Assessor::new(config.computer.assessor.clone())),
+        assessor: if config.computer.assessor.enabled {
+            Some(
+                crate::computer::assessor_model::build_assessor(
+                    &state.infra.model_router,
+                    &config.computer.assessor,
+                )
+                .await,
+            )
+        } else {
+            None
+        },
         // Gateway runs share the process-wide admission boundary.
         desktop_authority: None,
     };

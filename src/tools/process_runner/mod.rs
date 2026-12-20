@@ -95,10 +95,19 @@ pub struct WriteFence {
     /// root. Computed by [`WriteFence::new`]; see
     /// [`PROTECTED_WRITE_NAMES`] for why each is here.
     ///
-    /// Enforced by Seatbelt (its profile is last-match-wins, so a deny after
-    /// an allow wins) and left out on Linux — Landlock grants are additive
-    /// and cannot subtract a subtree from a granted root. Windows enforces
-    /// the roots but not these carve-outs yet.
+    /// Enforced on every platform for protected paths that exist inside a
+    /// granted root:
+    /// - macOS: Seatbelt (its profile is last-match-wins, so a deny after an
+    ///   allow wins).
+    /// - Linux: after the workspace is re-bound writable in the namespace
+    ///   view, each existing protected path is bind-mounted onto itself
+    ///   read-only. Because Landlock grants are additive and cannot subtract
+    ///   a subtree from a granted root, a run fails closed when a protected
+    ///   path exists but the mount view is unavailable/unusable (`Off`
+    ///   included).
+    /// - Windows: AppContainer gets an explicit deny ACE for the protected
+    ///   path (and inheriting children), and the root grant omits
+    ///   `FILE_DELETE_CHILD` so parent delete-child cannot bypass it.
     pub protected_paths: Vec<std::path::PathBuf>,
     /// Whether the Linux runner builds a private filesystem view (read-only
     /// root, private `/tmp`) around the command. Linux-only; every other

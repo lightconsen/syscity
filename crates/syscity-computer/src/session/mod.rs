@@ -81,6 +81,33 @@ pub use types::{
 // re-export keeps each of them a plain `use super::*` away.
 pub(super) use helpers::*;
 
+/// Durable sink for a session's safety posture (mutation epoch, observation,
+/// backend and pending held input).
+///
+/// A run persists this immediately before native dispatch and after cleanup
+/// is confirmed, so a process that dies or is cancelled mid-gesture leaves a
+/// pending held-input record on disk. The next process must refuse input
+/// until cleanup is confirmed instead of resuming into a potentially held
+/// key or button.
+#[async_trait::async_trait]
+pub trait PostureSink: Send + Sync {
+    /// Persist the latest safety posture.
+    async fn persist_posture(&self, posture: SessionPosture);
+}
+
+/// A snapshot of the session safety posture handed to [`PostureSink`].
+#[derive(Debug, Clone, Default)]
+pub struct SessionPosture {
+    /// Current monotonic mutation epoch.
+    pub mutation_epoch: u64,
+    /// Latest observation binding, when the adapter published one.
+    pub observation: Option<ObservationBinding>,
+    /// Native backend of the outstanding/last held-input record.
+    pub backend: Option<String>,
+    /// Held input that still blocks new input, if any.
+    pub held_input: Option<HeldInputState>,
+}
+
 /// A step refused because the platform's hit test found something else at
 /// the point the action would land on.
 struct OcclusionRefusal {
@@ -154,6 +181,8 @@ pub struct ComputerSession {
     owner: String,
     /// Shared admission/ownership boundary for mutating desktop work.
     authority: DesktopAuthority,
+    /// Optional durable checkpoint sink for the safety posture.
+    posture_sink: Option<Arc<dyn PostureSink>>,
 }
 
 /// A page actor and the conversation whose tab it may act on.

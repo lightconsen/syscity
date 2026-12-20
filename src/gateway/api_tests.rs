@@ -40,6 +40,51 @@ async fn ready_handler_returns_503_when_not_ready() {
 
 use crate::gateway::protocol::AuthMode;
 
+/// Remote clients must never reach the plaintext control plane: binding a
+/// reachable interface without TLS is refused rather than served over HTTP/WS.
+#[test]
+fn validate_auth_refuses_non_loopback_bind_without_tls() {
+    let mut config = GatewayConfig::default();
+    config.host = "0.0.0.0".into();
+    let err = super::validate_auth_config(&config).expect_err("must refuse");
+    let msg = err.to_string();
+    assert!(msg.contains("HTTPS/WSS") || msg.contains("TLS"), "{msg}");
+    assert!(msg.contains("0.0.0.0"), "{msg}");
+}
+
+/// Native TLS satisfies the boundary, and the cert/key pair must be complete
+/// and cannot be combined with the reverse-proxy mode.
+#[test]
+fn validate_auth_allows_non_loopback_only_with_complete_native_tls() {
+    let mut config = GatewayConfig::default();
+    config.host = "0.0.0.0".into();
+    config.security.auth_mode = AuthMode::Token;
+    config.security.shared_token = Some("test-token".into());
+    config.security.tls.cert_path = Some("/etc/syscity/cert.pem".into());
+    let err = super::validate_auth_config(&config).expect_err("half a cert is not TLS");
+    assert!(err.to_string().contains("key_path"), "{err}");
+
+    config.security.tls.key_path = Some("/etc/syscity/key.pem".into());
+    assert!(super::validate_auth_config(&config).is_ok());
+
+    config.security.tls.behind_tls_proxy = true;
+    let err = super::validate_auth_config(&config).expect_err("proxy + native is ambiguous");
+    assert!(err.to_string().contains("either"), "{err}");
+}
+
+/// Proxy mode only works when the gateway itself stays on loopback, so no
+/// direct plaintext listener exists on the remote interface.
+#[test]
+fn validate_auth_behind_tls_proxy_requires_loopback() {
+    let mut config = GatewayConfig::default();
+    config.security.tls.behind_tls_proxy = true;
+    assert!(super::validate_auth_config(&config).is_ok(), "loopback proxy mode is valid");
+
+    config.host = "192.168.1.10".into();
+    let err = super::validate_auth_config(&config).expect_err("must refuse");
+    assert!(err.to_string().contains("loopback"), "{err}");
+}
+
 /// A wildcard origin together with `allow_credentials` tells every browser
 /// that any site may make credentialed requests — refused at startup rather
 /// than mirrored at runtime.

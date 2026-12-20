@@ -35,9 +35,12 @@ pub struct ConnectionConfig {
     pub port: u16,
     /// Talk to the remote gateway over TLS (`https://` / `wss://`).
     ///
-    /// A gateway reachable from outside a LAN is normally behind a reverse
-    /// proxy that terminates TLS; the plaintext path is for a local or
-    /// tailnet-only gateway. Ignored in Local mode.
+    /// Required in Remote mode: a remote connection is never allowed over
+    /// plaintext HTTP/WS because the bearer token and the desktop control
+    /// plane would cross the network in the clear. Existing `client.toml`
+    /// files without this field still parse (defaulting to `false`), but
+    /// Remote mode refuses to connect until TLS is enabled. Ignored in Local
+    /// mode.
     #[serde(default)]
     pub tls: bool,
     /// Remote gateway credential (ignored in Local mode).
@@ -102,6 +105,13 @@ impl ConnectionConfig {
         }
         if self.port == 0 {
             return Err("Remote mode needs a port between 1 and 65535".to_string());
+        }
+        if !self.tls {
+            return Err(
+                "Remote mode requires TLS (https / wss). Enable \"Use TLS\" — plaintext remote \
+                 connections expose the gateway token and desktop control to the network."
+                    .to_string(),
+            );
         }
         Ok(())
     }
@@ -203,7 +213,7 @@ token = "secret"
             mode: ConnectionMode::Remote,
             host: host.into(),
             port,
-            tls: false,
+            tls: true,
             token: None,
         }
     }
@@ -232,6 +242,37 @@ token = "secret"
         );
 
         assert!(remote("gateway.example", 0).validate().is_err(), "port 0 must be refused");
+    }
+
+    /// Plaintext remote access is refused at save time and at launch: TLS is
+    /// the only transport allowed for a remote gateway, even on a LAN or
+    /// tailnet.
+    #[test]
+    fn a_plaintext_remote_config_is_refused() {
+        let insecure = ConnectionConfig {
+            mode: ConnectionMode::Remote,
+            host: "192.168.1.10".into(),
+            port: 18080,
+            tls: false,
+            token: Some("secret".into()),
+        };
+        let err = insecure
+            .validate()
+            .expect_err("plaintext remote mode must be refused");
+        assert!(err.contains("TLS"), "{err}");
+        assert!(err.contains("https") && err.contains("wss"), "{err}");
+
+        let dir = tempfile_dir();
+        let path = dir.join("client.toml");
+        save_connection_to(&path, &remote("192.168.1.10", 18080)).expect("secure config saves");
+        let before = std::fs::read_to_string(&path).expect("read back before");
+        let refused = save_connection_to(&path, &insecure);
+        assert!(refused.is_err(), "insecure config must not be written");
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read back after"),
+            before,
+            "a refused insecure save must not overwrite the working config"
+        );
     }
 
     /// Local mode ignores host / port / token, so a half-filled form there is
