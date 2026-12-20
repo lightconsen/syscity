@@ -38,7 +38,7 @@ pub mod platform;
 pub use syscity_computer::*;
 
 /// Options controlling how the platform adapter is created.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AdapterOptions {
     /// Whether starting a private headless display (Xvfb on Linux) is
     /// explicitly permitted when no physical display server is present.
@@ -46,13 +46,22 @@ pub struct AdapterOptions {
     /// Off by default: an implicit Xvfb would turn a server with no desktop
     /// into an isolated target the operator never asked for.
     pub allow_headless: bool,
+    /// Display/size/depth passed to the private Xvfb target when it starts.
+    pub headless: syscity_computer::headless::HeadlessOptions,
 }
 
 impl AdapterOptions {
     /// Derive creation options from `[computer]` configuration.
     pub fn from_computer_config(config: &crate::config::ComputerConfig) -> Self {
+        let headless = &config.headless;
         Self {
-            allow_headless: config.headless.enabled,
+            allow_headless: headless.enabled,
+            headless: syscity_computer::headless::HeadlessOptions {
+                display: syscity_computer::headless::parse_display_number(&headless.display),
+                width: headless.width,
+                height: headless.height,
+                depth: headless.depth,
+            },
         }
     }
 }
@@ -109,7 +118,7 @@ pub async fn create_adapter_with_options(
                     .to_string(),
             ));
         }
-        return platform_linux::create(backend).await;
+        return platform_linux::create_with_options(backend, options.headless).await;
     }
 
     Err(ComputerError::UnsupportedPlatform(std::env::consts::OS.to_string()))
@@ -276,6 +285,22 @@ mod tests {
         let mut computer = crate::config::ComputerConfig::default();
         assert!(!AdapterOptions::from_computer_config(&computer).allow_headless);
         computer.headless.enabled = true;
-        assert!(AdapterOptions::from_computer_config(&computer).allow_headless);
+        let options = AdapterOptions::from_computer_config(&computer);
+        assert!(options.allow_headless);
+    }
+
+    #[test]
+    fn adapter_options_carry_headless_display_size_and_depth() {
+        let mut computer = crate::config::ComputerConfig::default();
+        computer.headless.enabled = true;
+        computer.headless.display = ":42".to_string();
+        computer.headless.width = 1280;
+        computer.headless.height = 720;
+        computer.headless.depth = 32;
+        let options = AdapterOptions::from_computer_config(&computer);
+        assert_eq!(options.headless.display, Some(42));
+        assert_eq!(options.headless.width, 1280);
+        assert_eq!(options.headless.height, 720);
+        assert_eq!(options.headless.depth, 32);
     }
 }

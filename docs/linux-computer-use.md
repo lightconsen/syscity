@@ -309,17 +309,27 @@ require a fresh observation rather than auto-replaying.
 
 ## Headless (Xvfb)
 
-On Linux, `HeadlessComputerAdapter` starts Xvfb on a free display and drives a
-shared `X11ComputerAdapter` backed by the same native X11 backend (fixed Xvfb
-width/height geometry), so native screenshots, XTest input with the held-input
-ledger, and AT-SPI lookups behave the same as on a real display. If Xvfb cannot
-start or the native backend cannot connect, GUI operations report the specific
-unavailable reason and the legacy capture fallback stays reachable. Input,
-window management, AT-SPI reads, geometry and title waits do not fall back to
-legacy CLI there: they return structured `provider_unavailable` refusals and
-evidence, so a headless session fails closed while the backend is absent. Xvfb
-emits no real desktop session; accessibility trees depend on the apps launched
-inside it.
+On Linux, `HeadlessComputerAdapter` starts Xvfb and drives a shared
+`X11ComputerAdapter` backed by the same native X11 backend, so native
+screenshots, XTest input with the held-input ledger, and AT-SPI lookups behave
+the same as on a real display. `[computer.headless]` (and the daemon
+`--headless-display`) is wired through `AdapterOptions.headless` to
+`HeadlessComputerAdapter::with_xvfb_options`: the configured display number
+(`display = ":99"`), width, height and depth are passed to Xvfb as
+`-screen 0 WIDTHxHEIGHTxDEPTH`, and the shared backend uses the same fixed
+geometry. The configured display is exact — if it is already in use, startup
+fails with that display named instead of silently picking another one.
+Supported depths are 24 and 32 (the native capture path's depths); both config
+validators reject malformed display names and other depths before the adapter
+is built.
+
+If Xvfb cannot start or the native backend cannot connect, GUI operations
+report the specific unavailable reason and the legacy capture fallback stays
+reachable. Input, window management, AT-SPI reads, geometry and title waits do
+not fall back to legacy CLI there: they return structured `provider_unavailable`
+refusals and evidence, so a headless session fails closed while the backend is
+absent. Xvfb emits no real desktop session; accessibility trees depend on the
+apps launched inside it.
 
 ## Remote SSH and OSWorld
 
@@ -338,6 +348,12 @@ every host. Real display behaviour is covered by
 prints a loud `SKIP ...` reason whenever a prerequisite is absent — a green run
 on a headless macOS host does not mean the Linux desktop stack was exercised.
 
+The Linux `Test` CI job runs this suite under `xvfb-run` plus `dbus-run-session`
+with `at-spi-bus-launcher`, `python3-gi` and `gir1.2-atspi-2.0` installed.
+CI sets `SYSCITY_REQUIRE_LIVE_X11=1` and
+`SYSCITY_REQUIRE_LIVE_ATSPI=1`; with those flags a missing prerequisite fails
+the test instead of turning into a green skip.
+
 On a Linux host with a real X11 session:
 
 ```bash
@@ -347,16 +363,19 @@ DISPLAY=:0 cargo test -p syscity-computer --all-features --test linux_live -- --
 For a virtual X server:
 
 ```bash
-Xvfb :99 -screen 0 1280x800x24 -nolisten tcp &
+Xvfb :99 -screen 0 1280x800x24 +extension RANDR -nolisten tcp &
 export DISPLAY=:99
 cargo test -p syscity-computer --all-features --test linux_live -- --nocapture
 ```
 
-Inside a Wayland session, export `WAYLAND_DISPLAY`/`XDG_SESSION_TYPE=wayland`
-and run the same test file to check the capability report. AT-SPI live checks
-require `DBUS_SESSION_BUS_ADDRESS` and a running accessibility bus with at
-least one accessible application; otherwise they skip with the exact missing
-prerequisite.
+To require the X11/Xvfb assertions locally, set
+`SYSCITY_REQUIRE_LIVE_X11=1`. Inside a Wayland session, export
+`WAYLAND_DISPLAY`/`XDG_SESSION_TYPE=wayland` (and optionally
+`SYSCITY_REQUIRE_LIVE_WAYLAND=1`) and run the same test file to check the
+capability report. AT-SPI live checks require `DBUS_SESSION_BUS_ADDRESS` and a
+running accessibility bus with at least one accessible application; otherwise
+they skip loudly with the exact missing prerequisite (or fail under
+`SYSCITY_REQUIRE_LIVE_ATSPI=1`).
 
 ## NOCA sidecar fallback (not shipped)
 

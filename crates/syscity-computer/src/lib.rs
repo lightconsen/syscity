@@ -11,7 +11,7 @@ pub use authority::*;
 pub use budget::StepBudget;
 pub use display::{CoordinateSpace, DisplayGeometry, DisplayInfo};
 pub use element_index::{ActionTarget, ResolveError, ResolvedElement, SnapshotCache, UiSnapshot};
-pub use headless::{HeadlessComputerAdapter, VirtualDisplay};
+pub use headless::{HeadlessComputerAdapter, HeadlessOptions, VirtualDisplay};
 pub use isolation::{IsolationObservation, IsolationTarget};
 pub use keys::{canonical_key, evdev_key_name};
 pub use ocr::{OcrText, ReadBackOcr};

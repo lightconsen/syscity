@@ -697,7 +697,7 @@ one governance boundary (`crates/syscity-computer/src/isolation.rs`):
 |--------|---------|--------------------|
 | SSH remote host | `RemoteControlAdapter` (`remote_control.rs`) | `[computer.remote_control]` host/user/port/display; protocol is SSH only |
 | OSWorld VM | `OsworldDesktop` (`remote/osworld.rs`) | benchmark/task runs (`syscity bench`), HTTP desktop protocol |
-| Headless Xvfb | `HeadlessComputerAdapter::with_xvfb()` (`headless.rs`) | Linux only, with no physical display and explicit `--headless` or `[computer.headless] enabled = true` |
+| Headless Xvfb | `HeadlessComputerAdapter::with_xvfb()` / `with_xvfb_options()` (`headless.rs`) | Linux only, with no physical display and explicit `--headless` or `[computer.headless] enabled = true`; configured display/size/depth are applied to Xvfb |
 
 These are isolation mechanisms (separate screen/input), not a security sandbox
 for untrusted applications. What they do guarantee is that a remote, VM or
@@ -735,8 +735,12 @@ Headless startup is gated: `AdapterOptions { allow_headless }` is derived from
 `[computer.headless] enabled` (and the daemon `--headless` flag) and
 `create_adapter_with_options` refuses Linux adapter creation when no display
 server is present and the opt-in is off. Enabled headless settings are validated
-by both `GatewayConfig::validate` and `Config::validate` (non-empty display,
-non-zero width/height, depth 1–32).
+by both `GatewayConfig::validate` and `Config::validate` (display must be
+`:<number>`, non-zero width/height, depth 24 or 32). The validated display
+number, width, height and depth are carried in `AdapterOptions.headless` to
+`HeadlessComputerAdapter::with_xvfb_options` and applied to Xvfb's
+`-screen 0 WxHxD` argument; an explicit display is used exactly and reports an
+error if busy rather than silently moving to another display.
 
 Known limitations: geometry matching compares screen points and accepts a
 capture that equals the union or one displayed rect, so HiDPI or multi-monitor

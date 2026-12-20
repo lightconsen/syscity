@@ -6,6 +6,12 @@
 //! accompanied by the reason it did not qualify the real stack. Fake-backed
 //! unit tests in `src/platform_linux` cover the full protocol/state matrix on
 //! every host.
+//!
+//! CI sets `SYSCITY_REQUIRE_LIVE_X11=1` and
+//! `SYSCITY_REQUIRE_LIVE_ATSPI=1` in the Linux live qualification job so a
+//! missing Xvfb/AT-SPI prerequisite fails instead of turning green with a skip.
+//! Wayland qualification uses `SYSCITY_REQUIRE_LIVE_WAYLAND=1` on a Wayland
+//! host.
 
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -13,17 +19,35 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use syscity_computer::backend::NativePlatformBackend;
+use syscity_computer::headless::{HeadlessComputerAdapter, HeadlessOptions};
 use syscity_computer::platform_linux::atspi::shared_service;
 use syscity_computer::platform_linux::preflight::ObservationTracker;
 use syscity_computer::platform_linux::wayland;
 use syscity_computer::platform_linux::x11_native::{LinuxNativeBackend, BACKEND_X11_NATIVE};
 use syscity_computer::platform_linux::X11ComputerAdapter;
-use syscity_computer::{ComputerAdapter, DesktopAction, HitTestResult};
+use syscity_computer::{ComputerAdapter, DesktopAction, HitTestResult, IsolationTarget, Point};
 
 fn command_on_path(name: &str) -> bool {
     std::env::var_os("PATH")
         .map(|paths| std::env::split_paths(&paths).any(|dir| dir.join(name).is_file()))
         .unwrap_or(false)
+}
+
+fn live_required(flag: &str) -> bool {
+    std::env::var(flag)
+        .map(|value| {
+            matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
+        })
+        .unwrap_or(false)
+}
+
+/// Report a missing live prerequisite loudly, or fail when this suite is the
+/// CI/deployment qualification gate for that subsystem.
+fn skip_live(flag: &str, reason: String) {
+    if live_required(flag) {
+        panic!("LIVE QUALIFICATION FAILED ({flag}): {reason}");
+    }
+    eprintln!("SKIP {reason}");
 }
 
 /// Kill and reap an Xvfb process even if an assertion unwinds.
@@ -44,23 +68,21 @@ fn first_free_display() -> Option<u32> {
     (90..190).find(|n| !PathBuf::from(format!("/tmp/.X11-unix/X{n}")).exists())
 }
 
-fn start_xvfb() -> Option<(u32, XvfbGuard)> {
+fn start_xvfb() -> Result<(u32, XvfbGuard), String> {
     if !cfg!(target_os = "linux") {
-        eprintln!(
-            "SKIP Xvfb live test: host is {}, not Linux; X11/XTest/RandR live \
-             qualification needs a Linux display server",
+        return Err(format!(
+            "Xvfb live test: host is {}, not Linux; X11/XTest/RandR live qualification needs a \
+             Linux display server",
             std::env::consts::OS
-        );
-        return None;
+        ));
     }
     if !command_on_path("Xvfb") {
-        eprintln!(
-            "SKIP Xvfb live test: `Xvfb` is not on PATH. Install xvfb to qualify native X11 \
-             geometry, capture, cursor, and XTest on a virtual display."
-        );
-        return None;
+        return Err("Xvfb live test: `Xvfb` is not on PATH. Install xvfb to qualify native X11 \
+                    geometry, capture, cursor, and XTest on a virtual display"
+            .to_string());
     }
-    let number = first_free_display()?;
+    let number = first_free_display()
+        .ok_or_else(|| "Xvfb live test: no free X display in 90..190".to_string())?;
     let child = Command::new("Xvfb")
         .arg(format!(":{number}"))
         .args(["-screen", "0", "640x480x24", "-nolisten", "tcp"])
@@ -68,12 +90,8 @@ fn start_xvfb() -> Option<(u32, XvfbGuard)> {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|error| {
-            eprintln!("SKIP Xvfb live test: failed to spawn Xvfb: {error}");
-            error
-        })
-        .ok()?;
-    Some((number, XvfbGuard(child)))
+        .map_err(|error| format!("Xvfb live test: failed to spawn Xvfb: {error}"))?;
+    Ok((number, XvfbGuard(child)))
 }
 
 #[test]
@@ -83,29 +101,36 @@ fn live_x11_probe_observes_geometry_and_binding_when_a_display_is_available() {
         .filter(|d| !d.trim().is_empty())
         .is_none()
     {
-        eprintln!(
-            "SKIP live X11 observation test: DISPLAY is not set. Run inside an X11 session \
-             or start Xvfb and export DISPLAY=:<n>."
+        skip_live(
+            "SYSCITY_REQUIRE_LIVE_X11",
+            "live X11 observation test: DISPLAY is not set. Run inside an X11 session or start \
+             Xvfb and export DISPLAY=:<n>."
+                .to_string(),
         );
         return;
     }
     let backend = LinuxNativeBackend::connect();
     let diagnostics = backend.diagnostics();
     if !backend.is_available() {
-        eprintln!(
-            "SKIP live X11 observation test: DISPLAY is set but the native X11 connection \
-             failed: {}",
-            diagnostics
-                .error
-                .as_deref()
-                .unwrap_or("no diagnostic reason reported")
+        skip_live(
+            "SYSCITY_REQUIRE_LIVE_X11",
+            format!(
+                "live X11 observation test: DISPLAY is set but the native X11 connection failed: \
+                 {}",
+                diagnostics
+                    .error
+                    .as_deref()
+                    .unwrap_or("no diagnostic reason reported")
+            ),
         );
         return;
     }
     if !diagnostics.randr {
-        eprintln!(
-            "SKIP live X11 geometry assertion: the X server did not advertise RandR; \
+        skip_live(
+            "SYSCITY_REQUIRE_LIVE_X11",
+            "live X11 geometry assertion: the X server did not advertise RandR; \
              observation/input remain unqualified on this server"
+                .to_string(),
         );
         return;
     }
@@ -145,8 +170,12 @@ fn live_x11_probe_observes_geometry_and_binding_when_a_display_is_available() {
 
 #[tokio::test]
 async fn live_xvfb_native_adapter_captures_and_exposes_geometry() {
-    let Some((number, _guard)) = start_xvfb() else {
-        return;
+    let (number, _guard) = match start_xvfb() {
+        Ok(started) => started,
+        Err(reason) => {
+            skip_live("SYSCITY_REQUIRE_LIVE_X11", format!("live {reason}"));
+            return;
+        }
     };
     let display = format!(":{number}");
     let native = LinuxNativeBackend::connect_fixed_display(&display, 640, 480);
@@ -155,14 +184,17 @@ async fn live_xvfb_native_adapter_captures_and_exposes_geometry() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     if !native.is_available() {
-        eprintln!(
-            "SKIP Xvfb live test: Xvfb started on {display} but the native X11 backend \
-             could not connect or probe extensions: {}",
-            native
-                .diagnostics()
-                .error
-                .as_deref()
-                .unwrap_or("no diagnostic reason reported")
+        skip_live(
+            "SYSCITY_REQUIRE_LIVE_X11",
+            format!(
+                "Xvfb live test: Xvfb started on {display} but the native X11 backend could not \
+                 connect or probe extensions: {}",
+                native
+                    .diagnostics()
+                    .error
+                    .as_deref()
+                    .unwrap_or("no diagnostic reason reported")
+            ),
         );
         return;
     }
@@ -190,6 +222,28 @@ async fn live_xvfb_native_adapter_captures_and_exposes_geometry() {
     assert_eq!(adapter.mutation_epoch(), 0);
     assert!(adapter.input_ready());
 
+    // XTest pointer movement must reach the live X server and read back from
+    // a separate connection; this is the live half of the input ledger tests.
+    let probe = LinuxNativeBackend::connect_fixed_display(&display, 640, 480);
+    let moved = adapter
+        .execute(DesktopAction::PointerMove { to: Point::new(123, 234) })
+        .await
+        .expect("live XTest pointer move");
+    assert!(moved.success, "live XTest pointer move failed: {moved:?}");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut pointer = probe.pointer_position();
+    while !matches!(&pointer, Ok(Some(point)) if *point == Point::new(123, 234))
+        && Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        pointer = probe.pointer_position();
+    }
+    assert_eq!(
+        pointer,
+        Ok(Some(Point::new(123, 234))),
+        "XTest pointer move must be observable through XQueryPointer"
+    );
+
     // A harmless wait action still runs through the same adapter without
     // touching the desktop. Mutating actions require a real target and are
     // covered by the fake XTest inventory tests.
@@ -198,6 +252,35 @@ async fn live_xvfb_native_adapter_captures_and_exposes_geometry() {
         .await
         .expect("live Xvfb adapter wait");
     assert!(waited.success);
+
+    // The headless adapter must apply configured display/size/depth rather
+    // than its old fixed 1920x1080 defaults. Use another free display while
+    // the first Xvfb remains owned by the guard above.
+    let configured_number = first_free_display()
+        .filter(|candidate| *candidate != number)
+        .expect("a second free X display for the headless option test");
+    let configured = HeadlessOptions {
+        display: Some(configured_number as u16),
+        width: 800,
+        height: 600,
+        depth: 24,
+    };
+    let headless = HeadlessComputerAdapter::with_xvfb_options(configured).await;
+    assert!(
+        PathBuf::from(format!("/tmp/.X11-unix/X{configured_number}")).exists(),
+        "headless adapter must start Xvfb on the configured display :{configured_number}"
+    );
+    assert_eq!(headless.isolation_target(), IsolationTarget::HeadlessXvfb);
+    let headless_shot = headless
+        .screenshot(None)
+        .await
+        .expect("configured headless Xvfb must honor width/height/display");
+    assert_eq!((headless_shot.width, headless_shot.height), (800, 600));
+    let headless_geometry = headless
+        .display_geometry()
+        .await
+        .expect("headless Xvfb geometry");
+    assert_eq!(headless_geometry.primary().map(|d| (d.width, d.height)), Some((800, 600)));
 }
 
 #[test]
@@ -209,10 +292,12 @@ fn live_wayland_probe_reports_honest_capabilities_when_available() {
         .is_some_and(|s| s.eq_ignore_ascii_case("wayland"))
         && caps.wayland_display.is_none()
     {
-        eprintln!(
-            "SKIP live Wayland probe test: not a Wayland session (WAYLAND_DISPLAY/\
+        skip_live(
+            "SYSCITY_REQUIRE_LIVE_WAYLAND",
+            "live Wayland probe test: not a Wayland session (WAYLAND_DISPLAY/\
              XDG_SESSION_TYPE=wayland absent). Run inside GNOME/KDE/Sway Wayland to \
              qualify the live capability report."
+                .to_string(),
         );
         return;
     }
@@ -244,19 +329,25 @@ fn live_atspi_worker_handshakes_or_reports_skip_reason() {
     let env = syscity_computer::platform_linux::atspi_worker::AtspiEnvironment::from_env();
     let problems = env.problems();
     if !problems.is_empty() {
-        eprintln!("SKIP live AT-SPI worker test: missing prerequisites: {}", problems.join("; "));
+        skip_live(
+            "SYSCITY_REQUIRE_LIVE_ATSPI",
+            format!("live AT-SPI worker test: missing prerequisites: {}", problems.join("; ")),
+        );
         return;
     }
     let service = shared_service();
     let readiness = service.readiness();
     if !readiness.ready {
-        eprintln!(
-            "SKIP live AT-SPI worker test: worker is not ready: {}",
-            if readiness.reasons.is_empty() {
-                "no reason reported".to_string()
-            } else {
-                readiness.reasons.join("; ")
-            }
+        skip_live(
+            "SYSCITY_REQUIRE_LIVE_ATSPI",
+            format!(
+                "live AT-SPI worker test: worker is not ready: {}",
+                if readiness.reasons.is_empty() {
+                    "no reason reported".to_string()
+                } else {
+                    readiness.reasons.join("; ")
+                }
+            ),
         );
         return;
     }

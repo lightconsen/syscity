@@ -414,6 +414,14 @@ impl Config {
                 }
                 .into());
             }
+            if syscity_computer::headless::parse_display_number(&headless.display).is_none() {
+                return Err(ConfigError::InvalidValue {
+                    key: "computer.headless.display".to_string(),
+                    message: "Headless display must be :<display number> (for example \":99\")"
+                        .to_string(),
+                }
+                .into());
+            }
             if headless.width == 0 || headless.height == 0 {
                 return Err(ConfigError::InvalidValue {
                     key: "computer.headless.width".to_string(),
@@ -421,10 +429,10 @@ impl Config {
                 }
                 .into());
             }
-            if headless.depth == 0 || headless.depth > 32 {
+            if !syscity_computer::headless::SUPPORTED_XVFB_DEPTHS.contains(&headless.depth) {
                 return Err(ConfigError::InvalidValue {
                     key: "computer.headless.depth".to_string(),
-                    message: "Headless display depth must be between 1 and 32".to_string(),
+                    message: "Headless display depth must be 24 or 32".to_string(),
                 }
                 .into());
             }
@@ -587,15 +595,19 @@ mod tests {
 
         config.computer.headless.display = String::new();
         assert!(config.validate().is_err());
+        config.computer.headless.display = "99".to_string();
+        assert!(config.validate().is_err());
         config.computer.headless.display = ":99".to_string();
 
         config.computer.headless.width = 0;
         assert!(config.validate().is_err());
         config.computer.headless.width = 1920;
 
-        config.computer.headless.depth = 0;
-        assert!(config.validate().is_err());
-        config.computer.headless.depth = 33;
-        assert!(config.validate().is_err());
+        for depth in [0u8, 16, 33] {
+            config.computer.headless.depth = depth;
+            assert!(config.validate().is_err());
+        }
+        config.computer.headless.depth = 32;
+        assert!(config.validate().is_ok());
     }
 }

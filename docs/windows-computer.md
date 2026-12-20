@@ -30,6 +30,19 @@ machines compile and are tested on every host with fake providers. The
 Win32/COM layer is compiled for `x86_64-pc-windows-gnu` in cross-target checks;
 live behavior is verified only on a real interactive Windows desktop.
 
+Windows release installers bundle a signed `syscity-uia-worker.exe` beside
+`syscity-desktop.exe` (Tauri `bundle.externalBin` in
+`desktop/tauri.windows.conf.json`, staged from `desktop/binaries/` by
+`.github/workflows/release.yml`), so native UIA works after installing the
+desktop bundle. Source builds must build the worker and place it beside the
+gateway binary or point `SYSCITY_WINDOWS_UIA_WORKER` at it:
+
+```powershell
+cargo build --release -p syscity-computer --bin syscity-uia-worker
+# copy target/release/syscity-uia-worker.exe beside the gateway/desktop exe,
+# or set SYSCITY_WINDOWS_UIA_WORKER to its absolute path
+```
+
 ## Rollback switches
 
 Every native subsystem reads its switch from the process environment:
@@ -361,10 +374,13 @@ and the process transport; `win32.rs` hosts the COM implementation; the
   with stdin/stdout pipes (and `CREATE_NO_WINDOW` on Windows). The worker is
   resolved from `SYSCITY_WINDOWS_UIA_WORKER`, otherwise from
   `syscity-uia-worker.exe` next to the running executable (or in its parent
-  target directory when running from Cargo's `deps` directory). If the binary
-  is not present, the runtime still constructs, logs a warning, and native UIA
-  calls report unavailable until the worker is supplied; the missing binary is
-  not silently replaced with PowerShell or the in-process fallback.
+  target directory when running from Cargo's `deps` directory). Release
+  desktop installers stage the signed worker as a Tauri sidecar next to
+  `syscity-desktop.exe`; in a source checkout build the `syscity-uia-worker`
+  binary first (see above). If the binary is not present, the runtime still
+  constructs, logs a warning, and native UIA calls report unavailable until
+  the worker is supplied; the missing binary is not silently replaced with
+  PowerShell or the in-process fallback.
 - Read, call and ping requests carry a request ID and generation; the client
   tracks deadlines (5-second default) and emits `Cancel` for expired/timed-out
   requests. The framed protocol is a 4-byte big-endian length prefix followed
@@ -612,7 +628,9 @@ when Per-Monitor-V2 DPI awareness is unavailable, display geometry or any
 monitor scale is unknown, the input desktop is not the interactive `Default`
 desktop (for example locked or secure), input permission is unavailable, or
 `WindowFromPoint` resolves no window at the desktop center. A successful run
-reports display count, awareness, input desktop and permission.
+reports display count, awareness, input desktop and permission. The Windows CI
+job runs this probe with `SYSCITY_REQUIRE_LIVE_WINDOWS=1`, which turns any skip
+into a failure, and verifies the sidecar configuration and worker build first.
 
 A full manual qualification on a disposable Windows 10/11 VM (never a
 developer's primary desktop) should still cover:
@@ -650,13 +668,15 @@ developer's primary desktop) should still cover:
   no dirty-rect or continuous frame stream for `PerceptionHub` yet. DXGI
   refuses rotated outputs and does not composite the software cursor; WGC
   cursor inclusion depends on `SetIsCursorCaptureEnabled` being supported.
-- **The UIA worker depends on shipping its binary.** `syscity-uia-worker` is a
-  separate process by default, but it is a crate binary target that must be
-  deployed beside the gateway executable or pointed to with
-  `SYSCITY_WINDOWS_UIA_WORKER`; if absent, native UIA calls report unavailable.
-  Live child-process/COM isolation is verified only by cross-compilation and
-  fake-launcher tests on this host. `SYSCITY_WINDOWS_UIA_INPROCESS=1` remains
-  the limited in-process MTA fallback without process-kill isolation.
+- **The UIA worker is bundled in release installers but must be built for
+  source runs.** The Windows release pipeline builds `syscity-uia-worker.exe`,
+  Authenticode-signs it and packages it as a Tauri sidecar beside
+  `syscity-desktop.exe`; development/source runs must build it and put it next
+  to the gateway executable or set `SYSCITY_WINDOWS_UIA_WORKER`, otherwise
+  native UIA calls report unavailable. Live child-process/COM isolation is
+  verified only by cross-compilation, fake-launcher tests and the CI probe on
+  a real Windows desktop. `SYSCITY_WINDOWS_UIA_INPROCESS=1` remains the limited
+  in-process MTA fallback without process-kill isolation.
 - **Native window/clipboard/notification behavior has known platform limits.**
   Window selection mirrors visible, unowned top-level `MainWindowTitle`
   lookup, not PowerShell `-like` wildcards; list is capped at 4096 and skips

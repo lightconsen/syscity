@@ -269,6 +269,38 @@ jobs:
       - name: Check
         run: cargo check --all-features
 
+      - name: Verify Windows UIA worker sidecar config
+        shell: pwsh
+        run: |
+          $config = Get-Content desktop\tauri.windows.conf.json -Raw | ConvertFrom-Json
+          if (@($config.bundle.externalBin) -notcontains 'binaries/syscity-uia-worker') {
+            Write-Error "desktop/tauri.windows.conf.json must bundle binaries/syscity-uia-worker via externalBin"
+            exit 1
+          }
+
+      - name: Build Windows UIA worker
+        shell: pwsh
+        run: |
+          cargo build -p syscity-computer --bin syscity-uia-worker
+          if ($LASTEXITCODE -ne 0) {
+            Write-Error "Failed to build syscity-uia-worker"
+            exit 1
+          }
+          if (-not (Test-Path target\debug\syscity-uia-worker.exe)) {
+            Write-Error "syscity-uia-worker.exe was not produced under target\debug"
+            exit 1
+          }
+
+      - name: Run Windows live desktop qualification probe
+        shell: pwsh
+        env:
+          SYSCITY_REQUIRE_LIVE_WINDOWS: "1"
+        run: |
+          # The built worker is next to target\debug\syscity-desktop; the
+          # live probe itself is read-only and skips loudly when no
+          # interactive desktop/per-monitor DPI is available.
+          cargo test -p syscity-computer --all-features live_windows_desktop_qualification_probe -- --nocapture
+
   release-link:
     name: Release Link (macOS)
     # Every other job runs `cargo check`, which stops at metadata — nothing in
@@ -323,7 +355,8 @@ jobs:
       - name: Install system build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y protobuf-compiler pkg-config libasound2-dev libdbus-1-dev
+          sudo apt-get install -y protobuf-compiler pkg-config libasound2-dev libdbus-1-dev \
+            xvfb dbus-x11 at-spi2-core python3-gi gir1.2-atspi-2.0
 
       - name: Install pnpm
         uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
@@ -381,6 +414,27 @@ jobs:
         run: |
           cargo test -p syscity-computer -- --nocapture
           cargo test -p syscity-computer --features vision -- --nocapture
+
+      - name: Run Linux native live qualification (Xvfb + AT-SPI)
+        # The live suite is a real gate in CI: the requirement flags turn
+        # every missing Xvfb/RandR/AT-SPI prerequisite into a failure instead
+        # of a green skip.
+        run: |
+          xvfb-run -a -s "-screen 0 1280x800x24 +extension RANDR" dbus-run-session -- bash -euo pipefail -c '
+            launcher="$(command -v at-spi-bus-launcher || true)"
+            if [ -z "$launcher" ]; then
+              for candidate in /usr/libexec/at-spi-bus-launcher /usr/lib/at-spi2-core/at-spi-bus-launcher; do
+                if [ -x "$candidate" ]; then launcher="$candidate"; break; fi
+              done
+            fi
+            echo "AT-SPI launcher: $launcher"
+            test -n "$launcher"
+            "$launcher" --launch-immediately >/tmp/atspi-bus.log 2>&1 &
+            sleep 1
+            SYSCITY_REQUIRE_LIVE_X11=1 \
+            SYSCITY_REQUIRE_LIVE_ATSPI=1 \
+              cargo test -p syscity-computer --test linux_live -- --nocapture
+          '
 
       - name: Run E2E tests (mock + no-provider)
         # The chat journeys fall back to the mock provider when none is

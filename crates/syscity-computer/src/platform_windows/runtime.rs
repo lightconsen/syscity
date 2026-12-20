@@ -1638,6 +1638,18 @@ mod live_qualification_probe_tests {
     use super::*;
     use crate::platform_windows::win32;
 
+    fn skip_live(reason: String) {
+        let required = std::env::var("SYSCITY_REQUIRE_LIVE_WINDOWS")
+            .map(|value| {
+                matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
+            })
+            .unwrap_or(false);
+        if required {
+            panic!("LIVE QUALIFICATION FAILED (SYSCITY_REQUIRE_LIVE_WINDOWS): {reason}");
+        }
+        eprintln!("SKIP (live Windows qualification): {reason}");
+    }
+
     /// Qualification probe for a real interactive Windows desktop.
     ///
     /// This is a read-only environment check: it never injects input and
@@ -1648,47 +1660,41 @@ mod live_qualification_probe_tests {
     fn live_windows_desktop_qualification_probe() {
         let dpi = win32::ensure_process_dpi_awareness();
         if !dpi.ready {
-            eprintln!(
-                "SKIP (live Windows qualification): per-monitor v2 DPI awareness unavailable: {}",
-                dpi.detail
-            );
+            skip_live(format!("per-monitor v2 DPI awareness unavailable: {}", dpi.detail));
             return;
         }
 
         let displays = win32::probe_displays(dpi.clone());
         let Some(desktop) = displays.desktop.clone() else {
-            eprintln!(
-                "SKIP (live Windows qualification): physical display geometry unavailable: {}",
+            skip_live(format!(
+                "physical display geometry unavailable: {}",
                 displays
                     .detail
                     .as_deref()
                     .unwrap_or("EnumDisplayMonitors returned no usable desktop")
-            );
+            ));
             return;
         };
         if !displays.all_scales_known {
-            eprintln!(
-                "SKIP (live Windows qualification): per-monitor display scales unknown: {}",
+            skip_live(format!(
+                "per-monitor display scales unknown: {}",
                 displays
                     .detail
                     .as_deref()
                     .unwrap_or("at least one monitor scale is missing")
-            );
+            ));
             return;
         }
 
         let input_desktop = win32::probe_input_desktop();
         if !input_desktop.kind.is_interactive() {
-            eprintln!("SKIP (live Windows qualification): {}", input_desktop.kind.describe());
+            skip_live(input_desktop.kind.describe());
             return;
         }
 
         let permission = win32::probe_permission(None);
         if !permission.is_granted() {
-            eprintln!(
-                "SKIP (live Windows qualification): input permission unavailable: {}",
-                permission.describe()
-            );
+            skip_live(format!("input permission unavailable: {}", permission.describe()));
             return;
         }
 
@@ -1718,10 +1724,9 @@ mod live_qualification_probe_tests {
 
         let hit = win32::hit_test_info(center);
         if hit.hit.is_none() && hit.root.is_none() {
-            eprintln!(
-                "SKIP (live Windows qualification): WindowFromPoint at virtual desktop \
-                 center {center:?} resolved no visible window"
-            );
+            skip_live(format!(
+                "WindowFromPoint at virtual desktop center {center:?} resolved no visible window"
+            ));
             return;
         }
 

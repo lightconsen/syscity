@@ -27,6 +27,64 @@ use std::time::Duration;
 
 use tracing::warn;
 
+/// Color depths supported by the native X11 capture path and Xvfb.
+pub const SUPPORTED_XVFB_DEPTHS: &[u8] = &[24, 32];
+
+/// Options for the private Xvfb display started by
+/// [`HeadlessComputerAdapter::with_xvfb_options`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeadlessOptions {
+    /// Exact X display number to start (`99` for `":99"`). `None` searches
+    /// displays 99 through 199 for a free one.
+    pub display: Option<u16>,
+    /// Framebuffer width in pixels.
+    pub width: u32,
+    /// Framebuffer height in pixels.
+    pub height: u32,
+    /// Framebuffer color depth; must be one of [`SUPPORTED_XVFB_DEPTHS`].
+    pub depth: u8,
+}
+
+impl Default for HeadlessOptions {
+    fn default() -> Self {
+        Self {
+            display: None,
+            width: 1920,
+            height: 1080,
+            depth: 24,
+        }
+    }
+}
+
+impl HeadlessOptions {
+    /// Validate that the options can be passed to Xvfb and the native capture
+    /// path without silently falling back to other geometry.
+    pub fn validate(&self) -> std::result::Result<(), String> {
+        if self.width == 0 || self.height == 0 {
+            return Err("headless display width and height must be greater than 0".to_string());
+        }
+        if !SUPPORTED_XVFB_DEPTHS.contains(&self.depth) {
+            return Err(format!(
+                "unsupported headless display depth {}; supported depths are 24 and 32",
+                self.depth
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Parse a configured X display name such as `":99"` into its display number.
+///
+/// Screen suffixes (`":99.0"`), bare numbers and empty strings are rejected so
+/// a configuration error cannot silently start Xvfb on a different display.
+pub fn parse_display_number(value: &str) -> Option<u16> {
+    let digits = value.trim().strip_prefix(':')?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<u16>().ok()
+}
+
 #[cfg(any(target_os = "linux", test))]
 use crate::backend::{PlatformBackend, PlatformTool};
 #[cfg(any(target_os = "linux", test))]
@@ -67,11 +125,11 @@ pub trait VirtualDisplay: Send + Sync {
 
 /// Xvfb-backed virtual display.
 pub struct XvfbDisplay {
-    #[allow(dead_code)]
     display_num: u16,
     display: String,
     width: u32,
     height: u32,
+    depth: u8,
     child: Option<tokio::process::Child>,
 }
 
@@ -80,13 +138,33 @@ impl XvfbDisplay {
         (self.width, self.height)
     }
 
-    /// Try to start an Xvfb instance.
-    ///
-    /// Tries display numbers starting from `:99` upward until one is free.
+    /// Try to start an Xvfb instance with default options (`1920x1080x24`,
+    /// first free display in 99..=199).
     pub async fn start(width: u32, height: u32) -> Result<Self> {
-        for display_num in 99..=199u16 {
+        Self::start_with_options(&HeadlessOptions {
+            width,
+            height,
+            ..HeadlessOptions::default()
+        })
+        .await
+    }
+
+    /// Start Xvfb with the configured display, size and depth.
+    ///
+    /// An explicit display is used exactly: if it is busy or Xvfb exits during
+    /// startup the call fails with that display named instead of silently
+    /// moving to another one. With `display: None`, displays 99 through 199
+    /// are tried in order.
+    pub async fn start_with_options(options: &HeadlessOptions) -> Result<Self> {
+        options.validate().map_err(ComputerError::Other)?;
+        let candidates: Vec<u16> = match options.display {
+            Some(number) => vec![number],
+            None => (99..=199).collect(),
+        };
+        let mut failures = Vec::new();
+        for display_num in candidates {
             let display = format!(":{}", display_num);
-            match Self::try_start(display_num, width, height).await {
+            match Self::try_start(display_num, options.width, options.height, options.depth).await {
                 Ok(mut child) => {
                     // Give Xvfb a moment to initialise, then confirm it is
                     // still alive: an already-used display exits immediately
@@ -95,45 +173,51 @@ impl XvfbDisplay {
                     tokio::time::sleep(Duration::from_millis(300)).await;
                     match child.try_wait() {
                         Ok(Some(status)) => {
-                            tracing::debug!(
-                                "Xvfb on display {} exited immediately ({status})",
-                                display_num
-                            );
+                            failures.push(format!("{display} exited immediately ({status})"));
                             continue;
                         }
                         Ok(None) => {}
-                        Err(e) => {
-                            tracing::debug!("Could not check Xvfb on display {}: {e}", display_num);
+                        Err(error) => {
+                            failures.push(format!("{display} status check failed: {error}"));
                             continue;
                         }
                     }
                     return Ok(Self {
                         display_num,
                         display,
-                        width,
-                        height,
+                        width: options.width,
+                        height: options.height,
+                        depth: options.depth,
                         child: Some(child),
                     });
                 }
-                Err(e) => {
-                    tracing::debug!("Xvfb on display {} failed to start: {}", display_num, e);
+                Err(error) => {
+                    failures.push(format!("{display} failed to start: {error}"));
                     continue;
                 }
             }
         }
-        Err(ComputerError::Other("Could not start Xvfb on any display 99-199".to_string()))
+        let scope = match options.display {
+            Some(number) => format!("configured display :{number}"),
+            None => "any display 99-199".to_string(),
+        };
+        Err(ComputerError::Other(format!(
+            "Could not start Xvfb on {scope}: {}",
+            failures.join("; ")
+        )))
     }
 
     async fn try_start(
         display_num: u16,
         width: u32,
         height: u32,
+        depth: u8,
     ) -> std::io::Result<tokio::process::Child> {
         tokio::process::Command::new("Xvfb")
             .arg(format!(":{}", display_num))
             .arg("-screen")
             .arg("0")
-            .arg(format!("{}x{}x24", width, height))
+            .arg(format!("{}x{}x{}", width, height, depth))
             .arg("+extension")
             .arg("RANDR")
             .arg("-ac")
@@ -153,6 +237,16 @@ impl XvfbDisplay {
     /// Height this Xvfb was started with, in pixels.
     pub fn height(&self) -> u32 {
         self.height
+    }
+
+    /// Color depth this Xvfb was started with.
+    pub fn depth(&self) -> u8 {
+        self.depth
+    }
+
+    /// Display number this Xvfb was started on.
+    pub fn display_number(&self) -> u16 {
+        self.display_num
     }
 }
 
@@ -253,18 +347,20 @@ impl HeadlessComputerAdapter {
         }
     }
 
-    /// Create a new headless adapter **with** an Xvfb virtual display.
+    /// Create a new headless adapter **with** an Xvfb virtual display,
+    /// honoring `[computer.headless]` (or CLI `--headless-display`) options.
     ///
     /// Only available on Linux. On other platforms this falls back to
     /// `new()`.
-    pub async fn with_xvfb() -> Self {
+    pub async fn with_xvfb_options(options: HeadlessOptions) -> Self {
         #[cfg(target_os = "linux")]
         {
-            match XvfbDisplay::start(1920, 1080).await {
+            match XvfbDisplay::start_with_options(&options).await {
                 Ok(display) => {
                     let display_name = display.display().to_string();
                     let width = display.width();
                     let height = display.height();
+                    let depth = display.depth();
                     let native =
                         LinuxNativeBackend::connect_fixed_display(&display_name, width, height);
                     let shared = X11ComputerAdapter::with_native(
@@ -299,6 +395,7 @@ impl HeadlessComputerAdapter {
                             display = %display_name,
                             width,
                             height,
+                            depth,
                             "Xvfb virtual display started with shared native X11 backend"
                         );
                     }
@@ -326,8 +423,15 @@ impl HeadlessComputerAdapter {
         }
         #[cfg(not(target_os = "linux"))]
         {
+            let _ = options;
             Self::new()
         }
+    }
+
+    /// Create a new headless adapter **with** an Xvfb virtual display using
+    /// the defaults (`1920x1080x24`, first free display in 99..=199).
+    pub async fn with_xvfb() -> Self {
+        Self::with_xvfb_options(HeadlessOptions::default()).await
     }
 
     /// Start a headless adapter around an already-created virtual display and
@@ -817,6 +921,42 @@ mod tests {
         let adapter = HeadlessComputerAdapter::new();
         assert!(adapter.display().is_none());
         assert!(adapter.unavailable_reason.is_some());
+    }
+
+    #[test]
+    fn headless_display_parser_accepts_only_explicit_display_numbers() {
+        assert_eq!(parse_display_number(":99"), Some(99));
+        assert_eq!(parse_display_number(" :42 "), Some(42));
+        assert_eq!(parse_display_number(":0"), Some(0));
+        for invalid in ["", "99", ":99.0", ":abc", ":", ":-1", ":65536"] {
+            assert_eq!(parse_display_number(invalid), None, "{invalid:?}");
+        }
+    }
+
+    #[test]
+    fn headless_options_validate_supported_geometry_and_depth() {
+        let options = HeadlessOptions {
+            display: Some(42),
+            width: 1280,
+            height: 720,
+            depth: 24,
+        };
+        assert_eq!(options.validate(), Ok(()));
+        assert_eq!(HeadlessOptions { depth: 32, ..options.clone() }.validate(), Ok(()));
+        assert!(HeadlessOptions { width: 0, ..options.clone() }
+            .validate()
+            .is_err());
+        assert!(HeadlessOptions { height: 0, ..options.clone() }
+            .validate()
+            .is_err());
+        for depth in [0, 8, 16, 30, 33] {
+            assert!(
+                HeadlessOptions { depth, ..options.clone() }
+                    .validate()
+                    .is_err(),
+                "depth {depth} must be rejected"
+            );
+        }
     }
 
     #[tokio::test]
