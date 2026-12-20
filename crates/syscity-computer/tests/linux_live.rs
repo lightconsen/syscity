@@ -85,7 +85,16 @@ fn start_xvfb() -> Result<(u32, XvfbGuard), String> {
         .ok_or_else(|| "Xvfb live test: no free X display in 90..190".to_string())?;
     let child = Command::new("Xvfb")
         .arg(format!(":{number}"))
-        .args(["-screen", "0", "640x480x24", "-nolisten", "tcp"])
+        .args([
+            "-screen",
+            "0",
+            "640x480x24",
+            "+extension",
+            "RANDR",
+            "-ac",
+            "-nolisten",
+            "tcp",
+        ])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

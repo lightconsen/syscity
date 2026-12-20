@@ -837,11 +837,130 @@ def register(obj):
     tokens[token] = obj
     return token
 
+def child_count(acc):
+    getter = getattr(acc, "get_child_count", None)
+    if callable(getter):
+        return int(getter())
+    return int(child_count(acc))
+
+def child_at(acc, index):
+    getter = getattr(acc, "get_child_at_index", None)
+    if callable(getter):
+        return getter(index)
+    return child_at(acc, index)
+
+def role_name(acc):
+    getter = getattr(acc, "get_role_name", None)
+    if callable(getter):
+        return getter() or ""
+    return role_name(acc) or ""
+
+def accessible_name(acc):
+    getter = getattr(acc, "get_name", None)
+    if callable(getter):
+        return getter()
+    return getattr(acc, "name", None)
+
 def state_set(acc):
     try:
-        return acc.get_state_set()
+        getter = getattr(acc, "get_state_set", None)
+        if callable(getter):
+            return getter()
+        getter = getattr(acc, "getState", None)
+        if callable(getter):
+            return getter()
     except Exception:
-        return None
+        pass
+    return None
+
+def has_interface(acc, name):
+    try:
+        return any(str(x).lower() == name.lower() for x in acc.get_interfaces())
+    except Exception:
+        return False
+
+def action_iface(acc):
+    for name in ("get_action_iface", "queryAction"):
+        getter = getattr(acc, name, None)
+        if callable(getter):
+            return getter()
+    raise AttributeError("no Action interface accessor")
+
+def action_count(act):
+    getter = getattr(act, "get_n_actions", None)
+    if callable(getter):
+        return int(getter())
+    return int(act.nActions)
+
+def action_name(act, index):
+    getter = getattr(act, "get_action_name", None)
+    if callable(getter):
+        return getter(index) or ""
+    return act.getName(index) or ""
+
+def do_action(act, index):
+    getter = getattr(act, "do_action", None)
+    if callable(getter):
+        return bool(getter(index))
+    return bool(act.doAction(index))
+
+def component_iface(acc):
+    for name in ("get_component_iface", "get_component", "queryComponent"):
+        getter = getattr(acc, name, None)
+        if callable(getter):
+            return getter()
+    raise AttributeError("no Component interface accessor")
+
+def editable_text_iface(acc):
+    for name in ("get_editable_text_iface", "get_editable_text", "queryEditableText"):
+        getter = getattr(acc, name, None)
+        if callable(getter):
+            return getter()
+    raise AttributeError("no EditableText interface accessor")
+
+def text_iface(acc):
+    for name in ("get_text_iface", "get_text", "queryText"):
+        getter = getattr(acc, name, None)
+        if callable(getter):
+            return getter()
+    raise AttributeError("no Text interface accessor")
+
+def value_iface(acc):
+    for name in ("get_value_iface", "get_value", "queryValue"):
+        getter = getattr(acc, name, None)
+        if callable(getter):
+            return getter()
+    raise AttributeError("no Value interface accessor")
+
+def set_text_content(edit, text):
+    getter = getattr(edit, "set_text_contents", None)
+    if callable(getter):
+        return bool(getter(text))
+    return bool(edit.setTextContents(text))
+
+def text_length(text):
+    getter = getattr(text, "get_character_count", None)
+    if callable(getter):
+        return int(getter())
+    return int(text.characterCount)
+
+def text_slice(text, start, end):
+    getter = getattr(text, "get_text", None)
+    if callable(getter):
+        return getter(start, end)
+    return text.getText(start, end)
+
+def value_current(val):
+    getter = getattr(val, "get_current_value", None)
+    if callable(getter):
+        return float(getter())
+    return float(val.currentValue)
+
+def set_value_current(val, number):
+    getter = getattr(val, "set_current_value", None)
+    if callable(getter):
+        return bool(getter(number))
+    return bool(val.setCurrentValue(number))
 
 def has_state(states, *names):
     if states is None:
@@ -865,14 +984,14 @@ def is_protected(acc, role):
 
 def actions_of(acc):
     try:
-        act = acc.queryAction()
-        n = int(act.nActions)
+        act = action_iface(acc)
+        n = action_count(act)
     except Exception:
         return []
     out = []
     for i in range(n):
         try:
-            name = act.getName(i) or ""
+            name = action_name(act, i)
         except Exception:
             name = ""
         out.append({"index": i, "name": name})
@@ -889,25 +1008,28 @@ def supported_interfaces(acc):
     # get_interfaces is not available on every binding version; probe safely.
     def probe(query):
         try:
-            getattr(acc, query)()
-            return True
+            getter = getattr(acc, query, None)
+            if not callable(getter):
+                return False
+            return getter() is not None
         except Exception:
             return False
     return {
-        "action": has("Action") or probe("queryAction"),
-        "component": has("Component") or probe("queryComponent"),
-        "editable_text": has("EditableText") or probe("queryEditableText"),
-        "text": has("Text") or probe("queryText"),
-        "value": has("Value") or probe("queryValue"),
+        "action": has("Action") or probe("get_action_iface") or probe("queryAction"),
+        "component": has("Component") or probe("get_component_iface") or probe("queryComponent"),
+        "editable_text": has("EditableText") or probe("get_editable_text_iface")
+        or probe("queryEditableText"),
+        "text": has("Text") or probe("get_text_iface") or probe("queryText"),
+        "value": has("Value") or probe("get_value_iface") or probe("queryValue"),
     }
 
 def geometry(acc):
     try:
-        comp = acc.queryComponent()
+        comp = component_iface(acc)
         if coord_enum is not None:
-            ext = comp.getExtents(coord_enum.SCREEN)
+            ext = comp.get_extents(coord_enum.SCREEN)
         else:
-            ext = comp.getExtents(0)
+            ext = comp.get_extents(0)
         return int(ext.x), int(ext.y), int(ext.width), int(ext.height)
     except Exception:
         try:
@@ -917,14 +1039,14 @@ def geometry(acc):
             return None
 
 def summary(acc, token):
-    role = acc.getRoleName() or "unknown"
+    role = role_name(acc) or "unknown"
     protected = is_protected(acc, role)
     states = state_set(acc)
     try:
-        child_count = int(acc.childCount)
+        children = child_count(acc)
     except Exception:
-        child_count = None
-    name = "" if protected else (acc.name or "")
+        children = None
+    name = "" if protected else (accessible_name(acc) or "")
     out = {
         "token": token,
         "role": role,
@@ -945,7 +1067,7 @@ def summary(acc, token):
         },
         "interfaces": supported_interfaces(acc),
         "actions": actions_of(acc),
-        "child_count": child_count,
+        "child_count": children,
     }
     box = geometry(acc)
     if box is not None:
@@ -973,9 +1095,9 @@ def resolve_app(selector):
             raise ValueError(f"window token {tok!r} is not live")
         return tokens[tok]
     matches = []
-    for i in range(desktop.childCount):
+    for i in range(child_count(desktop)):
         try:
-            app = desktop.getChildAtIndex(i)
+            app = child_at(desktop, i)
         except Exception:
             continue
         if app is None:
@@ -992,7 +1114,7 @@ def resolve_app(selector):
             aid = None
         name = None
         try:
-            name = app.name
+            name = accessible_name(app)
         except Exception:
             name = None
         if selector.get("app_pid") is not None and pid != selector["app_pid"]:
@@ -1021,7 +1143,7 @@ for line in sys.stdin:
         if op == "hello":
             children = 0
             if desktop is not None:
-                children = int(desktop.childCount)
+                children = child_count(desktop)
             out = ok(req_id, {
                 "typelib": typelib_ok,
                 "bus_address": os.environ.get("DBUS_SESSION_BUS_ADDRESS", ""),
@@ -1059,13 +1181,13 @@ for line in sys.stdin:
             acc = tokens.get(token)
             if acc is None:
                 raise LookupError(f"unknown token {token!r}")
-            total = int(acc.childCount)
+            total = child_count(acc)
             start = max(0, int(req.get("start", 0)))
             count = max(0, int(req.get("count", 0)))
             children = []
             for idx in range(start, min(total, start + count)):
                 try:
-                    child = acc.getChildAtIndex(idx)
+                    child = child_at(acc, idx)
                     if child is None:
                         continue
                     ctok = register(child)
@@ -1078,7 +1200,7 @@ for line in sys.stdin:
             acc = tokens.get(token)
             if acc is None:
                 raise LookupError(f"unknown token {token!r}")
-            role = acc.getRoleName() or ""
+            role = role_name(acc)
             if is_protected(acc, role):
                 raise PermissionError("protected control refuses mutation")
             # Pre-validate before the native call so a payload shape error is
@@ -1086,38 +1208,38 @@ for line in sys.stdin:
             # reports started=True so the caller treats delivery as uncertain.
             call = None
             if op == "do_action":
-                act = acc.queryAction()
+                act = action_iface(acc)
                 idx = int(req.get("index", -1))
-                if idx < 0 or idx >= int(act.nActions):
+                if idx < 0 or idx >= action_count(act):
                     raise LookupError(f"action index {idx} out of range")
                 expected = req.get("name") or ""
-                actual = act.getName(idx) or ""
+                actual = action_name(act, idx)
                 if expected and actual != expected:
                     raise LookupError(f"action index {idx} is {actual!r}, not {expected!r}")
                 def call(act=act, idx=idx):
-                    return bool(act.doAction(idx))
+                    return do_action(act, idx)
             elif op == "set_text":
-                if not any(x.lower() == "editabletext" for x in acc.get_interfaces()):
+                if not has_interface(acc, "EditableText"):
                     raise RuntimeError("element does not support EditableText")
-                edit = acc.queryEditableText()
+                edit = editable_text_iface(acc)
                 text = req.get("text", "")
                 def call(edit=edit, text=text):
-                    return bool(edit.setTextContents(text))
+                    return set_text_content(edit, text)
             elif op == "set_value":
-                if not any(x.lower() == "value" for x in acc.get_interfaces()):
+                if not has_interface(acc, "Value"):
                     raise RuntimeError("element does not support Value")
                 if has_state(state_set(acc), "READ_ONLY"):
                     raise PermissionError("value is read-only")
-                val = acc.queryValue()
+                val = value_iface(acc)
                 number = float(req.get("value", 0.0))
                 def call(val=val, number=number):
-                    return bool(val.setCurrentValue(number))
+                    return set_value_current(val, number)
             else:
-                if not any(x.lower() == "component" for x in acc.get_interfaces()):
+                if not has_interface(acc, "Component"):
                     raise RuntimeError("element does not support Component")
-                comp = acc.queryComponent()
+                comp = component_iface(acc)
                 def call(comp=comp):
-                    return bool(comp.grabFocus())
+                    return bool(comp.grab_focus())
             started = True
             try:
                 accepted = call()
@@ -1130,22 +1252,23 @@ for line in sys.stdin:
             acc = tokens.get(token)
             if acc is None:
                 raise LookupError(f"unknown token {token!r}")
-            if is_protected(acc, acc.getRoleName() or ""):
+            if is_protected(acc, role_name(acc)):
                 raise PermissionError("protected text is not readable")
             limit = max(0, int(req.get("max_chars", 4096)))
-            text = acc.queryText()
-            n = min(limit, int(text.characterCount))
-            content = text.getText(0, n) if n > 0 else ""
-            out = ok(req_id, {"text": content, "truncated": int(text.characterCount) > n})
+            text = text_iface(acc)
+            total = text_length(text)
+            n = min(limit, total)
+            content = text_slice(text, 0, n) if n > 0 else ""
+            out = ok(req_id, {"text": content, "truncated": total > n})
         elif op == "read_value":
             token = req.get("token")
             acc = tokens.get(token)
             if acc is None:
                 raise LookupError(f"unknown token {token!r}")
-            if is_protected(acc, acc.getRoleName() or ""):
+            if is_protected(acc, role_name(acc)):
                 raise PermissionError("protected value is not readable")
-            val = acc.queryValue()
-            out = ok(req_id, {"value": float(val.currentValue), "read_only": has_state(state_set(acc), "READ_ONLY")})
+            val = value_iface(acc)
+            out = ok(req_id, {"value": value_current(val), "read_only": has_state(state_set(acc), "READ_ONLY")})
         elif op == "release":
             token = req.get("token")
             tokens.pop(token, None)
@@ -1502,6 +1625,41 @@ mod tests {
         assert!(matches!(err, WorkerError::Unavailable(_)));
         assert!(!c.is_ready());
         assert!(c.last_error().unwrap().contains("Atspi-2.0"));
+    }
+
+    #[test]
+    fn worker_script_uses_gi_accessors() {
+        let script = python_worker_script();
+        for call in [
+            "get_child_count",
+            "get_child_at_index",
+            "get_role_name",
+            "get_name",
+            "get_action_iface",
+            "get_component_iface",
+            "get_editable_text_iface",
+            "get_text_iface",
+            "get_value_iface",
+            "get_n_actions",
+            "get_action_name",
+            "do_action",
+            "get_extents",
+            "set_text_contents",
+            "get_character_count",
+            "get_text",
+            "get_current_value",
+            "set_current_value",
+        ] {
+            assert!(script.contains(call), "worker script must call {call}");
+        }
+        for helper in [
+            "def child_count(acc):",
+            "def child_at(acc, index):",
+            "def role_name(acc):",
+            "def accessible_name(acc):",
+        ] {
+            assert!(script.contains(helper), "worker script must define {helper}");
+        }
     }
 
     #[test]

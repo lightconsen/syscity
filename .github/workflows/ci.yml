@@ -296,9 +296,9 @@ jobs:
         env:
           SYSCITY_REQUIRE_LIVE_WINDOWS: "1"
         run: |
-          # The built worker is next to target\debug\syscity-desktop; the
-          # live probe itself is read-only and skips loudly when no
-          # interactive desktop/per-monitor DPI is available.
+          # The worker binary was built above; the live probe itself is
+          # read-only and fails instead of skipping when the required
+          # interactive desktop/per-monitor DPI is unavailable.
           cargo test -p syscity-computer --all-features live_windows_desktop_qualification_probe -- --nocapture
 
   release-link:
