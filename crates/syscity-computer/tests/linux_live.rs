@@ -406,7 +406,7 @@ fn spawn_gtk_fixture(state: &Path, cover: bool) -> FixtureProcess {
         .arg(GTK_FIXTURE)
         .arg("--state")
         .arg(state)
-        .env("NO_AT_BRIDGE", "0")
+        .env_remove("NO_AT_BRIDGE")
         .env("GNOME_ACCESSIBILITY", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -455,6 +455,32 @@ fn find_protected(roots: &[UiElement]) -> Option<&UiElement> {
     })
 }
 
+fn describe_tree(roots: &[UiElement], depth: usize) -> String {
+    if depth > 3 {
+        return "...".to_string();
+    }
+    roots
+        .iter()
+        .map(|element| {
+            let mut out = format!(
+                "{}{}{}",
+                "  ".repeat(depth),
+                element.role,
+                element
+                    .label
+                    .as_deref()
+                    .map(|label| format!(" {label:?}"))
+                    .unwrap_or_default()
+            );
+            if !element.children.is_empty() {
+                out.push_str(&format!(" [{}]", describe_tree(&element.children, depth + 1)));
+            }
+            out
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
 async fn wait_fixture_label(
     adapter: &X11ComputerAdapter,
     pid: &str,
@@ -466,7 +492,9 @@ async fn wait_fixture_label(
     loop {
         match adapter.read_ui_tree(Some(pid)).await {
             Ok(roots) if find_label(&roots, label).is_some() => return roots,
-            Ok(_) => errors.push(format!("label {label:?} not present yet")),
+            Ok(roots) => {
+                errors.push(format!("label {label:?} not in tree: {}", describe_tree(&roots, 0)))
+            }
             Err(error) => errors.push(error.to_string()),
         }
         if Instant::now() >= deadline {

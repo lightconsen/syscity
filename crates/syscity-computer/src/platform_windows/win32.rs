@@ -2726,8 +2726,17 @@ impl CachedLook {
     }
 
     fn resolve(&self, path: &[usize]) -> Option<&NativeEntry> {
+        // The runtime LookStore paths are root-prefixed: [0] is the single
+        // window root and [0, 0] is its first child. The worker resolver
+        // starts at that root entry, so consume the root index before walking
+        // child slots. Treating it as a child slot shifted every lookup one
+        // level down and made valid UIA tokens miss in the real worker.
+        let (&root_slot, child_path) = path.split_first()?;
+        if root_slot != 0 {
+            return None;
+        }
         let mut index = self.root;
-        for &slot in path {
+        for &slot in child_path {
             index = *self.entries.get(index)?.child_entries.get(slot)?;
         }
         self.entries.get(index)

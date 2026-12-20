@@ -93,17 +93,20 @@ async fn wait_tree(
     state_path: &Path,
 ) -> Vec<UiElement> {
     let deadline = Instant::now() + Duration::from_secs(12);
-    let mut last_error: Option<String> = None;
+    let mut errors: Vec<String> = Vec::new();
     loop {
         match adapter.read_ui_tree(Some(APP_TITLE)).await {
             Ok(roots) if find_label(&roots, label).is_some() => return roots,
-            Ok(_) => last_error = Some(format!("label {label:?} not present yet")),
-            Err(error) => last_error = Some(error.to_string()),
+            Ok(_) => errors.push(format!("label {label:?} not present yet")),
+            Err(error) => errors.push(error.to_string()),
         }
         if Instant::now() >= deadline {
             panic!(
                 "Windows fixture tree/label {label:?} did not appear: {}; state={:?}",
-                last_error.as_deref().unwrap_or("no read attempt"),
+                errors
+                    .last()
+                    .map(String::as_str)
+                    .unwrap_or("no read attempt"),
                 read_state(state_path)
             );
         }

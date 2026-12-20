@@ -24,7 +24,8 @@ function Write-FixtureState([string]$Line) {
     [System.IO.File]::AppendAllText($script:StatePath, "$Line`r`n")
 }
 
-$form = New-Object System.Windows.Forms.Form
+$script:form = New-Object System.Windows.Forms.Form
+$form = $script:form
 $form.Text = "Syscity Win Fixture Target"
 $form.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual
 $form.Location = New-Object System.Drawing.Point(180, 180)
@@ -36,9 +37,10 @@ $pressButton.Text = "Press Me"
 $pressButton.AccessibleName = "Press Me"
 $pressButton.Location = New-Object System.Drawing.Point(20, 20)
 $pressButton.Size = New-Object System.Drawing.Size(140, 34)
+$script:pressButton = $pressButton
 $pressButton.Add_Click({
     $script:PressCount += 1
-    $countLabel.Text = "count=$($script:PressCount)"
+    $script:countLabel.Text = "count=$($script:PressCount)"
     Write-FixtureState "press count=$($script:PressCount)"
 })
 
@@ -48,8 +50,8 @@ $renameButton.AccessibleName = "Rename Target"
 $renameButton.Location = New-Object System.Drawing.Point(180, 20)
 $renameButton.Size = New-Object System.Drawing.Size(150, 34)
 $renameButton.Add_Click({
-    $pressButton.Text = "Press Me Changed"
-    $pressButton.AccessibleName = "Press Me Changed"
+    $script:pressButton.Text = "Press Me Changed"
+    $script:pressButton.AccessibleName = "Press Me Changed"
     Write-FixtureState "rename label=Press Me Changed"
 })
 
@@ -58,14 +60,16 @@ $countLabel.Text = "count=0"
 $countLabel.AccessibleName = "Count Label"
 $countLabel.Location = New-Object System.Drawing.Point(20, 66)
 $countLabel.Size = New-Object System.Drawing.Size(220, 24)
+$script:countLabel = $countLabel
 
 $inputField = New-Object System.Windows.Forms.TextBox
 $inputField.Text = "seed"
 $inputField.AccessibleName = "Input Field"
 $inputField.Location = New-Object System.Drawing.Point(20, 100)
 $inputField.Size = New-Object System.Drawing.Size(320, 26)
+$script:inputField = $inputField
 $inputField.Add_TextChanged({
-    Write-FixtureState "text=$($inputField.Text)"
+    Write-FixtureState "text=$($script:inputField.Text)"
 })
 
 $passwordField = New-Object System.Windows.Forms.TextBox
@@ -104,10 +108,10 @@ $form.Controls.AddRange(@(
 ))
 
 $form.Add_Shown({
-    $form.Activate()
-    [SyscityFixtureWin32]::SetForegroundWindow($form.Handle) | Out-Null
-    [SyscityFixtureWin32]::BringWindowToTop($form.Handle) | Out-Null
+    $script:form.Activate()
+    [SyscityFixtureWin32]::SetForegroundWindow($script:form.Handle) | Out-Null
+    [SyscityFixtureWin32]::BringWindowToTop($script:form.Handle) | Out-Null
     Write-FixtureState "ready pid=$PID"
 })
 
-[System.Windows.Forms.Application]::Run($form)
+[System.Windows.Forms.Application]::Run($script:form)

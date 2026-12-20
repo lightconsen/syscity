@@ -348,7 +348,7 @@ every host. Real display behaviour is covered by
 prints a loud `SKIP ...` reason whenever a prerequisite is absent — a green run
 on a headless macOS host does not mean the Linux desktop stack was exercised.
 
-The Linux `Test` CI job runs this suite under `xvfb-run` plus `dbus-run-session`
+The Linux `Linux Live Qualification` CI job runs this suite under `xvfb-run` plus `dbus-run-session`
 with `at-spi-bus-launcher`, `openbox`, `python3-gi`, `gir1.2-atspi-2.0` and
 `gir1.2-gtk-3.0` installed. CI sets `SYSCITY_REQUIRE_LIVE_X11=1` and
 `SYSCITY_REQUIRE_LIVE_ATSPI=1`; with those flags a missing prerequisite fails
