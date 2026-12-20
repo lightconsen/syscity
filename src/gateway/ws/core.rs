@@ -196,6 +196,18 @@ async fn validate_ws_upgrade_request(
             }),
             None => {
                 warn!("WebSocket upgrade rejected: invalid or expired ticket");
+                state
+                    .auth
+                    .audit_log
+                    .log(
+                        crate::security::runtime_audit::AuditEventType::TokenValidation,
+                        "unknown",
+                        "/ws",
+                        false,
+                        "Invalid or expired WebSocket ticket",
+                        Some(serde_json::json!({ "reason": "invalid_ticket" })),
+                    )
+                    .await;
                 Err(unauthorized_upgrade("Unauthorized: the ticket is invalid or expired"))
             }
         };
@@ -229,55 +241,105 @@ async fn validate_ws_upgrade_request(
     //    upgrade, and the desktop build is the primary holder of one of these.
     //    The query fallback is not consulted when the header carried a
     //    credential, so a stale URL cannot shadow it.
-    let agent_token = token_from_header
-        .as_deref()
-        .and_then(|tok| config.security.agent_token_match(tok).map(|m| (m, false)))
-        .or_else(|| {
-            if token_from_header.is_some() {
-                return None;
-            }
-            query_token.and_then(|tok| config.security.agent_token_match(tok).map(|m| (m, true)))
-        });
-    if let Some(((label, entry), came_from_query)) = agent_token {
+    let agent_token_candidate = match token_from_header.as_deref() {
+        Some(tok) => Some((tok, false)),
+        None => query_token.map(|tok| (tok, true)),
+    };
+    let agent_token = match agent_token_candidate {
+        Some((tok, came_from_query)) => {
+            config
+                .security
+                .agent_token_match(tok)
+                .map(|(label, entry)| {
+                    (
+                        label.to_string(),
+                        entry.principal_or_label(label),
+                        entry.agent_id.clone(),
+                        entry.scopes.clone(),
+                        entry.is_active_at(chrono::Utc::now()),
+                        entry.expires_at.clone(),
+                        came_from_query,
+                    )
+                })
+        }
+        None => None,
+    };
+    // Release the config read guard before any audit await below.
+    drop(config);
+    if let Some((label, principal, agent_id, scopes, active, expires_at, came_from_query)) =
+        agent_token
+    {
+        if !active {
+            // Do not fall through to shared_token: an expired agent entry must
+            // stay refused, not become a broader credential.
+            warn!("WebSocket upgrade rejected: agent token '{}' expired", label);
+            state
+                .auth
+                .audit_log
+                .log(
+                    crate::security::runtime_audit::AuditEventType::TokenValidation,
+                    "unknown",
+                    "/ws",
+                    false,
+                    "Expired agent token on WebSocket upgrade",
+                    Some(serde_json::json!({
+                        "reason": "agent_token_expired",
+                        "agent_token_label": label,
+                        "agent_id": agent_id,
+                        "expires_at": expires_at,
+                    })),
+                )
+                .await;
+            return Err(unauthorized_upgrade("Unauthorized: the agent token is expired"));
+        }
         if came_from_query {
             warn_query_token_once();
         }
         info!(
             "WebSocket upgrade authenticated with agent token '{}' (agent '{}')",
-            label, entry.agent_id
+            label, agent_id
         );
         return Ok(WsAuthResult {
-            user_id: UserId::new(entry.principal_or_label(label)),
-            scopes: entry.scopes.clone(),
-            bound_agent: Some(entry.agent_id.clone()),
-            agent_token_label: Some(label.to_string()),
+            user_id: UserId::new(principal),
+            scopes,
+            bound_agent: Some(agent_id),
+            agent_token_label: Some(label),
         });
     }
 
     // 3. Check against shared_token in config
-    if let Some(shared_token) = &config.security.shared_token {
+    let (shared_token, shared_scopes) = {
+        let config = state.config.read().await;
+        (
+            config.security.shared_token.clone(),
+            config.security.shared_token_scopes.clone(),
+        )
+    };
+    if let Some(shared_token) = shared_token.as_deref() {
         // Check Bearer header token
-        if let Some(ref tok) = token_from_header {
-            if tok == shared_token {
-                return Ok(WsAuthResult::unrestricted(
-                    UserId::new("shared"),
-                    config.security.shared_token_scopes.clone(),
-                ));
-            }
+        if token_from_header.as_deref() == Some(shared_token) {
+            return Ok(WsAuthResult::unrestricted(UserId::new("shared"), shared_scopes));
         }
         // Check query parameter token
-        if let Some(qt) = query_token {
-            if qt == shared_token {
-                warn_query_token_once();
-                return Ok(WsAuthResult::unrestricted(
-                    UserId::new("shared"),
-                    config.security.shared_token_scopes.clone(),
-                ));
-            }
+        if query_token == Some(shared_token) {
+            warn_query_token_once();
+            return Ok(WsAuthResult::unrestricted(UserId::new("shared"), shared_scopes));
         }
     }
 
     warn!("WebSocket upgrade rejected: no valid credentials");
+    state
+        .auth
+        .audit_log
+        .log(
+            crate::security::runtime_audit::AuditEventType::TokenValidation,
+            "unknown",
+            "/ws",
+            false,
+            "WebSocket upgrade rejected: no valid credentials",
+            Some(serde_json::json!({ "reason": "invalid_credentials" })),
+        )
+        .await;
     Err(unauthorized_upgrade("Unauthorized: a valid API token is required"))
 }
 
@@ -914,6 +976,42 @@ fn response_frame(res: &WsResponse) -> String {
     .unwrap_or_default()
 }
 
+/// Record a refused WebSocket method in the runtime audit log.
+///
+/// Every authorization/ownership refusal at dispatch goes through here, so an
+/// operator can see which credential tried which method and why it was denied.
+async fn audit_ws_refusal(
+    state: &Arc<GatewayState>,
+    ctx: &RequestContext,
+    method: &str,
+    reason: &str,
+    detail: serde_json::Value,
+) {
+    let mut details = serde_json::Map::new();
+    details.insert("reason".to_string(), serde_json::Value::String(reason.to_string()));
+    details.insert("method".to_string(), serde_json::Value::String(method.to_string()));
+    if let Some(bound) = ctx.bound_agent() {
+        details.insert("bound_agent".to_string(), serde_json::Value::String(bound.to_string()));
+    }
+    if let Some(extra) = detail.as_object() {
+        for (key, value) in extra {
+            details.insert(key.clone(), value.clone());
+        }
+    }
+    state
+        .auth
+        .audit_log
+        .log(
+            crate::security::runtime_audit::AuditEventType::Security,
+            ctx.user_id(),
+            method,
+            false,
+            format!("WebSocket method refused: {reason}"),
+            Some(serde_json::Value::Object(details)),
+        )
+        .await;
+}
+
 async fn dispatch_method(
     req: &WsRequest,
     conn: &Arc<tokio::sync::RwLock<ProtocolConnection>>,
@@ -961,6 +1059,14 @@ async fn dispatch_method(
             // the rejected request (which the store would happily create). The
             // caller already receives the error and reports it itself.
             warn!("Rejected {} for user {}: missing scope {}", req.method, ctx.user_id(), required);
+            audit_ws_refusal(
+                state,
+                &ctx,
+                &req.method,
+                "missing_scope",
+                serde_json::json!({ "required_scope": required }),
+            )
+            .await;
             return error_forbidden(&req.id, required);
         }
     }
@@ -978,6 +1084,14 @@ async fn dispatch_method(
                 ctx.user_id(),
                 bound
             );
+            audit_ws_refusal(
+                state,
+                &ctx,
+                &req.method,
+                "outside_agent_bound_surface",
+                serde_json::json!({ "bound_agent": bound }),
+            )
+            .await;
             return crate::gateway::ws::bound::method_refusal(&req.id, &req.method, bound);
         }
         if let Some(refusal) = crate::gateway::ws::bound::check_params(req, &ctx, state).await {
@@ -987,6 +1101,14 @@ async fn dispatch_method(
                 ctx.user_id(),
                 bound
             );
+            audit_ws_refusal(
+                state,
+                &ctx,
+                &req.method,
+                "outside_agent_binding",
+                serde_json::json!({ "bound_agent": bound }),
+            )
+            .await;
             return refusal;
         }
     }
@@ -1013,6 +1135,14 @@ async fn dispatch_method(
                 crate::gateway::ws::bound::deny_session_not_owned(req, state, &ctx, session_id)
                     .await
             {
+                audit_ws_refusal(
+                    state,
+                    &ctx,
+                    &req.method,
+                    "session_not_owned",
+                    serde_json::json!({ "session_id": session_id }),
+                )
+                .await;
                 return refusal;
             }
         }
@@ -1032,6 +1162,14 @@ async fn dispatch_method(
                 crate::gateway::ws::bound::deny_session_not_owned(req, state, &ctx, &session_id)
                     .await
             {
+                audit_ws_refusal(
+                    state,
+                    &ctx,
+                    &req.method,
+                    "session_not_owned",
+                    serde_json::json!({ "session_id": session_id }),
+                )
+                .await;
                 return refusal;
             }
         }
@@ -1457,6 +1595,7 @@ mod tests {
                 principal: String::new(),
                 agent_id: "alpha".into(),
                 scopes: crate::gateway::config::default_agent_token_scopes(),
+                expires_at: None,
             },
         );
         let state = Arc::new(make_test_state(config).await);
@@ -1485,6 +1624,69 @@ mod tests {
         assert!(validate_ws_upgrade_request(&state, &empty, Some("agent-wrong"), None)
             .await
             .is_err());
+    }
+
+    /// An expired agent token is refused at the upgrade and audited, even if
+    /// a shared token happens to have the same string: falling through would
+    /// widen an expired narrow credential into a broader one.
+    #[tokio::test]
+    async fn an_expired_agent_token_is_refused_and_audited() {
+        let mut config = GatewayConfig::default();
+        config.security.auth_mode = AuthMode::Token;
+        config.security.shared_token = Some("agent-secret".into());
+        config.security.agent_tokens.insert(
+            "alice".into(),
+            crate::gateway::config::AgentTokenEntry {
+                token: "agent-secret".into(),
+                principal: String::new(),
+                agent_id: "alpha".into(),
+                scopes: vec!["read".into()],
+                expires_at: Some("2020-01-01T00:00:00Z".into()),
+            },
+        );
+        let state = Arc::new(make_test_state(config).await);
+
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(axum::http::header::AUTHORIZATION, "Bearer agent-secret".parse().unwrap());
+        let result = validate_ws_upgrade_request(&state, &headers, None, None).await;
+        assert!(result.is_err(), "an expired agent token must not authenticate");
+
+        let entries = state.auth.audit_log.recent(10).await;
+        assert!(
+            entries.iter().any(|e| {
+                !e.allowed
+                    && e.details
+                        .as_ref()
+                        .and_then(|d| d.get("reason"))
+                        .and_then(|v| v.as_str())
+                        == Some("agent_token_expired")
+            }),
+            "expiry must be audit-logged: {entries:?}"
+        );
+    }
+
+    /// A scope refusal is audit-logged with the method and required scope.
+    #[tokio::test]
+    async fn a_scope_refusal_is_audited() {
+        let state = state().await;
+        let conn = make_test_conn(&["read"]);
+        let resp = dispatch_with(&conn, &req("r1", "config.set", None), &state).await;
+        assert!(!resp.ok);
+        assert_eq!(resp.error.as_ref().unwrap().code, "FORBIDDEN");
+
+        let entries = state.auth.audit_log.recent(10).await;
+        assert!(
+            entries.iter().any(|e| {
+                !e.allowed
+                    && e.target == "config.set"
+                    && e.details
+                        .as_ref()
+                        .and_then(|d| d.get("reason"))
+                        .and_then(|v| v.as_str())
+                        == Some("missing_scope")
+            }),
+            "scope refusal must be audit-logged: {entries:?}"
+        );
     }
 
     /// The dispatcher enforces the binding a second time: a method outside the

@@ -844,6 +844,14 @@ pub(crate) async fn start_gateway(
     // Build HTTP router
     let app = build_router(state.clone()).await;
 
+    // Native TLS is loaded before the listener binds, so a bad/missing
+    // certificate fails startup without ever exposing a plaintext endpoint.
+    let tls_acceptor = if config.security.tls.native_enabled() {
+        Some(crate::gateway::tls::load_tls_acceptor(&config.security.tls)?)
+    } else {
+        None
+    };
+
     // Bind to address
     let addr: SocketAddr = format!("{}:{}", config.host, config.port)
         .parse()
@@ -864,7 +872,11 @@ pub(crate) async fn start_gateway(
         }
     })?;
 
-    info!("Gateway control plane listening on ws://{}", addr);
+    if tls_acceptor.is_some() {
+        info!("Gateway control plane listening on wss://{}", addr);
+    } else {
+        info!("Gateway control plane listening on ws://{}", addr);
+    }
 
     // Forward ApprovalRequired events from the tool registry into the Gateway event
     // bus
@@ -1152,15 +1164,21 @@ pub(crate) async fn start_gateway(
     // token fires.  Stuck handles are aborted later by `stop_gateway`
     // (step 12 — abort remaining background tasks) so no separate drain
     // timeout is needed here.
-    let serve =
-        axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>())
-            .with_graceful_shutdown(async move { shutdown_token.cancelled().await });
-    serve
-        .await
-        .map_err(|e| crate::error::SyscityError::ExternalService {
-            source: "Gateway server error".to_string(),
-            cause: Some(Box::new(e)),
-        })?;
+    if let Some(acceptor) = tls_acceptor {
+        crate::gateway::tls::serve_tls(listener, app, acceptor, shutdown_token).await?;
+    } else {
+        let serve = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move { shutdown_token.cancelled().await });
+        serve
+            .await
+            .map_err(|e| crate::error::SyscityError::ExternalService {
+                source: "Gateway server error".to_string(),
+                cause: Some(Box::new(e)),
+            })?;
+    }
 
     Ok(())
 }
@@ -2044,6 +2062,12 @@ pub(crate) async fn build_router(state: Arc<GatewayState>) -> Router {
     // unauthenticated route is a free way to consume memory.
     app.layer(axum::extract::DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
         .layer(cors_layer)
+        // Outermost: a plaintext request behind a TLS proxy is refused before
+        // auth, rate limiting or any handler sees it.
+        .layer(from_fn_with_state(
+            state.clone(),
+            super::middleware::require_tls_middleware,
+        ))
 }
 
 /// Largest accepted HTTP request body (10 MiB). Generous for an OpenAI-style

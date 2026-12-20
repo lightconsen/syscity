@@ -6,6 +6,8 @@
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
 
+use crate::element_index::ActionTarget;
+
 /// A point on screen in logical coordinates (0-1920 range, DPI independent).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Point {
@@ -1290,9 +1292,311 @@ pub enum DeliveryMode {
     Background,
 }
 
+/// A snapshot of the observation a desktop action was chosen against.
+///
+/// This is the shared safety contract between perception and dispatch. A
+/// caller records the binding produced by the most recent observation and
+/// passes it back with a mutating request. Adapters and the desktop authority
+/// may then refuse an action when the window, focus, display or backend
+/// changed after that observation, instead of delivering input to a screen
+/// that no longer exists.
+///
+/// Every extension field is optional so bindings serialized before the
+/// platform plans landed keep deserializing. `coordinate_space_known` is
+/// deliberately fail-closed: an old JSON payload where it is absent reads as
+/// `false` and is treated as unknown rather than as a valid mapping.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ObservationBinding {
+    /// Snapshot id the observation came from, when the adapter indexes one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_id: Option<u64>,
+    /// Monotonic sequence number for the observation in its backend.
+    #[serde(default)]
+    pub observation_seq: u64,
+    /// Backend that produced the observation (`x11_native`, `atspi_worker`,
+    /// `wgc`, `dxgi`, `uia`, `legacy`, ...). Free-form so platform adapters
+    /// can name their native path without a shared enum growing per OS.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<String>,
+    /// Generation of the observing session, when the backend tracks one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_generation: Option<u64>,
+    /// Display the observation covers (platform-defined identifier as text).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_id: Option<String>,
+    /// Bounds of that display in screen points.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_bounds: Option<Rect>,
+    /// Scale factor between captured pixels and screen points.
+    #[serde(default)]
+    pub display_scale: f64,
+    /// Window the observation was taken from, as opaque platform text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_id: Option<String>,
+    /// macOS window number, when the backend reports one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_number: Option<u64>,
+    /// Windows HWND token, when the backend reports one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_hwnd_token: Option<String>,
+    /// Generation of that window handle, when tracked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_generation: Option<u64>,
+    /// Window bounds in screen points.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_bounds: Option<Rect>,
+    /// Owning application pid.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_pid: Option<i32>,
+    /// Generation of that process, when tracked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_generation: Option<u64>,
+    /// Owning application name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_name: Option<String>,
+    /// Window that held focus at capture time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_window: Option<String>,
+    /// Focused window identity at capture time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus_window: Option<String>,
+    /// Whether the pixel-to-point mapping is known for this capture.
+    #[serde(default)]
+    pub coordinate_space_known: bool,
+    /// Capture timestamp in Unix milliseconds, when the backend has one.
+    #[serde(default)]
+    pub captured_at_ms: u64,
+}
+
+impl ObservationBinding {
+    /// Whether this binding names enough context to prove an observation.
+    ///
+    /// A default/legacy binding (no backend, sequence or window) cannot claim
+    /// an observed window; adapters that do not publish a binding return
+    /// `None` instead.
+    pub fn is_known(&self) -> bool {
+        self.backend.is_some()
+            || self.observation_seq > 0
+            || self.snapshot_id.is_some()
+            || self.window_id.is_some()
+            || self.window_number.is_some()
+            || self.window_hwnd_token.is_some()
+    }
+}
+
+/// What an adapter is asked to validate immediately before dispatch.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PreflightRequest {
+    /// The action about to be dispatched.
+    pub action: DesktopAction,
+    /// Resolved target, when the ladder has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<ActionTarget>,
+    /// Observation the action was chosen against.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding: Option<ObservationBinding>,
+    /// Session mutation epoch expected by this dispatch.
+    #[serde(default)]
+    pub expected_epoch: u64,
+}
+
+/// The adapter's answer to a preflight check.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "verdict", rename_all = "snake_case")]
+pub enum PreflightVerdict {
+    /// The action may be dispatched.
+    Proceed,
+    /// The action must not be dispatched; nothing was delivered.
+    Refused(PreflightRefusal),
+}
+
+impl PreflightVerdict {
+    /// The refusal, when the adapter refused.
+    pub fn refusal(&self) -> Option<&PreflightRefusal> {
+        match self {
+            Self::Refused(refusal) => Some(refusal),
+            Self::Proceed => None,
+        }
+    }
+}
+
+/// Why a preflight check refused an action.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreflightRefusal {
+    /// Stable machine-readable reason (`stale_observation`, `occluded`,
+    /// `focus_changed`, `allowlist_unresolved`, ...).
+    pub code: String,
+    /// What the caller must do before trying again.
+    pub recovery: String,
+    /// What was in the way, when the backend can name it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub occluder: Option<Occluder>,
+    /// Application that currently owns the target, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_app: Option<String>,
+}
+
+impl PreflightRefusal {
+    /// Build a refusal with its recovery guidance.
+    pub fn new(code: impl Into<String>, recovery: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
+            recovery: recovery.into(),
+            occluder: None,
+            current_app: None,
+        }
+    }
+
+    /// Attach the occluding element, when one was identified.
+    pub fn with_occluder(mut self, occluder: Occluder) -> Self {
+        self.occluder = Some(occluder);
+        self
+    }
+
+    /// Attach the application the platform currently sees.
+    pub fn with_current_app(mut self, app: impl Into<String>) -> Self {
+        self.current_app = Some(app.into());
+        self
+    }
+
+    /// A one-line explanation suitable for an `ActionResult` message.
+    pub fn summary(&self) -> String {
+        let mut line = format!("{} — {}", self.code, self.recovery);
+        if let Some(occluder) = &self.occluder {
+            line.push_str(&format!(" (occluded by {})", occluder.summary()));
+        }
+        if let Some(app) = &self.current_app {
+            line.push_str(&format!(" (current app: {app})"));
+        }
+        line
+    }
+}
+
+/// The lifecycle of held input (keys or pointer buttons still down).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CleanupState {
+    /// The action never held input, or cleanup is unnecessary.
+    #[default]
+    NotNeeded,
+    /// Held input was released and confirmed.
+    Completed,
+    /// Held input may still be down; new input is blocked until cleanup.
+    Pending,
+    /// An attempt to release held input failed; still blocked.
+    Failed,
+    /// The backend cannot say whether input is still held; still blocked.
+    Unknown,
+}
+
+impl CleanupState {
+    /// Whether this state permits new input.
+    pub fn permits_input(self) -> bool {
+        matches!(self, Self::NotNeeded | Self::Completed)
+    }
+}
+
+/// The ledger entry for input that this session may still be holding down.
+///
+/// A drag or a chord leaves a button or key pressed if the driving task is
+/// cancelled, times out or panics mid-gesture. The next action must not be
+/// delivered into that state; the originating owner/backend is the only one
+/// allowed to release it. This is checkpointable so resume blocks input until
+/// cleanup is confirmed rather than replaying.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct HeldInputState {
+    /// Keys currently believed held, in press order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keys: Vec<String>,
+    /// Pointer buttons currently believed held (`left`, `right`, ...).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub buttons: Vec<String>,
+    /// Cleanup lifecycle.
+    #[serde(default)]
+    pub cleanup: CleanupState,
+    /// Session owner expected to release the input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    /// Backend that pressed the input; only it may release it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<String>,
+    /// Observation current when the held input was pressed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observation: Option<ObservationBinding>,
+}
+
+impl HeldInputState {
+    /// Whether any key or button is recorded as held.
+    pub fn has_held(&self) -> bool {
+        !self.keys.is_empty() || !self.buttons.is_empty()
+    }
+
+    /// Whether new input must be refused until cleanup succeeds.
+    pub fn blocks_input(&self) -> bool {
+        !self.cleanup.permits_input()
+            || (self.has_held() && self.cleanup != CleanupState::Completed)
+    }
+
+    /// Whether cleanup is outstanding.
+    pub fn pending(&self) -> bool {
+        matches!(
+            self.cleanup,
+            CleanupState::Pending | CleanupState::Failed | CleanupState::Unknown
+        )
+    }
+
+    /// Record that input was pressed and needs cleanup if the gesture does not
+    /// finish cleanly.
+    pub fn record_held(
+        &mut self,
+        owner: Option<String>,
+        backend: Option<String>,
+        key: Option<String>,
+        button: Option<String>,
+    ) {
+        self.owner = owner;
+        self.backend = backend;
+        self.cleanup = CleanupState::Pending;
+        if let Some(key) = key {
+            if !self.keys.contains(&key) {
+                self.keys.push(key);
+            }
+        }
+        if let Some(button) = button {
+            if !self.buttons.contains(&button) {
+                self.buttons.push(button);
+            }
+        }
+    }
+
+    /// Clear the ledger after cleanup is confirmed.
+    pub fn mark_completed(&mut self) {
+        self.keys.clear();
+        self.buttons.clear();
+        self.cleanup = CleanupState::Completed;
+    }
+
+    /// Mark a cleanup attempt failed or unknown; input stays blocked.
+    pub fn mark_blocked(&mut self, cleanup: CleanupState) {
+        self.cleanup = if matches!(
+            cleanup,
+            CleanupState::Pending | CleanupState::Failed | CleanupState::Unknown
+        ) {
+            cleanup
+        } else {
+            CleanupState::Unknown
+        };
+    }
+
+    /// Whether new input is allowed. An empty fresh state allows input.
+    pub fn permits_input(&self) -> bool {
+        !self.blocks_input()
+    }
+}
+
 /// Evidence attached to an action result: which rung ran and what it
 /// established.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ActionEvidence {
     pub rung: Rung,
     pub effect: ActionEffect,
@@ -1323,6 +1627,32 @@ pub struct ActionEvidence {
     /// click did nothing" and "the click went to the dialog on top".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub occluder: Option<Occluder>,
+    /// Held-input cleanup status for this action.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleanup: Option<CleanupState>,
+    /// Whether the action reached native dispatch. `Some(false)` means it
+    /// was refused or failed before calling the backend.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispatched: Option<bool>,
+    /// Whether a side effect may have happened even though the result is
+    /// uncertain. When true a caller must re-observe, never auto-retry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mutation_may_have_occurred: Option<bool>,
+    /// A prefix of input that the backend accepted before an error/timeout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted_prefix: Option<String>,
+    /// Native backend that handled the action (`x11`, `wgc`, `uia`, ...).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_backend: Option<String>,
+    /// Preflight refusal that stopped the action before dispatch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preflight_refusal: Option<PreflightRefusal>,
+    /// Observation binding the action was dispatched against.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observation: Option<ObservationBinding>,
+    /// Session mutation epoch when the action was considered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mutation_epoch: Option<u64>,
 }
 
 /// Something other than the target that receives events at the action point.
@@ -1407,7 +1737,59 @@ impl ActionEvidence {
             tried: Vec::new(),
             recovery: None,
             occluder: None,
+            cleanup: None,
+            dispatched: None,
+            mutation_may_have_occurred: None,
+            accepted_prefix: None,
+            native_backend: None,
+            preflight_refusal: None,
+            observation: None,
+            mutation_epoch: None,
         }
+    }
+
+    /// Attach the held-input cleanup status.
+    pub fn with_cleanup(mut self, cleanup: CleanupState) -> Self {
+        self.cleanup = Some(cleanup);
+        self
+    }
+
+    /// Mark whether native dispatch was attempted.
+    pub fn with_dispatched(mut self, dispatched: bool) -> Self {
+        self.dispatched = Some(dispatched);
+        self
+    }
+
+    /// Mark an uncertain mutation: delivery is uncertain and retrying is
+    /// unsafe unless the caller re-observes.
+    pub fn with_uncertain_mutation(mut self, accepted_prefix: Option<String>) -> Self {
+        self.delivery = DeliveryDisposition::DeliveryUncertain;
+        self.retry = RetryDisposition::Unsafe;
+        self.dispatched = Some(true);
+        self.mutation_may_have_occurred = Some(true);
+        if accepted_prefix.is_some() {
+            self.accepted_prefix = accepted_prefix;
+        }
+        self
+    }
+
+    /// Attach a preflight refusal.
+    pub fn with_preflight_refusal(mut self, refusal: PreflightRefusal) -> Self {
+        self.preflight_refusal = Some(refusal);
+        self
+    }
+
+    /// Attach the observation and mutation epoch this action was judged on.
+    pub fn with_observation(mut self, binding: Option<ObservationBinding>, epoch: u64) -> Self {
+        self.observation = binding;
+        self.mutation_epoch = Some(epoch);
+        self
+    }
+
+    /// Attach the native backend name.
+    pub fn with_native_backend(mut self, backend: impl Into<String>) -> Self {
+        self.native_backend = Some(backend.into());
+        self
     }
 
     /// Record how far the action got, and derive retry safety from it.

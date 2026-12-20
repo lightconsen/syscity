@@ -259,7 +259,12 @@ async fn test_remote_gateway(
     tls: Option<bool>,
 ) -> Result<String, String> {
     let tls = tls.unwrap_or(false);
-    let scheme = if tls { "https" } else { "http" };
+    if !tls {
+        return Err("Plaintext remote connections are refused: enable TLS (https / wss). \
+                    The gateway token and desktop control cannot cross the network in the clear."
+            .to_string());
+    }
+    let scheme = "https";
     // 1. Liveness (no auth needed — /live is in the public tier).
     if !gateway_healthy(&host, port, tls).await {
         return Err(format!(
@@ -467,7 +472,16 @@ pub fn run() {
     // mobile (loopback is shared between apps) and none on desktop.
     let conn = connection::load_connection();
     let gateway_token: Option<String> = match conn.mode {
-        ConnectionMode::Remote => conn.token,
+        // Never hand an invalid (e.g. plaintext remote) credential to the
+        // frontend before the startup task has even refused the connection.
+        ConnectionMode::Remote => {
+            if let Err(reason) = conn.validate() {
+                eprintln!("Refusing remote connection: {reason}");
+                None
+            } else {
+                conn.token
+            }
+        }
         ConnectionMode::Local => {
             #[cfg(mobile)]
             {
@@ -558,7 +572,21 @@ pub fn run() {
             let conn = connection::load_connection();
             match conn.mode {
                 ConnectionMode::Remote => {
-                    // Remote mode: connect to the configured gateway.
+                    // Remote mode: connect to the configured gateway. Validate
+                    // first so a legacy/plaintext config is refused with a
+                    // clear message, never dialed and never given a token.
+                    if let Err(reason) = conn.validate() {
+                        eprintln!("Refusing remote connection: {reason}");
+                        let mut s = state.lock().await;
+                        s.gateway_port = conn.port;
+                        s.gateway_base = connection::remote_base(&conn);
+                        s.gateway_token = None;
+                        drop(s);
+                        if let Err(e) = handle.emit("gateway-down", reason) {
+                            eprintln!("Failed to emit gateway-down: {e}");
+                        }
+                        return;
+                    }
                     let base = connection::remote_base(&conn);
                     eprintln!("Connecting to remote Syscity Gateway at {}", base);
                     if !gateway_healthy(&conn.host, conn.port, conn.tls).await {
@@ -929,6 +957,13 @@ async fn watch_reused_gateway(
 /// Watch a remote gateway and keep the frontend in sync when it drops and
 /// recovers. No local fallback — the user explicitly chose remote.
 async fn watch_remote_gateway(handle: tauri::AppHandle, conn: ConnectionConfig) {
+    if !conn.tls {
+        eprintln!(
+            "Refusing to watch plaintext remote gateway {}: TLS is required",
+            connection::remote_base(&conn)
+        );
+        return;
+    }
     let probe_interval = std::time::Duration::from_secs(10);
     let base = connection::remote_base(&conn);
     loop {
@@ -1187,4 +1222,25 @@ fn setup_tray_and_menu(app: &mut tauri::App) -> Result<(), Box<dyn std::error::E
         .build(handle)?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A plaintext probe must be refused before any socket is opened, so a
+    /// missing `tls` flag cannot silently downgrade the client to HTTP/WS.
+    #[tokio::test]
+    async fn test_remote_gateway_refuses_plaintext() {
+        let err = test_remote_gateway("127.0.0.1".into(), 1, None, None)
+            .await
+            .expect_err("default/plaintext probe must be refused");
+        assert!(err.contains("TLS"), "{err}");
+        assert!(err.contains("https") && err.contains("wss"), "{err}");
+
+        let err = test_remote_gateway("127.0.0.1".into(), 1, None, Some(false))
+            .await
+            .expect_err("explicit plaintext probe must be refused");
+        assert!(err.contains("TLS"), "{err}");
+    }
 }

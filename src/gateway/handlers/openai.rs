@@ -43,11 +43,47 @@ pub async fn openai_chat_completions_handler(
         req.model = query_model;
     }
 
+    // REST routes enforce the same scope vocabulary as the WS dispatcher: a
+    // credential minted with only `read` must not reach a completion just
+    // because this route is HTTP rather than a WS method.
+    let auth_ctx = auth.map(|Extension(ctx)| ctx);
+    if let Some(ctx) = &auth_ctx {
+        if !crate::gateway::protocol::scopes_allow(&ctx.scopes, "chat.send") {
+            warn!(
+                "Rejected POST /v1/chat/completions for user {}: missing scope 'chat'",
+                ctx.user_id
+            );
+            state
+                .auth
+                .audit_log
+                .log(
+                    crate::security::runtime_audit::AuditEventType::Security,
+                    &ctx.user_id,
+                    "/v1/chat/completions",
+                    false,
+                    "REST request refused: missing scope 'chat'",
+                    Some(serde_json::json!({
+                        "reason": "missing_scope",
+                        "required_scope": crate::gateway::protocol::SCOPE_CHAT,
+                        "method": "POST",
+                        "path": "/v1/chat/completions",
+                        "bound_agent": ctx.bound_agent.as_deref(),
+                    })),
+                )
+                .await;
+            return error_body(
+                StatusCode::FORBIDDEN,
+                "permission_error",
+                "token lacks the 'chat' scope",
+            );
+        }
+    }
+
     // An agent access token narrows the whole credential to one agent. This
     // route is `mode: "agent"` by default and used to hardcode the literal
     // `"default"`, so the one REST surface that reaches the agent loop was the
     // one place a bound credential could still reach somebody else's agent.
-    let bound_agent = auth.and_then(|Extension(ctx)| ctx.bound_agent);
+    let bound_agent = auth_ctx.and_then(|ctx| ctx.bound_agent);
 
     match req.effective_mode() {
         OpenAiMode::Raw => raw_completion(state, req).await,
@@ -632,6 +668,46 @@ mod tests {
         assert_eq!(status, StatusCode::BAD_GATEWAY);
         assert_eq!(json["error"]["type"], "upstream_error");
         assert_ne!(json["error"]["message"], "No agent 'default' available");
+    }
+
+    /// A credential without the `chat` scope must not reach completions over
+    /// REST just because this route is HTTP rather than a WS method, and the
+    /// refusal is audit-logged.
+    #[tokio::test]
+    async fn a_read_only_credential_is_refused_and_audited() {
+        let state = state().await;
+        let ctx = crate::gateway::middleware::RestAuthContext {
+            user_id: "reader".to_string(),
+            scopes: vec!["read".to_string()],
+            bound_agent: None,
+            agent_token_label: None,
+        };
+        let resp = openai_chat_completions_handler(
+            State(state.clone()),
+            Query(ModelOverrideQuery { model: None }),
+            HeaderMap::new(),
+            Some(Extension(ctx)),
+            req("gpt-4o", vec![user_msg("hello")], false),
+        )
+        .await;
+        let (status, json) = body_json(resp).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(json["error"]["type"], "permission_error");
+        assert!(json["error"]["message"].as_str().unwrap().contains("chat"));
+
+        let entries = state.auth.audit_log.recent(10).await;
+        assert!(
+            entries.iter().any(|e| {
+                !e.allowed
+                    && e.target == "/v1/chat/completions"
+                    && e.details
+                        .as_ref()
+                        .and_then(|d| d.get("reason"))
+                        .and_then(|v| v.as_str())
+                        == Some("missing_scope")
+            }),
+            "scope refusal must be audit-logged: {entries:?}"
+        );
     }
 
     /// The one REST surface that reaches the agent loop must not be the hole

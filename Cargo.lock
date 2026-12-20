@@ -8377,6 +8377,8 @@ dependencies = [
  "hf-hub",
  "hmac",
  "http",
+ "hyper",
+ "hyper-util",
  "image",
  "insta",
  "ipnet",

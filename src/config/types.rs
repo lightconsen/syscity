@@ -570,6 +570,10 @@ pub struct ComputerConfig {
     /// Per-run cost ceilings. A run is one goal, start to finish.
     #[serde(default)]
     pub budget: RunBudgetConfig,
+    /// Optional goal-level Assessor. Disabled by default; when enabled it
+    /// reviews typed evidence once at completion, never per step.
+    #[serde(default)]
+    pub assessor: crate::computer::AssessorConfig,
     /// Largest image width sent to the model, in pixels.
     ///
     /// Deliberately separate from [`crate::computer::screenshot_encoder`]'s
@@ -814,6 +818,7 @@ impl Default for ComputerConfig {
             perception: None,
             vision: VisionConfig::default(),
             budget: RunBudgetConfig::default(),
+            assessor: crate::computer::AssessorConfig::default(),
             screenshot_max_width: default_screenshot_max_width(),
             screenshot_format: default_screenshot_format(),
             screenshot_jpeg_quality: default_screenshot_jpeg_quality(),

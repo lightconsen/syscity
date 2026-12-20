@@ -45,6 +45,7 @@ pub use state::*;
 
 pub mod task_registry;
 pub use task_registry::*;
+pub mod tls;
 
 pub mod acp_ext;
 pub use acp_ext::*;
@@ -973,6 +974,32 @@ impl Gateway {
 /// Called on the gateway startup path as well as from the auth CLI: a
 /// misconfiguration that leaves the gateway open used to be silent.
 pub(crate) fn validate_auth_config(config: &GatewayConfig) -> crate::Result<()> {
+    // Remote clients must not reach a plaintext control plane: a bearer token
+    // and every tool result would cross the network in the clear. A
+    // non-loopback bind therefore requires the native TLS listener; a reverse
+    // proxy deployment stays on loopback and marks itself behind_tls_proxy, in
+    // which case the middleware refuses requests without X-Forwarded-Proto: https.
+    config.security.tls.validate().map_err(|message| {
+        crate::error::SyscityError::Validation(format!("security.tls: {message}"))
+    })?;
+    let loopback_bind = crate::gateway::auth::ws_origin::is_loopback_bind(&config.host);
+    if config.security.tls.behind_tls_proxy && !loopback_bind {
+        return Err(crate::error::SyscityError::Validation(format!(
+            "security.tls.behind_tls_proxy is set but the gateway binds {} — the proxy must \
+             reach the gateway over loopback. Bind 127.0.0.1, or configure native TLS \
+             (security.tls.cert_path/key_path) for the remote interface.",
+            config.host
+        )));
+    }
+    if !loopback_bind && !config.security.tls.native_enabled() {
+        return Err(crate::error::SyscityError::Validation(format!(
+            "gateway binds {} without TLS — remote Desktop/client connections must use HTTPS/WSS, \
+             never plaintext. Set security.tls.cert_path and security.tls.key_path for the native \
+             TLS listener, or bind 127.0.0.1 with security.tls.behind_tls_proxy = true behind a \
+             TLS-terminating reverse proxy.",
+            config.host
+        )));
+    }
     // An agent access token is only checked when something checks tokens at
     // all. Under `auth_mode = "none"` the middleware short-circuits before any
     // token, so an entry there would authenticate nobody while looking, in the
@@ -1013,6 +1040,12 @@ pub(crate) fn validate_auth_config(config: &GatewayConfig) -> crate::Result<()> 
                 return Err(crate::error::SyscityError::Validation(format!(
                     "security.agent_tokens.{label} has no agent_id. An agent token must name the \
                      one agent it reaches."
+                )));
+            }
+            if let Err(reason) = entry.expiry() {
+                return Err(crate::error::SyscityError::Validation(format!(
+                    "security.agent_tokens.{label} has an invalid expires_at: {reason}. Use an \
+                     RFC 3339 timestamp such as 2030-01-01T00:00:00Z."
                 )));
             }
             // Compared exactly as `agent_token_match` compares them: that

@@ -22,9 +22,10 @@ use serde_json::{json, Value};
 use crate::element_index::{parse_element_id, ActionTarget, ResolveError, SnapshotCache};
 use crate::remote::{envelope_error, parse_json, string_field, RemoteDesktopConfig, Transport};
 use crate::{
-    canonical_key, ActionResult, ClickTarget, ComputerAdapter, ComputerError, DesktopAction,
-    DisplayGeometry, DisplayInfo, MouseButton, Rect, Result, Screenshot, ScrollDirection, Tri,
-    UiElement, WaitCondition,
+    canonical_key, ActionResult, CleanupState, ClickTarget, ComputerAdapter, ComputerError,
+    DesktopAction, DisplayGeometry, DisplayInfo, IsolationObservation, IsolationTarget,
+    MouseButton, ObservationBinding, PreflightRequest, PreflightVerdict, Rect, Result, Screenshot,
+    ScrollDirection, Tri, UiElement, WaitCondition,
 };
 
 const SCREENSHOT_PATH: &str = "/screenshot";
@@ -67,10 +68,13 @@ pub struct OsworldDesktop {
     executed: tokio::sync::Mutex<Vec<String>>,
     /// `None` means "run it on the VM", which is the benchmark's normal shape.
     sink: Option<std::sync::Arc<dyn ActionSink>>,
+    /// Published observation and live-geometry preflight for the isolated VM.
+    isolation: IsolationObservation,
 }
 
 impl OsworldDesktop {
     pub fn new(config: RemoteDesktopConfig) -> Result<Self> {
+        let display_id = config.base_url.trim_end_matches('/').to_string();
         let transport = Transport::new(&config)?;
         Ok(Self {
             transport,
@@ -79,6 +83,7 @@ impl OsworldDesktop {
             screenshot_ttl: config.screenshot_ttl,
             executed: tokio::sync::Mutex::new(Vec::new()),
             sink: None,
+            isolation: IsolationObservation::new(IsolationTarget::OsworldVm, display_id),
         })
     }
 
@@ -109,6 +114,16 @@ impl OsworldDesktop {
 
     async fn store_screenshot(&self, shot: &Screenshot) {
         *self.shot.lock().await = Some((Instant::now(), shot.clone()));
+        if shot.width > 0 && shot.height > 0 {
+            // OSWorld captures and clicks in one pixel space, so the capture
+            // is a full-display observation and the mapping is the identity.
+            self.isolation.record_capture(
+                Rect::new(0, 0, shot.width, shot.height),
+                1.0,
+                true,
+                None,
+            );
+        }
     }
 
     /// A screen change makes every cached frame a picture of the past. The
@@ -116,6 +131,7 @@ impl OsworldDesktop {
     /// this invalidation is what keeps "the click worked" observable at all.
     async fn invalidate_screenshot(&self) {
         *self.shot.lock().await = None;
+        self.isolation.clear();
     }
 
     /// Capture the screen without consulting or filling the cache.
@@ -247,10 +263,17 @@ impl ComputerAdapter for OsworldDesktop {
             tracing::debug!("remote desktop reads the whole AT-SPI desktop; `app` is advisory");
         }
         let roots = self.fetch_tree().await?;
-        Ok(self.snapshots.store(roots, None).await.roots)
+        let snapshot = self.snapshots.store(roots, None).await;
+        self.isolation.record_tree(Some(snapshot.id));
+        Ok(snapshot.roots)
     }
 
     async fn execute(&self, action: DesktopAction) -> Result<ActionResult> {
+        if action.needs_input_lock() {
+            // Every effectful action invalidates the observation before any
+            // early error or resolution path can leave a stale one behind.
+            self.isolation.clear();
+        }
         match action {
             DesktopAction::Screenshot { region } => {
                 let shot = self.screenshot(region).await?;
@@ -408,6 +431,27 @@ impl ComputerAdapter for OsworldDesktop {
         Ok(DisplayGeometry::new(vec![DisplayInfo::new(0, 0, width, height)
             .primary()
             .named("remote")]))
+    }
+
+    fn observation_binding(&self) -> Option<ObservationBinding> {
+        self.isolation.binding()
+    }
+
+    fn isolation_target(&self) -> IsolationTarget {
+        self.isolation.target()
+    }
+
+    async fn preflight(&self, request: &PreflightRequest) -> Result<PreflightVerdict> {
+        // Query the VM's live screen size: a changed size means the capture's
+        // coordinates no longer describe what a click would hit.
+        let live = self.display_geometry().await;
+        Ok(self.isolation.evaluate_preflight(request, live))
+    }
+
+    async fn cleanup_input(&self, _binding: Option<&ObservationBinding>) -> Result<CleanupState> {
+        // The VM HTTP API exposes no pointer/button state to confirm release;
+        // an interrupted gesture stays blocked rather than being assumed clear.
+        Ok(CleanupState::Unknown)
     }
 }
 
@@ -935,6 +979,7 @@ mod tests {
     struct FakeVm {
         screens: std::sync::Mutex<usize>,
         commands: std::sync::Mutex<Vec<String>>,
+        screen_size: std::sync::Mutex<(u32, u32)>,
         fail_execute: bool,
     }
 
@@ -959,8 +1004,11 @@ mod tests {
         TREE.to_string()
     }
 
-    async fn screen_size_handler() -> axum::Json<Value> {
-        axum::Json(json!({ "output": { "width": 1280, "height": 800 }, "error": null }))
+    async fn screen_size_handler(
+        axum::extract::State(state): axum::extract::State<std::sync::Arc<FakeVm>>,
+    ) -> axum::Json<Value> {
+        let (width, height) = *state.screen_size.lock().unwrap();
+        axum::Json(json!({ "output": { "width": width, "height": height }, "error": null }))
     }
 
     async fn execute_handler(
@@ -985,6 +1033,7 @@ mod tests {
         let state = std::sync::Arc::new(FakeVm {
             screens: std::sync::Mutex::new(0),
             commands: std::sync::Mutex::new(Vec::new()),
+            screen_size: std::sync::Mutex::new((1280, 800)),
             fail_execute,
         });
         let app = axum::Router::new()
@@ -1274,5 +1323,91 @@ mod tests {
     fn a_screen_size_envelope_may_be_a_stringified_object() {
         let body = br#"{"output": "{\"width\": 1024, \"height\": 768}", "error": null}"#;
         assert_eq!(parse_screen_size(Some("application/json"), body).unwrap(), (1024, 768));
+    }
+
+    fn preflight_request(binding: Option<ObservationBinding>) -> PreflightRequest {
+        PreflightRequest {
+            action: DesktopAction::Hover {
+                target: ClickTarget::Coordinate(Point::new(5, 5)),
+            },
+            target: None,
+            binding,
+            expected_epoch: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn an_osworld_target_requires_an_observation_before_acting() {
+        let (url, vm) = start_fake_vm(false).await;
+        let desktop = desktop(&url);
+
+        assert_eq!(desktop.isolation_target(), IsolationTarget::OsworldVm);
+        assert!(desktop.observation_binding().is_none());
+        let verdict = desktop.preflight(&preflight_request(None)).await.unwrap();
+        assert_eq!(verdict.refusal().expect("refusal").code, "isolated_observation_required");
+        assert!(vm.commands.lock().unwrap().is_empty(), "nothing was dispatched");
+        assert_eq!(desktop.cleanup_input(None).await.unwrap(), CleanupState::Unknown);
+    }
+
+    #[tokio::test]
+    async fn a_full_capture_publishes_a_vm_binding_that_tracks_live_geometry() {
+        let (url, vm) = start_fake_vm(false).await;
+        let desktop = desktop(&url);
+
+        desktop.screenshot(None).await.unwrap();
+        let binding = desktop.observation_binding().expect("binding");
+        assert_eq!(binding.backend.as_deref(), Some("osworld_vm"));
+        assert_eq!(binding.display_id.as_deref(), Some(url.as_str()));
+        assert_eq!(binding.display_bounds, Some(Rect::new(0, 0, 1280, 800)));
+        assert!(binding.coordinate_space_known);
+        assert_eq!(binding.observation_seq, 1);
+
+        let verdict = desktop
+            .preflight(&preflight_request(Some(binding.clone())))
+            .await
+            .unwrap();
+        assert_eq!(verdict, PreflightVerdict::Proceed);
+
+        // The VM's screen resolution changes after the capture: the binding
+        // is stale against live geometry and preflight refuses.
+        *vm.screen_size.lock().unwrap() = (1024, 768);
+        let verdict = desktop
+            .preflight(&preflight_request(Some(binding.clone())))
+            .await
+            .unwrap();
+        assert_eq!(verdict.refusal().expect("refusal").code, "isolated_display_changed");
+        *vm.screen_size.lock().unwrap() = (1280, 800);
+
+        // An effectful action clears the observation before it dispatches.
+        desktop
+            .execute(DesktopAction::Click {
+                target: ClickTarget::Coordinate(Point::new(5, 6)),
+                button: MouseButton::Left,
+            })
+            .await
+            .unwrap();
+        assert!(desktop.observation_binding().is_none());
+        let verdict = desktop
+            .preflight(&preflight_request(Some(binding)))
+            .await
+            .unwrap();
+        assert_eq!(verdict.refusal().expect("refusal").code, "isolated_observation_required");
+    }
+
+    #[tokio::test]
+    async fn a_tree_read_alone_is_not_a_complete_vm_observation() {
+        let (url, _vm) = start_fake_vm(false).await;
+        let desktop = desktop(&url);
+
+        desktop.read_ui_tree(None).await.unwrap();
+        let binding = desktop.observation_binding().expect("tree binding");
+        assert_eq!(binding.backend.as_deref(), Some("osworld_vm"));
+        assert!(binding.snapshot_id.is_some());
+        assert!(binding.display_bounds.is_none());
+        let verdict = desktop
+            .preflight(&preflight_request(Some(binding)))
+            .await
+            .unwrap();
+        assert_eq!(verdict.refusal().expect("refusal").code, "isolated_observation_incomplete");
     }
 }

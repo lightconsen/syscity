@@ -70,6 +70,7 @@ async fn start_isolation_gateway(port: u16) -> (String, String, String) {
             principal: String::new(),
             agent_id: "alice-bot".to_string(),
             scopes: syscity::gateway::config::default_agent_token_scopes(),
+            expires_at: None,
         },
     );
 

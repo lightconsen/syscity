@@ -67,6 +67,20 @@ pub fn android_app(serial: &str, package: &str) -> String {
     format!("android-app:{serial}:{package}")
 }
 
+/// Who holds a target lease and what they are doing with it.
+///
+/// Kept optional and opaque so the existing `lock_across_processes(key)` API
+/// stays source-compatible for the platform tools.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TargetLeaseMeta {
+    /// Session / task owner holding the target.
+    pub owner: Option<String>,
+    /// Session identity, when different from the owner.
+    pub session: Option<String>,
+    /// Mutation epoch this lease was taken for.
+    pub epoch: Option<u64>,
+}
+
 /// One target's lock, held until dropped.
 ///
 /// Two layers, because they answer two different questions. The
@@ -84,12 +98,34 @@ pub struct TargetLease {
     _file: Option<crate::platform_tools::file_lock::FileLock>,
     /// The key, for diagnostics.
     key: String,
+    /// Holder metadata, for diagnostics and cleanup ownership.
+    meta: TargetLeaseMeta,
 }
 
 impl TargetLease {
     /// The target this lease is on.
     pub fn key(&self) -> &str {
         &self.key
+    }
+
+    /// Holder metadata, when the lease was taken with any.
+    pub fn meta(&self) -> &TargetLeaseMeta {
+        &self.meta
+    }
+
+    /// Owner that took the lease, when known.
+    pub fn owner(&self) -> Option<&str> {
+        self.meta.owner.as_deref()
+    }
+
+    /// Session that took the lease, when known.
+    pub fn session(&self) -> Option<&str> {
+        self.meta.session.as_deref()
+    }
+
+    /// Mutation epoch this lease was taken for, when known.
+    pub fn epoch(&self) -> Option<u64> {
+        self.meta.epoch
     }
 
     /// Whether the cross-process half was taken.
@@ -251,6 +287,17 @@ impl TargetLocks {
     /// [`TargetLease::is_process_wide`] rather than silently swallowed. What
     /// must not happen is proceeding as if the file lock were held.
     pub async fn lock_across_processes(&self, key: &str) -> TargetLease {
+        self.lock_across_processes_with_meta(key, TargetLeaseMeta::default())
+            .await
+    }
+
+    /// Like [`lock_across_processes`](Self::lock_across_processes), recording
+    /// who holds the target lease and at which mutation epoch.
+    pub async fn lock_across_processes_with_meta(
+        &self,
+        key: &str,
+        meta: TargetLeaseMeta,
+    ) -> TargetLease {
         let local = self.lock_named(key).await;
         let file = match crate::platform_tools::file_lock::FileLock::acquire(
             crate::platform_tools::file_lock::lock_path(key),
@@ -273,6 +320,7 @@ impl TargetLocks {
             _local: Some(local),
             _file: file,
             key: key.to_string(),
+            meta,
         }
     }
 }

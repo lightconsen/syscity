@@ -147,8 +147,9 @@ impl ComputerTool {
                     // across calls, and a ceiling set here would belong to
                     // whichever call happened to create it. The per-call
                     // budget is passed to `execute_with_budget` instead.
-                    let mut session = ComputerSession::new(adapter).with_config(
-                        crate::computer::session::SessionConfig {
+                    let mut session = ComputerSession::new(adapter)
+                        .with_desktop_authority(crate::computer::DesktopAuthority::global().clone())
+                        .with_config(crate::computer::session::SessionConfig {
                             delivery,
                             allow_apps: self.allow_apps.as_ref().clone(),
                             read_back: self.read_back.clone(),
@@ -162,8 +163,7 @@ impl ComputerTool {
                             approved_by: "computer".to_string(),
                             conversation_id: conversation.clone(),
                             ..Default::default()
-                        },
-                    );
+                        });
                     if !self.snapshot_paths.is_empty() {
                         match crate::computer::RollbackManager::new() {
                             Ok(manager) => {

@@ -80,6 +80,14 @@ impl ComputerSession {
             None => self.step_budget(),
         };
         let mutating = is_screen_mutating_action(&action);
+        // Isolated targets (SSH remote, OSWorld VM, Xvfb headless) are held to
+        // the same governance even for effectful actions that do not change
+        // the screen: approval provenance, held-input tracking, admission,
+        // preflight and mutation-epoch advancement. Locally, non-mutating
+        // actions keep their historical direct-dispatch path.
+        let isolation = self.adapter.isolation_target();
+        let effectful = action.needs_input_lock();
+        let guarded = mutating || (isolation.is_isolated() && effectful);
         // A baseline is only worth taking when the step will compare against
         // it. In a batch, only the last action is observed.
         let watch_screen = mutating && observed;
@@ -120,6 +128,63 @@ impl ComputerSession {
                     &budget,
                 )
                 .await);
+        }
+
+        // An isolated target may only be driven with approval provenance.
+        // Empty `approved_by` means the session was built outside an approved
+        // call; effectful actions on a remote/VM/headless target must not
+        // therefore become a way around the approval gate.
+        if isolation.is_isolated() && effectful && self.config.approved_by.trim().is_empty() {
+            let binding = self.observation_binding().await;
+            let epoch = self.mutation_epoch().await;
+            let refusal = PreflightRefusal::new(
+                "isolation_approval_required",
+                format!(
+                    "acting on the isolated target ({}) requires approval provenance; run \
+                     through an approved computer tool or run before touching it",
+                    isolation.label()
+                ),
+            );
+            return Ok(self
+                .preflight_refused_outcome(
+                    action,
+                    Rung::AxAction,
+                    refusal,
+                    Vec::new(),
+                    binding,
+                    epoch,
+                    0,
+                    &budget,
+                )
+                .await);
+        }
+
+        // Held input from an interrupted/cancelled gesture blocks new input
+        // until cleanup is confirmed. Try cleanup once; if it still is not
+        // confirmed, refuse before snapshots or dispatch.
+        if guarded && !self.input_ready().await {
+            self.cleanup_held_input().await;
+            if !self.input_ready().await {
+                let binding = self.observation_binding().await;
+                let epoch = self.mutation_epoch().await;
+                let refusal = PreflightRefusal::new(
+                    "held_input_pending",
+                    "held input from an earlier interrupted gesture has not been confirmed \
+                     released; confirm cleanup before acting",
+                );
+                return Ok(self
+                    .preflight_refused_outcome(
+                        action,
+                        Rung::AxAction,
+                        refusal,
+                        Vec::new(),
+                        binding,
+                        epoch,
+                        0,
+                        &budget,
+                    )
+                    .await);
+            }
         }
 
         // Filesystem snapshots, so a step that wrecks something can be undone.
@@ -564,7 +629,134 @@ impl ComputerSession {
             safety_ms = Some(safety_start.elapsed().as_millis() as u64);
 
             let dispatch_start = std::time::Instant::now();
-            let dispatch_result = self.dispatch(&action, rung, &budget).await;
+            let mut dispatch_observation: Option<ObservationBinding> = None;
+            let mut dispatch_epoch: Option<u64> = None;
+            let mut dispatch_backend: Option<String> = None;
+
+            // The pre-dispatch checks can spend the last of the budget. Do not
+            // open admission or call into the backend with no time left:
+            // nothing was dispatched, so this is a budget refusal, not an
+            // uncertain mutation.
+            let dispatch_result = if budget.is_exhausted() {
+                Err(ComputerError::BudgetExhausted(format!(
+                    "the step spent its {} ms before rung {rung:?} could dispatch",
+                    budget.total().map(|t| t.as_millis()).unwrap_or_default()
+                )))
+            } else if guarded {
+                // Admission: one mutating owner plus cross-process desktop
+                // serialization for the duration of this dispatch. A busy
+                // desktop is a refusal before any native call.
+                let timeout = budget
+                    .cap(std::time::Duration::from_secs(5))
+                    .max(std::time::Duration::from_millis(1));
+                let authority_lease = match self
+                    .authority
+                    .acquire(
+                        crate::authority::AuthorityRequest::mutating(
+                            self.owner.clone(),
+                            Vec::new(),
+                        )
+                        .with_timeout(timeout),
+                    )
+                    .await
+                {
+                    Ok(lease) => lease,
+                    Err(e) => {
+                        let refusal = e.as_preflight_refusal();
+                        let binding = self.observation_binding().await;
+                        let epoch = self.mutation_epoch().await;
+                        return Ok(self
+                            .preflight_refused_outcome(
+                                action,
+                                rung,
+                                refusal,
+                                tried.clone(),
+                                binding,
+                                epoch,
+                                snapshots_taken,
+                                &budget,
+                            )
+                            .await);
+                    }
+                };
+
+                // Observation/preflight immediately before native dispatch.
+                let binding = self.sync_observation().await;
+                let expected_epoch = self.mutation_epoch().await;
+                dispatch_observation = binding.clone();
+                dispatch_backend = binding.as_ref().and_then(|b| b.backend.clone());
+                let request = crate::types::PreflightRequest {
+                    action: action.clone(),
+                    target: None,
+                    binding: binding.clone(),
+                    expected_epoch,
+                };
+                let verdict = match self.adapter.preflight(&request).await {
+                    Ok(verdict) => verdict,
+                    Err(e) => crate::types::PreflightVerdict::Refused(PreflightRefusal::new(
+                        "backend_unavailable",
+                        format!("preflight could not confirm the target: {e}"),
+                    )),
+                };
+                if let crate::types::PreflightVerdict::Refused(refusal) = verdict {
+                    drop(authority_lease);
+                    return Ok(self
+                        .preflight_refused_outcome(
+                            action,
+                            rung,
+                            refusal,
+                            tried.clone(),
+                            binding,
+                            expected_epoch,
+                            snapshots_taken,
+                            &budget,
+                        )
+                        .await);
+                }
+
+                // Any potentially mutating dispatch advances the epoch, even
+                // when the backend later reports an error.
+                let epoch = self.advance_mutation_epoch().await;
+                dispatch_epoch = Some(epoch);
+                // Record the gesture as possibly holding input before calling
+                // into the backend. If this future is cancelled, times out or
+                // unwinds mid-gesture, the record stays pending and blocks new
+                // input until cleanup is confirmed.
+                self.record_held_input(dispatch_backend.clone(), binding.clone(), None, None)
+                    .await;
+                let result = self.dispatch(&action, rung, &budget).await;
+                drop(authority_lease);
+                match result {
+                    Ok(result) => {
+                        self.complete_held_input().await;
+                        Ok(result)
+                    }
+                    Err(e) if is_uncertain_mutation_error(&e) => {
+                        let backend_name = binding.as_ref().and_then(|b| b.backend.clone());
+                        self.record_held_input(backend_name, binding.clone(), None, None)
+                            .await;
+                        return Ok(self
+                            .uncertain_mutation_outcome(
+                                action,
+                                rung,
+                                e,
+                                dispatch_backend.clone(),
+                                binding,
+                                epoch,
+                                tried.clone(),
+                                snapshots_taken,
+                                &budget,
+                            )
+                            .await);
+                    }
+                    Err(e) => {
+                        self.complete_held_input().await;
+                        Err(e)
+                    }
+                }
+            } else {
+                self.dispatch(&action, rung, &budget).await
+            };
             dispatch_ms = Some(dispatch_start.elapsed().as_millis() as u64);
             let result = match dispatch_result {
                 Ok(result) => result,
@@ -627,6 +819,23 @@ impl ComputerSession {
                 .clone()
                 .unwrap_or_else(|| crate::ActionEvidence::new(rung, ActionEffect::Unverifiable));
             driver_evidence.tried = tried.clone();
+            if guarded {
+                if driver_evidence.observation.is_none() {
+                    driver_evidence.observation = dispatch_observation.clone();
+                }
+                if driver_evidence.mutation_epoch.is_none() {
+                    driver_evidence.mutation_epoch = dispatch_epoch;
+                }
+                if driver_evidence.native_backend.is_none() {
+                    driver_evidence.native_backend = dispatch_backend.clone();
+                }
+                if driver_evidence.dispatched.is_none() {
+                    driver_evidence.dispatched = Some(true);
+                }
+                if driver_evidence.cleanup.is_none() {
+                    driver_evidence.cleanup = Some(CleanupState::Completed);
+                }
+            }
             result.evidence = Some(driver_evidence.clone());
 
             // Settle, then capture the state verification compares against.
@@ -670,7 +879,10 @@ impl ComputerSession {
                 evidence.recovery = hint.recovery;
             }
 
-            let keep_going = !last_rung && matches!(evidence.effect, ActionEffect::SuspectedNoop);
+            let keep_going = !last_rung
+                && matches!(evidence.effect, ActionEffect::SuspectedNoop)
+                && evidence.delivery != crate::DeliveryDisposition::DeliveryUncertain
+                && evidence.mutation_may_have_occurred != Some(true);
 
             if keep_going {
                 tracing::info!("{} had no visible effect; escalating", evidence.summary());
@@ -785,4 +997,19 @@ impl ComputerSession {
             evidence: Box::new(evidence),
         })
     }
+}
+
+/// Errors that can arrive after native input may already have been delivered.
+/// A mutating dispatch error of this kind must not fall through to another
+/// rung: the screen may have changed and retrying compounds it.
+fn is_uncertain_mutation_error(error: &ComputerError) -> bool {
+    matches!(
+        error,
+        ComputerError::Timeout
+            | ComputerError::ToolFailed(_)
+            | ComputerError::Other(_)
+            // `dispatch` wraps the native call in the step budget; a timeout
+            // there means the request was already in flight.
+            | ComputerError::BudgetExhausted(_)
+    )
 }

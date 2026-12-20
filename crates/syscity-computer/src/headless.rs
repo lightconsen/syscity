@@ -18,8 +18,9 @@ use tracing::warn;
 
 use crate::screenshot_encoder::maybe_encode_screenshot;
 use crate::{
-    ActionResult, ClickTarget, ComputerAdapter, ComputerError, DesktopAction, MouseButton, Rect,
-    Result, Screenshot, ScrollDirection, UiElement, WaitCondition,
+    ActionResult, CleanupState, ClickTarget, ComputerAdapter, ComputerError, DesktopAction,
+    IsolationObservation, IsolationTarget, MouseButton, ObservationBinding, PreflightRequest,
+    PreflightVerdict, Rect, Result, Screenshot, ScrollDirection, UiElement, WaitCondition,
 };
 // ── Virtual Display abstraction ────────────────────────────────────────────
 
@@ -31,6 +32,11 @@ pub trait VirtualDisplay: Send + Sync {
 
     /// Capture a screenshot from the virtual framebuffer.
     async fn capture(&self, region: Option<Rect>) -> Result<Screenshot>;
+
+    /// Size of the virtual framebuffer in pixels, when the display knows it.
+    fn geometry(&self) -> Option<(u32, u32)> {
+        None
+    }
 
     /// Gracefully shut down the virtual display.
     async fn shutdown(&mut self) -> Result<()>;
@@ -51,6 +57,10 @@ pub struct XvfbDisplay {
 }
 
 impl XvfbDisplay {
+    fn framebuffer_size(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
     /// Try to start an Xvfb instance.
     ///
     /// Tries display numbers starting from `:99` upward until one is free.
@@ -281,6 +291,10 @@ impl VirtualDisplay for XvfbDisplay {
         }
         Ok(())
     }
+
+    fn geometry(&self) -> Option<(u32, u32)> {
+        Some(self.framebuffer_size())
+    }
 }
 
 impl Drop for XvfbDisplay {
@@ -300,6 +314,9 @@ impl Drop for XvfbDisplay {
 /// actions (shell, wait, file) are supported.
 pub struct HeadlessComputerAdapter {
     virtual_display: Option<Box<dyn VirtualDisplay>>,
+    /// Empty for a bare `new()` adapter (not isolated); names the private
+    /// Xvfb framebuffer when `with_xvfb()` started one.
+    isolation: IsolationObservation,
 }
 
 impl Default for HeadlessComputerAdapter {
@@ -327,7 +344,10 @@ impl HeadlessComputerAdapter {
 
     /// Create a new headless adapter **without** a virtual display.
     pub fn new() -> Self {
-        Self { virtual_display: None }
+        Self {
+            virtual_display: None,
+            isolation: IsolationObservation::local(),
+        }
     }
 
     /// Create a new headless adapter **with** an Xvfb virtual display.
@@ -339,10 +359,13 @@ impl HeadlessComputerAdapter {
         {
             match XvfbDisplay::start(1920, 1080).await {
                 Ok(display) => {
-                    let display_name = display.display();
+                    let display_name = display.display().to_string();
                     tracing::info!("Xvfb virtual display started on {}", display_name);
+                    let isolation =
+                        IsolationObservation::new(IsolationTarget::HeadlessXvfb, display_name);
                     return Self {
                         virtual_display: Some(Box::new(display)),
+                        isolation,
                     };
                 }
                 Err(e) => {
@@ -362,10 +385,62 @@ impl HeadlessComputerAdapter {
 impl ComputerAdapter for HeadlessComputerAdapter {
     async fn screenshot(&self, region: Option<Rect>) -> Result<Screenshot> {
         if let Some(display) = &self.virtual_display {
-            display.capture(region).await
+            let shot = display.capture(region).await?;
+            if self.isolation.target().is_isolated() {
+                if region.is_none() && shot.width > 0 && shot.height > 0 {
+                    self.isolation.record_capture(
+                        Rect::new(0, 0, shot.width, shot.height),
+                        1.0,
+                        true,
+                        None,
+                    );
+                } else {
+                    // A sub-region (or unmeasured) capture is not a full-display
+                    // observation and must not authorize the next action.
+                    self.isolation.clear();
+                }
+            }
+            Ok(shot)
         } else {
             Err(ComputerError::NoDisplay)
         }
+    }
+
+    fn observation_binding(&self) -> Option<ObservationBinding> {
+        self.isolation.binding()
+    }
+
+    fn isolation_target(&self) -> IsolationTarget {
+        self.isolation.target()
+    }
+
+    async fn preflight(&self, request: &PreflightRequest) -> Result<PreflightVerdict> {
+        if !self.isolation.target().is_isolated() {
+            return Ok(PreflightVerdict::Proceed);
+        }
+        let live = match &self.virtual_display {
+            Some(display) => match display.geometry() {
+                Some((width, height)) => Ok(crate::display::DisplayGeometry::new(vec![
+                    crate::display::DisplayInfo::new(0, 0, width, height)
+                        .primary()
+                        .named("xvfb"),
+                ])),
+                None => Ok(crate::display::DisplayGeometry::default()),
+            },
+            None => Ok(crate::display::DisplayGeometry::default()),
+        };
+        Ok(self.isolation.evaluate_preflight(request, live))
+    }
+
+    async fn cleanup_input(&self, _binding: Option<&ObservationBinding>) -> Result<CleanupState> {
+        // A private Xvfb pointer/keys have no readable state to confirm a
+        // release against; only a bare (non-isolated) adapter reports that no
+        // cleanup is needed.
+        Ok(if self.isolation.target().is_isolated() {
+            CleanupState::Unknown
+        } else {
+            CleanupState::NotNeeded
+        })
     }
 
     async fn display_geometry(&self) -> Result<crate::display::DisplayGeometry> {
@@ -381,6 +456,9 @@ impl ComputerAdapter for HeadlessComputerAdapter {
     }
 
     async fn execute(&self, action: DesktopAction) -> Result<ActionResult> {
+        if self.isolation.target().is_isolated() && action.needs_input_lock() {
+            self.isolation.clear();
+        }
         match action {
             DesktopAction::Screenshot { region } => {
                 let ss = self.screenshot(region).await?;
@@ -736,10 +814,155 @@ impl crate::wait::WaitHost for HeadlessComputerAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Arc, Mutex};
+
+    struct FakeDisplay {
+        display: String,
+        width: u32,
+        height: u32,
+        geometry: Arc<Mutex<Option<(u32, u32)>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl VirtualDisplay for FakeDisplay {
+        fn display(&self) -> &str {
+            &self.display
+        }
+
+        async fn capture(&self, region: Option<Rect>) -> Result<Screenshot> {
+            let (width, height) = region
+                .map(|r| (r.width, r.height))
+                .unwrap_or((self.width, self.height));
+            Ok(Screenshot::new(String::new(), width, height))
+        }
+
+        fn geometry(&self) -> Option<(u32, u32)> {
+            *self.geometry.lock().unwrap()
+        }
+
+        async fn shutdown(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    fn xvfb_adapter(
+        width: u32,
+        height: u32,
+        geometry: Option<(u32, u32)>,
+    ) -> (HeadlessComputerAdapter, Arc<Mutex<Option<(u32, u32)>>>) {
+        let geometry = Arc::new(Mutex::new(geometry));
+        let display = FakeDisplay {
+            display: ":99".to_string(),
+            width,
+            height,
+            geometry: geometry.clone(),
+        };
+        let adapter = HeadlessComputerAdapter {
+            virtual_display: Some(Box::new(display)),
+            isolation: IsolationObservation::new(IsolationTarget::HeadlessXvfb, ":99"),
+        };
+        (adapter, geometry)
+    }
+
+    fn hover_request(binding: Option<ObservationBinding>) -> PreflightRequest {
+        PreflightRequest {
+            action: DesktopAction::Hover {
+                target: ClickTarget::Coordinate(crate::Point::new(5, 5)),
+            },
+            target: None,
+            binding,
+            expected_epoch: 0,
+        }
+    }
 
     #[test]
     fn test_headless_adapter_without_display() {
         let adapter = HeadlessComputerAdapter::new();
         assert!(adapter.display().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_bare_headless_adapter_is_local_and_unrestricted() {
+        let adapter = HeadlessComputerAdapter::new();
+        assert_eq!(adapter.isolation_target(), IsolationTarget::Local);
+        assert!(adapter.observation_binding().is_none());
+        assert_eq!(
+            adapter.preflight(&hover_request(None)).await.unwrap(),
+            PreflightVerdict::Proceed
+        );
+        assert_eq!(adapter.cleanup_input(None).await.unwrap(), CleanupState::NotNeeded);
+    }
+
+    #[tokio::test]
+    async fn an_xvfb_adapter_requires_a_full_capture_and_matching_geometry() {
+        let (adapter, geometry) = xvfb_adapter(1280, 800, Some((1280, 800)));
+        assert_eq!(adapter.isolation_target(), IsolationTarget::HeadlessXvfb);
+        assert!(adapter.observation_binding().is_none());
+
+        let refused = adapter.preflight(&hover_request(None)).await.unwrap();
+        assert_eq!(refused.refusal().expect("refusal").code, "isolated_observation_required");
+
+        adapter.screenshot(None).await.unwrap();
+        let binding = adapter.observation_binding().expect("binding");
+        assert_eq!(binding.backend.as_deref(), Some("headless_xvfb"));
+        assert_eq!(binding.display_id.as_deref(), Some(":99"));
+        assert_eq!(binding.display_bounds, Some(Rect::new(0, 0, 1280, 800)));
+        assert_eq!(binding.display_scale, 1.0);
+        assert!(binding.coordinate_space_known);
+        assert_eq!(
+            adapter
+                .preflight(&hover_request(Some(binding.clone())))
+                .await
+                .unwrap(),
+            PreflightVerdict::Proceed
+        );
+        assert_eq!(adapter.cleanup_input(None).await.unwrap(), CleanupState::Unknown);
+
+        // Live framebuffer geometry changed: the old binding is refused.
+        *geometry.lock().unwrap() = Some((1024, 768));
+        let refused = adapter
+            .preflight(&hover_request(Some(binding)))
+            .await
+            .unwrap();
+        assert_eq!(refused.refusal().expect("refusal").code, "isolated_display_changed");
+    }
+
+    #[tokio::test]
+    async fn an_xvfb_adapter_with_unknown_geometry_refuses_preflight() {
+        let (adapter, _geometry) = xvfb_adapter(1280, 800, None);
+        adapter.screenshot(None).await.unwrap();
+        let binding = adapter.observation_binding().expect("binding");
+        let refused = adapter
+            .preflight(&hover_request(Some(binding)))
+            .await
+            .unwrap();
+        assert_eq!(refused.refusal().expect("refusal").code, "isolated_display_unknown");
+    }
+
+    #[tokio::test]
+    async fn xvfb_subregion_capture_and_effectful_action_clear_the_observation() {
+        let (adapter, _geometry) = xvfb_adapter(1280, 800, Some((1280, 800)));
+
+        adapter
+            .screenshot(Some(Rect::new(0, 0, 10, 10)))
+            .await
+            .unwrap();
+        assert!(
+            adapter.observation_binding().is_none(),
+            "a sub-region capture is not a full-display observation"
+        );
+
+        adapter.screenshot(None).await.unwrap();
+        assert!(adapter.observation_binding().is_some());
+        // An effectful action clears the observation before dispatch, even
+        // when the action itself then fails.
+        let result = adapter
+            .execute(DesktopAction::Click {
+                target: ClickTarget::ElementId("unsupported".into()),
+                button: MouseButton::Left,
+            })
+            .await;
+        assert!(result.is_err());
+        assert!(adapter.observation_binding().is_none());
     }
 }

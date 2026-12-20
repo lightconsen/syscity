@@ -16,7 +16,7 @@ ToolRegistry ──→ CapabilitySet ──→ xdotool / SendKeys / AXUIElement
 
 - **`crates/syscity-computer`** — independent workspace crate holding the
   driver-layer slices (adapter trait/errors, `types`, `display`, `element_index`,
-  `budget`, `verification`, `sensitive_ui`, `app_scope`, tree budget/render,
+  `budget`, `verification`, `sensitive_ui`, `app_scope`, `isolation`, tree budget/render,
   screenshot encoder, screen recorder, watch/watch registry, perception hub,
   wait helpers, session/use-loop orchestration, execution control, desktop
   approval grant, page actor seam, reflection, rollback, system monitor,
@@ -456,13 +456,73 @@ calls that do not.
 
 This is **not isolation**. The actions still run on the real desktop with the
 real user's permissions; the list narrows what the tool will do, not what the
-process could do. Isolation (a container or VM) is a deliberate non-goal — see
-the plan's §6.6.4 — because it turns "visible and takeover-able" into background
-batch work.
+process could do. A generic container/VM/OpenShell sandbox remains a deliberate
+non-goal — see the plan's §6.6.4 — because it turns "visible and takeover-able"
+into background batch work. The opt-in remote targets below are existing
+adapters, not a sandbox.
 
 Changing the list with `config.set` (`path: "computer.allow_apps"`, an array of
 names) or by editing `config.toml` reaches **sessions that are already
 running**: the handle is shared, not copied, and both paths `replace()` it.
+
+### Optional isolated targets
+
+The local desktop is the default and is never wrapped in a VM. Three existing,
+explicitly opted-in targets put the screen and input somewhere else, and share
+one governance boundary (`crates/syscity-computer/src/isolation.rs`):
+
+| Target | Adapter | How it is selected |
+|--------|---------|--------------------|
+| SSH remote host | `RemoteControlAdapter` (`remote_control.rs`) | `[computer.remote_control]` host/user/port/display; protocol is SSH only |
+| OSWorld VM | `OsworldDesktop` (`remote/osworld.rs`) | benchmark/task runs (`syscity bench`), HTTP desktop protocol |
+| Headless Xvfb | `HeadlessComputerAdapter::with_xvfb()` (`headless.rs`) | Linux only, with no physical display and explicit `--headless` or `[computer.headless] enabled = true` |
+
+These are isolation mechanisms (separate screen/input), not a security sandbox
+for untrusted applications. What they do guarantee is that a remote, VM or
+headless adapter cannot bypass the checks a local adapter runs:
+
+- `IsolationTarget` (`Local`, `SshRemote`, `OsworldVm`, `HeadlessXvfb`) is
+  reported by `ComputerAdapter::isolation_target()`; a bare
+  `HeadlessComputerAdapter::new()` is `Local` (and requires no isolation
+  approval).
+- Effectful actions (anything with `needs_input_lock()`, including
+  non-mutating pointer moves, clipboard writes and launches) require approval
+  provenance (`SessionConfig.approved_by` non-empty). A session built outside an
+  approved `computer` / `computer.run` / `computer.play` call is refused with
+  `isolation_approval_required` before preflight or dispatch.
+- The same `allow_apps` app boundary, desktop-authority admission, `preflight`,
+  mutation-epoch advance and held-input tracking apply. After an effectful
+  dispatch starts the adapter clears its observation so the next action must
+  re-observe.
+- `IsolationObservation` publishes an `ObservationBinding` only from a full
+  display capture (or a tree read on top of one) naming the target's backend
+  and display identity. Preflight refuses when the binding is missing/incomplete
+  (`isolated_observation_required` / `isolated_observation_incomplete`), from
+  another backend/display (`isolated_backend_mismatch` /
+  `isolated_display_mismatch`), stale (`isolated_observation_stale`), has
+  unknown coordinate space (`isolated_coordinate_space_unknown`), or when the
+  target's live display geometry differs or cannot be read
+  (`isolated_display_changed` / `isolated_display_unknown` /
+  `isolated_display_unavailable`).
+- `cleanup_input` cannot confirm release on SSH, OSWorld or Xvfb (there is no
+  protocol to read pointer/button state), so it answers `CleanupState::Unknown`
+  and an interrupted gesture keeps the input ledger blocked rather than
+  pretending release.
+
+Headless startup is gated: `AdapterOptions { allow_headless }` is derived from
+`[computer.headless] enabled` (and the daemon `--headless` flag) and
+`create_adapter_with_options` refuses Linux adapter creation when no display
+server is present and the opt-in is off. Enabled headless settings are validated
+by both `GatewayConfig::validate` and `Config::validate` (non-empty display,
+non-zero width/height, depth 1–32).
+
+Known limitations: geometry matching compares screen points and accepts a
+capture that equals the union or one displayed rect, so HiDPI or multi-monitor
+remotes can conservatively refuse and require a fresh capture; batch actions on
+an isolated target need a fresh observation between effectful actions; and the
+cleanup limitation above means an uncertain isolated gesture must be resolved
+out-of-band even after cleanup returns `Unknown`. No OpenShell or generic VM
+platform is added.
 
 ### Approvals
 
@@ -551,8 +611,10 @@ ComputerUseLoop::run()
 - Loop decision parsing (`DONE:`, `HELP:`, `ACTION:` prefixes)
 - Verification engine with configurable criteria
 - Rollback manager with snapshot-based restoration
-- Headless mode with virtual display support
+- Headless mode with virtual display support (explicit opt-in; Xvfb on Linux)
 - Remote control via SSH (VNC/RDP are not implemented)
+- OSWorld HTTP VM adapter for optional task/benchmark desktops
+- Shared isolation boundary for SSH remote, OSWorld VM and Xvfb targets (approval provenance, app boundary, preflight, observation binding and held-input fail-closed cleanup)
 - System log aggregation with alert rules
 - Audio capture and event detection
 - Screen recording with video frame capture

@@ -66,6 +66,121 @@ impl ComputerSession {
         }
     }
 
+    /// A preflight-refused step: nothing was dispatched, so nothing failed.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn preflight_refused_outcome(
+        &self,
+        action: DesktopAction,
+        rung: Rung,
+        refusal: PreflightRefusal,
+        tried: Vec<Rung>,
+        binding: Option<ObservationBinding>,
+        epoch: u64,
+        snapshots_taken: usize,
+        budget: &StepBudget,
+    ) -> StepOutcome {
+        self.record_preflight_refusal(Some(refusal.clone())).await;
+        let recovery = refusal.recovery.clone();
+        let reason = refusal.code.clone();
+        let cleanup = if self.input_ready().await {
+            CleanupState::NotNeeded
+        } else {
+            CleanupState::Pending
+        };
+        let mut evidence = crate::ActionEvidence::new(rung, ActionEffect::Refused)
+            .with_delivery(crate::DeliveryDisposition::NotDelivered)
+            .with_recovery(recovery.clone())
+            .with_tried(tried)
+            .with_preflight_refusal(refusal.clone())
+            .with_observation(binding, epoch)
+            .with_dispatched(false)
+            .with_cleanup(cleanup);
+        evidence.escalation = None;
+        if let Some(occluder) = refusal.occluder {
+            evidence.occluder = Some(occluder);
+        }
+        let mut result = ActionResult::error(format!("refused: {reason} — {recovery}"));
+        result.evidence = Some(evidence.clone());
+        let verification = StepVerification::Unverifiable;
+        let (rolled_back, reflection) = self
+            .account(&action, &result, verification, ActionEffect::Refused)
+            .await;
+        StepOutcome {
+            action,
+            result,
+            verification,
+            evidence: Some(evidence),
+            state_after: None,
+            screenshot_before: None,
+            diff: None,
+            sensitive_before: Vec::new(),
+            sensitive_after: self.sensitive_findings().await,
+            sensitive_target: false,
+            reflection,
+            snapshots_taken,
+            rolled_back,
+            settle_ms: None,
+            budget: Some(budget.summary()),
+            timing: StepTiming::default(),
+        }
+    }
+
+    /// A mutating dispatch that errored or timed out after reaching the
+    /// backend: side effects may have happened, so delivery is uncertain and
+    /// retrying is unsafe until a fresh observation.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn uncertain_mutation_outcome(
+        &self,
+        action: DesktopAction,
+        rung: Rung,
+        error: ComputerError,
+        safe_backend: Option<String>,
+        binding: Option<ObservationBinding>,
+        epoch: u64,
+        tried: Vec<Rung>,
+        snapshots_taken: usize,
+        budget: &StepBudget,
+    ) -> StepOutcome {
+        let recovery = "the action may have partly happened — re-observe the screen before \
+                        deciding whether to act again; do not retry blindly";
+        let mut evidence = crate::ActionEvidence::new(rung, ActionEffect::Unverifiable)
+            .with_uncertain_mutation(Some(error.to_string()))
+            .with_recovery(recovery.to_string())
+            .with_tried(tried)
+            .with_observation(binding, epoch)
+            .with_cleanup(CleanupState::Pending);
+        if let Some(backend) = safe_backend {
+            evidence = evidence.with_native_backend(backend);
+        }
+        evidence.escalation = None;
+        let mut result = ActionResult::error(format!(
+            "uncertain mutation (delivery uncertain, retry unsafe): {error} — {recovery}"
+        ));
+        result.evidence = Some(evidence.clone());
+        let verification = StepVerification::Unverifiable;
+        let (rolled_back, reflection) = self
+            .account(&action, &result, verification, ActionEffect::Unverifiable)
+            .await;
+        StepOutcome {
+            action,
+            result,
+            verification,
+            evidence: Some(evidence),
+            state_after: None,
+            screenshot_before: None,
+            diff: None,
+            sensitive_before: Vec::new(),
+            sensitive_after: self.sensitive_findings().await,
+            sensitive_target: false,
+            reflection,
+            snapshots_taken,
+            rolled_back,
+            settle_ms: None,
+            budget: Some(budget.summary()),
+            timing: StepTiming::default(),
+        }
+    }
+
     /// Update failure counters, trigger auto-rollback, and reflect.
     pub(super) async fn account(
         &self,
@@ -183,7 +298,7 @@ pub fn score_evidence(
 
     // The delivery disposition follows the final effect: an effect that was
     // observed is a delivery that was verified, whatever the driver thought.
-    let delivery = match effect {
+    let mut delivery = match effect {
         ActionEffect::Confirmed => crate::DeliveryDisposition::DeliveredVerified,
         ActionEffect::Refused => crate::DeliveryDisposition::NotDelivered,
         ActionEffect::SuspectedNoop | ActionEffect::Partial => {
@@ -204,19 +319,31 @@ pub fn score_evidence(
         }
     };
 
-    let escalation = match (effect, rung) {
-        // Partial and Refused never escalate: one already changed the screen,
-        // the other never ran; another rung either doubles or repeats.
-        (ActionEffect::Confirmed | ActionEffect::Partial | ActionEffect::Refused, _) => None,
-        (ActionEffect::SuspectedNoop, Rung::AxAction) => Some(Escalation::Px),
-        (ActionEffect::SuspectedNoop, Rung::Pixel) => Some(Escalation::Foreground),
-        (ActionEffect::SuspectedNoop, Rung::Keyboard) => Some(Escalation::Page),
-        // The page is the last rung there is.
-        (ActionEffect::SuspectedNoop, Rung::Page) => None,
-        // A pixel click we could not check may simply have gone to a window
-        // that was not frontmost.
-        (ActionEffect::Unverifiable, Rung::Pixel) => Some(Escalation::Foreground),
-        (ActionEffect::Unverifiable, _) => None,
+    let mutation_uncertain = driver.is_some_and(|d| {
+        d.delivery == crate::DeliveryDisposition::DeliveryUncertain
+            || d.mutation_may_have_occurred == Some(true)
+    });
+    if mutation_uncertain {
+        delivery = crate::DeliveryDisposition::DeliveryUncertain;
+    }
+
+    let escalation = if mutation_uncertain {
+        None
+    } else {
+        match (effect, rung) {
+            // Partial and Refused never escalate: one already changed the screen,
+            // the other never ran; another rung either doubles or repeats.
+            (ActionEffect::Confirmed | ActionEffect::Partial | ActionEffect::Refused, _) => None,
+            (ActionEffect::SuspectedNoop, Rung::AxAction) => Some(Escalation::Px),
+            (ActionEffect::SuspectedNoop, Rung::Pixel) => Some(Escalation::Foreground),
+            (ActionEffect::SuspectedNoop, Rung::Keyboard) => Some(Escalation::Page),
+            // The page is the last rung there is.
+            (ActionEffect::SuspectedNoop, Rung::Page) => None,
+            // A pixel click we could not check may simply have gone to a window
+            // that was not frontmost.
+            (ActionEffect::Unverifiable, Rung::Pixel) => Some(Escalation::Foreground),
+            (ActionEffect::Unverifiable, _) => None,
+        }
     };
 
     crate::ActionEvidence {
@@ -228,5 +355,13 @@ pub fn score_evidence(
         tried,
         recovery: driver.and_then(|d| d.recovery.clone()),
         occluder: driver.and_then(|d| d.occluder.clone()),
+        cleanup: driver.and_then(|d| d.cleanup),
+        dispatched: driver.and_then(|d| d.dispatched),
+        mutation_may_have_occurred: driver.and_then(|d| d.mutation_may_have_occurred),
+        accepted_prefix: driver.and_then(|d| d.accepted_prefix.clone()),
+        native_backend: driver.and_then(|d| d.native_backend.clone()),
+        preflight_refusal: driver.and_then(|d| d.preflight_refusal.clone()),
+        observation: driver.and_then(|d| d.observation.clone()),
+        mutation_epoch: driver.and_then(|d| d.mutation_epoch),
     }
 }

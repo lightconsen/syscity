@@ -15,7 +15,7 @@ use axum::{
     extract::{ConnectInfo, Request, State},
     http::{HeaderValue, StatusCode},
     middleware::Next,
-    response::Response,
+    response::{IntoResponse, Response},
 };
 use tracing::{debug, warn};
 
@@ -595,10 +595,41 @@ pub async fn auth_middleware(
                                     entry.principal_or_label(label),
                                     entry.agent_id.clone(),
                                     entry.scopes.clone(),
+                                    entry.is_active_at(chrono::Utc::now()),
+                                    entry.expires_at.clone(),
                                 )
                             })
                     };
-                    if let Some((label, principal, agent_id, scopes)) = agent_token {
+                    if let Some((label, principal, agent_id, scopes, active, expires_at)) =
+                        agent_token
+                    {
+                        if !active {
+                            // An expired entry is not "no credential": falling
+                            // through could let the same string match a broader
+                            // shared token, so refuse it here and record why.
+                            warn!(
+                                "Rejected expired agent token '{}' (agent '{}') on {}",
+                                label, agent_id, path
+                            );
+                            state
+                                .auth
+                                .audit_log
+                                .log(
+                                    AuditEventType::TokenValidation,
+                                    &actor,
+                                    &path,
+                                    false,
+                                    "Agent token expired",
+                                    Some(serde_json::json!({
+                                        "reason": "agent_token_expired",
+                                        "agent_token_label": label,
+                                        "agent_id": agent_id,
+                                        "expires_at": expires_at,
+                                    })),
+                                )
+                                .await;
+                            return Err(StatusCode::UNAUTHORIZED);
+                        }
                         debug!("Valid agent token '{}' (agent '{}')", label, agent_id);
                         req.extensions_mut().insert(RestAuthContext {
                             user_id: principal,
@@ -629,6 +660,20 @@ pub async fn auth_middleware(
                         return Ok(next.run(req).await);
                     }
                     warn!("Invalid or expired auth token");
+                    state
+                        .auth
+                        .audit_log
+                        .log(
+                            AuditEventType::TokenValidation,
+                            &actor,
+                            &path,
+                            false,
+                            "Invalid or expired Bearer token",
+                            Some(serde_json::json!({
+                                "reason": "invalid_token",
+                            })),
+                        )
+                        .await;
                     return Err(StatusCode::UNAUTHORIZED);
                 }
             }
@@ -902,6 +947,69 @@ impl CspPolicy {
     }
 }
 
+/// Whether every `X-Forwarded-Proto` token says the client hop used HTTPS.
+///
+/// All values in the chain must be `https`: a request that starts on
+/// `http://` and is appended by the proxy must not slip through on a forged
+/// first header. A missing, non-UTF-8, empty or conflicting header is refused.
+fn forwarded_proto_is_https(req: &Request) -> bool {
+    let mut seen = false;
+    for value in req.headers().get_all("x-forwarded-proto") {
+        let Ok(text) = value.to_str() else {
+            return false;
+        };
+        for part in text.split(',') {
+            let proto = part.trim();
+            if proto.is_empty() {
+                return false;
+            }
+            seen = true;
+            if !proto.eq_ignore_ascii_case("https") {
+                return false;
+            }
+        }
+    }
+    seen
+}
+
+/// Middleware: refuse non-TLS traffic when a reverse proxy terminates TLS.
+///
+/// Only active with `security.tls.behind_tls_proxy = true` (which config
+/// validation only allows on a loopback bind). The proxy must set
+/// `X-Forwarded-Proto: https`; direct plaintext requests — including a remote
+/// Desktop/client pointed at `http://host:port` — get a clear 426 instead of
+/// reaching the control plane. Liveness probes stay reachable for local
+/// supervisors.
+pub async fn require_tls_middleware(
+    State(state): State<Arc<GatewayState>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let behind_tls_proxy = {
+        let config = state.config.read().await;
+        config.security.tls.behind_tls_proxy
+    };
+    if !behind_tls_proxy {
+        return next.run(req).await;
+    }
+    let path = req.uri().path();
+    if matches!(path, "/live" | "/ready" | "/health" | "/metrics") {
+        return next.run(req).await;
+    }
+    if forwarded_proto_is_https(&req) {
+        return next.run(req).await;
+    }
+    warn!(
+        path = %redact_uri(req.uri()),
+        "refused plaintext request to a gateway behind a TLS proxy"
+    );
+    (
+        StatusCode::UPGRADE_REQUIRED,
+        "Remote gateway requires HTTPS/WSS (X-Forwarded-Proto: https)",
+    )
+        .into_response()
+}
+
 /// Middleware: Security headers
 ///
 /// Adds comprehensive security headers to all responses, including:
@@ -1144,6 +1252,26 @@ mod tests {
             .insert("x-forwarded-for", HeaderValue::from_static("not-an-ip"));
         let ip = extract_client_ip(&req);
         assert_eq!(ip, None);
+    }
+
+    fn request_with_proto(values: &[&str]) -> Request {
+        let mut builder = Request::builder().uri("/api/v1/ws-ticket");
+        for value in values {
+            builder = builder.header("x-forwarded-proto", *value);
+        }
+        builder.body(Body::empty()).expect("request")
+    }
+
+    #[test]
+    fn forwarded_proto_accepts_only_https() {
+        assert!(forwarded_proto_is_https(&request_with_proto(&["https"])));
+        assert!(forwarded_proto_is_https(&request_with_proto(&["HTTPS"])));
+        assert!(forwarded_proto_is_https(&request_with_proto(&["https, https"])));
+        assert!(!forwarded_proto_is_https(&request_with_proto(&[])));
+        assert!(!forwarded_proto_is_https(&request_with_proto(&["http"])));
+        assert!(!forwarded_proto_is_https(&request_with_proto(&["https, http"])));
+        assert!(!forwarded_proto_is_https(&request_with_proto(&["https", "http"])));
+        assert!(!forwarded_proto_is_https(&request_with_proto(&[""])));
     }
 
     #[test]

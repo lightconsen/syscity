@@ -107,6 +107,12 @@ export const test = base.extend({
                 );
               }
               if (!c.port) throw "Remote mode needs a port between 1 and 65535";
+              if (!c.tls) {
+                throw (
+                  "Remote mode requires TLS (https / wss). Enable \"Use TLS\" — plaintext remote " +
+                  "connections expose the gateway token and desktop control to the network."
+                );
+              }
             }
             const w = window;
             (w.__E2E_SAVED ??= []).push(c);
