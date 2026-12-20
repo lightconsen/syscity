@@ -65,13 +65,11 @@ def main():
     count_label = Gtk.Label(label="count=0")
     box.pack_start(count_label, False, False, 0)
 
-    buttons = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-    box.pack_start(buttons, False, False, 0)
-
     press_button = Gtk.Button(label="Press Me")
     rename_button = Gtk.Button(label="Rename Target")
-    buttons.pack_start(press_button, False, False, 0)
-    buttons.pack_start(rename_button, False, False, 0)
+    # Keep controls within the adapter's bounded depth-3 tree read.
+    box.pack_start(press_button, False, False, 0)
+    box.pack_start(rename_button, False, False, 0)
 
     def press(_widget):
         count["value"] += 1

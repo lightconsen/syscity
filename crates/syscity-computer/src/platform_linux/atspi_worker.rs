@@ -979,8 +979,12 @@ def has_state(states, *names):
 def is_protected(acc, role):
     if (role or "").lower() in ("password text", "password_text"):
         return True
+    # AT-SPI's SENSITIVE state means the widget accepts input (enabled); it is
+    # not a privacy marker. Treating it as protected redacted every enabled
+    # container and pruned the tree at the window frame. Only an explicit
+    # PROTECTED state (when a provider exposes one) or a password role counts.
     states = state_set(acc)
-    return has_state(states, "PROTECTED", "SENSITIVE")
+    return has_state(states, "PROTECTED")
 
 def actions_of(acc):
     try:
@@ -1660,9 +1664,14 @@ mod tests {
             "return int(acc.childCount)",
             "return acc.getChildAtIndex(index)",
             "return acc.getRoleName() or \"\"",
+            "return has_state(states, \"PROTECTED\")",
         ] {
             assert!(script.contains(helper), "worker script must define {helper}");
         }
+        assert!(
+            !script.contains(r#"has_state(states, "PROTECTED", "SENSITIVE")"#),
+            "SENSITIVE is the AT-SPI enabled state, not a privacy marker"
+        );
     }
 
     #[test]
