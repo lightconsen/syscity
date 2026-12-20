@@ -230,6 +230,11 @@ jobs:
     name: Build Desktop Apps
     runs-on: ${{ matrix.os }}
     timeout-minutes: 150
+    # Azure Artifact Signing authenticates with GitHub OIDC on the Windows
+    # runner; contents:read stays the only repo permission needed.
+    permissions:
+      contents: read
+      id-token: write
     strategy:
       matrix:
         include:
@@ -330,6 +335,37 @@ jobs:
           chmod 600 "$P8"
           echo "APPLE_API_KEY_PATH=$P8" >> "$GITHUB_ENV"
 
+      - name: Check Windows signing configuration
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          SIGNING_ENDPOINT: ${{ vars.AZURE_ARTIFACT_SIGNING_ENDPOINT }}
+          SIGNING_ACCOUNT: ${{ vars.AZURE_ARTIFACT_SIGNING_ACCOUNT_NAME }}
+          SIGNING_PROFILE: ${{ vars.AZURE_ARTIFACT_SIGNING_CERTIFICATE_PROFILE_NAME }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+        run: |
+          $missing = @()
+          foreach ($pair in @(
+            @('SIGNING_ENDPOINT', 'vars.AZURE_ARTIFACT_SIGNING_ENDPOINT'),
+            @('SIGNING_ACCOUNT', 'vars.AZURE_ARTIFACT_SIGNING_ACCOUNT_NAME'),
+            @('SIGNING_PROFILE', 'vars.AZURE_ARTIFACT_SIGNING_CERTIFICATE_PROFILE_NAME')
+          )) {
+            if ([string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($pair[0]))) {
+              $missing += $pair[1]
+            }
+          }
+          foreach ($name in @('AZURE_CLIENT_ID', 'AZURE_TENANT_ID', 'AZURE_SUBSCRIPTION_ID')) {
+            if ([string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($name))) {
+              $missing += "secrets.$name"
+            }
+          }
+          if ($missing.Count -gt 0) {
+            Write-Error ("Windows Artifact Signing is not configured; set: " + ($missing -join ', '))
+            exit 1
+          }
+
       - name: Build Tauri App
         working-directory: desktop
         run: cargo tauri build --target ${{ matrix.target }}
@@ -351,6 +387,109 @@ jobs:
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
           APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
           APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+
+      # Windows Authenticode signing through Azure Artifact Signing. The action
+      # runs only on Windows and signs the release installers produced by Tauri
+      # (MSI + NSIS EXE) using OIDC federated credentials from azure/login.
+      - name: Azure login (Windows Artifact Signing)
+        if: runner.os == 'Windows'
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Sign Windows installers with Azure Artifact Signing
+        if: runner.os == 'Windows'
+        uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
+        with:
+          endpoint: ${{ vars.AZURE_ARTIFACT_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_ARTIFACT_SIGNING_ACCOUNT_NAME }}
+          certificate-profile-name: ${{ vars.AZURE_ARTIFACT_SIGNING_CERTIFICATE_PROFILE_NAME }}
+          files-folder: ${{ github.workspace }}\target\${{ matrix.target }}\release\bundle
+          files-folder-filter: exe,msi
+          files-folder-recurse: true
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+          # Use the Azure CLI session created by azure/login (OIDC); do not
+          # fall through to ambient/secret credentials on the runner.
+          exclude-environment-credential: true
+          exclude-workload-identity-credential: true
+          exclude-managed-identity-credential: true
+          exclude-shared-token-cache-credential: true
+          exclude-visual-studio-credential: true
+          exclude-visual-studio-code-credential: true
+          exclude-azure-cli-credential: false
+          exclude-azure-powershell-credential: true
+          exclude-azure-developer-cli-credential: true
+          exclude-interactive-browser-credential: true
+
+      - name: Verify Windows Authenticode signatures
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $bundle = Join-Path $env:GITHUB_WORKSPACE "target\${{ matrix.target }}\release\bundle"
+          $files = @(Get-ChildItem -Path $bundle -Recurse -File |
+            Where-Object { $_.Extension -in '.exe', '.msi' })
+          $exes = @($files | Where-Object { $_.Extension -eq '.exe' })
+          $msis = @($files | Where-Object { $_.Extension -eq '.msi' })
+          if ($exes.Count -eq 0 -or $msis.Count -eq 0) {
+            Write-Error "Expected both NSIS .exe and MSI installers under $bundle; found exe=$($exes.Count) msi=$($msis.Count)"
+            exit 1
+          }
+          # Get-AuthenticodeSignature does not validate MSI WinVerifyTrust
+          # signatures on PowerShell Core; signtool verifies both PE and MSI.
+          $signtool = Get-ChildItem -Path "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter signtool.exe -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match '\\x64\\signtool\.exe$' } |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1
+          if ($null -eq $signtool) {
+            Write-Error "signtool.exe was not found in the Windows SDK"
+            exit 1
+          }
+          foreach ($file in $files) {
+            & $signtool.FullName verify /pa /v $file.FullName
+            if ($LASTEXITCODE -ne 0) {
+              Write-Error "Windows signature verification failed for $($file.FullName)"
+              exit 1
+            }
+            Write-Host "Verified Authenticode signature: $($file.Name)"
+          }
+
+      # Authenticode signing rewrites the installer bytes, so the minisign
+      # updater signatures Tauri produced before signing no longer match.
+      # Re-sign the final installers with the updater key before collection;
+      # these are the .sig files the release workflow publishes.
+      - name: Re-sign Windows updater artifacts (minisign)
+        if: runner.os == 'Windows'
+        working-directory: desktop
+        shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          $bundle = Join-Path $env:GITHUB_WORKSPACE "target\${{ matrix.target }}\release\bundle"
+          $version = $env:GITHUB_REF_NAME.TrimStart('v')
+          $candidates = @()
+          $candidates += Get-ChildItem -Path (Join-Path $bundle 'nsis') -Filter '*.exe' -File -ErrorAction SilentlyContinue
+          $candidates += Get-ChildItem -Path (Join-Path $bundle 'msi') -Filter '*.msi' -File -ErrorAction SilentlyContinue
+          # Only refresh signatures Tauri actually created for updater payloads,
+          # so the published asset set stays the same (Windows payload is the
+          # NSIS .exe).
+          $artifacts = @($candidates | Where-Object { Test-Path ($_.FullName + '.sig') })
+          if (-not ($artifacts | Where-Object { $_.Extension -eq '.exe' })) {
+            Write-Error "No Tauri updater signature found for the NSIS .exe under $bundle"
+            exit 1
+          }
+          foreach ($artifact in $artifacts) {
+            Write-Host "Signing updater artifact $($artifact.Name) (version $version)"
+            cargo tauri signer sign --app-version $version $artifact.FullName
+            if ($LASTEXITCODE -ne 0) {
+              Write-Error "cargo tauri signer sign failed for $($artifact.FullName)"
+              exit 1
+            }
+          }
 
       # Tauri notarizes only the .app. A quarantined .dmg is assessed on its own
       # ticket (`spctl -t open`: "rejected, source=Unnotarized Developer ID"), so

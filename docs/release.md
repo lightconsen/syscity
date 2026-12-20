@@ -3,8 +3,10 @@
 How to cut a Syscity release: version bump → changelog → tag → automated build.
 The Release workflow (`.github/workflows/release.yml`) triggers on `v*` tags
 and publishes CLI tarballs, desktop bundles, and updater manifests. Everything
-for macOS is Developer ID signed and notarized; desktop updater payloads are
-additionally minisign-signed (see [macOS signing](#macos-signing)).
+for macOS is Developer ID signed and notarized; Windows installers are
+Authenticode-signed with Azure Artifact Signing; desktop updater payloads are
+additionally minisign-signed (see [macOS signing](#macos-signing) and
+[Windows signing](#windows-signing)).
 
 > **Rule of thumb: write the changelog entry BEFORE tagging.** The tag is the
 > point of no return — everything the release says and ships is frozen there.
@@ -21,6 +23,35 @@ The matching public key lives in `desktop/tauri.conf.json` (`plugins.updater.pub
 The private key's only other copy should be a password manager — **losing it
 means existing installs can never auto-update again** (verify fails), and
 leaking it lets anyone sign malicious updates.
+
+**Windows (Azure Artifact Signing, formerly Trusted Signing):** the release
+workflow authenticates with GitHub OIDC via `azure/login` and signs the
+Windows MSI/NSIS installers using `azure/artifact-signing-action`. Configure an
+Artifact Signing account + certificate profile and an Entra app registration
+with a federated credential for this repository; grant the service principal
+the **Artifact Signing Certificate Profile Signer** role on the signing
+account/resource group.
+
+Repository secrets (service-principal credentials for `azure/login`):
+
+| Secret | Purpose |
+|--------|---------|
+| `AZURE_CLIENT_ID` | Entra app registration (client) ID |
+| `AZURE_TENANT_ID` | Entra tenant ID |
+| `AZURE_SUBSCRIPTION_ID` | Subscription containing the signing account |
+
+Repository variables (non-secret resource names):
+
+| Variable | Purpose |
+|----------|---------|
+| `AZURE_ARTIFACT_SIGNING_ENDPOINT` | Regional endpoint, e.g. `https://eus.codesigning.azure.net/` |
+| `AZURE_ARTIFACT_SIGNING_ACCOUNT_NAME` | Artifact Signing account name |
+| `AZURE_ARTIFACT_SIGNING_CERTIFICATE_PROFILE_NAME` | Certificate profile name (e.g. the public-trust profile) |
+
+The federated credential subject must match the ref that triggers the release
+(a tag ref such as `repo:lightconsen/syscity:ref:refs/tags/v0.3.30`, or a
+GitHub environment subject if you route releases through one). The job grants
+`id-token: write` only for this OIDC exchange.
 
 **Apple (Developer ID):** see [macOS signing](#macos-signing) for what each one
 does and how to rotate it.
@@ -80,7 +111,7 @@ Expect ~40 minutes (multi-platform matrix). On success the release has
 |-------|--------|
 | CLI | `syscity-{linux,macos}-{amd64,arm64}.tar.gz` + `.sha256` |
 | Desktop installers | `syscity-desktop-macos-{arm64,amd64}.dmg`, `-windows-amd64.{msi,exe}`, `-linux-amd64.{AppImage,deb}` |
-| Signatures | `.sig` for every desktop bundle (minisign) |
+| Signatures | Authenticode on Windows `.msi`/`.exe`; `.sig` for every desktop bundle (minisign, generated **after** Authenticode signing on Windows) |
 
 On macOS the `.tar.gz` binaries and the `.dmg`/`.app` are also **Developer ID
 signed and notarized** (see [macOS signing](#macos-signing)).
@@ -90,6 +121,42 @@ The desktop updater endpoint pattern is
 `releases/latest/download/syscity-desktop-{{target}}-{{arch}}.json`
 (configured in `desktop/tauri.conf.json`); each JSON carries the version, the
 payload URL, and the minisign signature of the payload.
+
+## Windows signing
+
+Windows release installers (`.msi` and NSIS `.exe`) are Authenticode-signed with
+Azure Artifact Signing (the service formerly called Trusted Signing). The
+GitHub Action name remains `azure/artifact-signing-action@v2` (pinned by commit
+SHA in `.github/workflows/release.yml`).
+
+The `build-desktop` Windows job:
+
+1. Builds the Tauri app and installers.
+2. Logs in to Azure with OIDC (`azure/login`, pinned SHA) using
+   `secrets.AZURE_CLIENT_ID` / `AZURE_TENANT_ID` / `AZURE_SUBSCRIPTION_ID`.
+3. Signs all `.exe`/`.msi` files under the release `bundle/` folder with
+   `azure/artifact-signing-action`, SHA-256 digest, and the timestamp endpoint
+   `http://timestamp.acs.microsoft.com`. Ambient credentials are excluded so
+   only the `azure/login` CLI session is used.
+4. Verifies every signature with Windows SDK `signtool verify /pa /v`; a
+   missing or invalid signature fails the release.
+5. Re-generates the Tauri minisign updater `.sig` files that Tauri created
+   (the NSIS `.exe`, plus MSI if present) after Authenticode signing, because
+   Authenticode rewrites the installer bytes. The release workflow publishes
+   those updated `.sig` files so auto-update keeps working.
+
+The preflight step fails before building if any of the three required
+variables or three required secrets are missing. Azure Artifact Signing is
+billed per signing operation, so a dry-run tag signs too.
+
+Required role on the signing account: **Artifact Signing Certificate Profile
+Signer**. The certificate profile must be of a type eligible for public
+Authenticode signing (the Azure Portal will show the profile's certificate
+type and status).
+
+Limitation: the signed files are the **release installers** (`.msi` and NSIS
+`.exe`) published on GitHub Releases. The inner `syscity-desktop.exe` copied
+into the install folder is not separately signed by this post-build step.
 
 ## macOS signing
 
@@ -163,7 +230,8 @@ The release fails loudly instead of shipping broken:
   that finds no bundles fails the job instead of silently shipping a
   CLI-only release
 - **Signing is mandatory** — desktop builds fail if the minisign key is
-  missing or malformed
+  missing or malformed; Windows builds fail if the Azure signing configuration
+  is missing or a signed installer fails `signtool` verification
 - **Notarization is verified, not assumed** — the desktop job runs
   `codesign --verify --deep --strict`, `stapler validate` and `spctl` against
   the built `.app`/`.dmg`; the CLI job fails unless notarytool reports
@@ -210,6 +278,11 @@ so re-running after a fix **adds** missing assets rather than duplicating.
   `rejected, source=Unnotarized Developer ID`; after, `accepted,
   source=Notarized Developer ID`.
 - **Windows updater payload** is the NSIS `.exe`, not the `.msi`.
+- **Authenticode invalidates updater signatures**: on Windows, sign
+  (`azure/artifact-signing-action`) before the updater `.sig` files are
+  generated/finalized. The workflow handles this by re-running
+  `cargo tauri signer sign --app-version <version>` on the signed installer(s)
+  whose updater `.sig` Tauri created before artifact collection.
 
 ## Eval gates
 
