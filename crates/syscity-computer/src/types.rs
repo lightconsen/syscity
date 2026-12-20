@@ -518,6 +518,22 @@ pub fn accessibility_read_error(
     message: &str,
     timed_out: bool,
 ) -> crate::ComputerError {
+    if let Some(kind) = data
+        .and_then(|d| d.get("permission_kind"))
+        .and_then(|v| v.as_str())
+    {
+        let kind = match kind {
+            "screen_recording" => MacosPermissionKind::ScreenRecording,
+            "post_event" => MacosPermissionKind::PostEvent,
+            "listen_event" => MacosPermissionKind::ListenEvent,
+            _ => MacosPermissionKind::Accessibility,
+        };
+        return if kind == MacosPermissionKind::ScreenRecording {
+            crate::ComputerError::ScreenRecordingDenied
+        } else {
+            crate::ComputerError::PermissionMissing { kind }
+        };
+    }
     let needs_permission = data
         .and_then(|d| d.get("needs_permission"))
         .and_then(|v| v.as_bool())
@@ -1324,6 +1340,13 @@ pub struct ObservationBinding {
     /// Display the observation covers (platform-defined identifier as text).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_id: Option<String>,
+    /// Display pixel dimensions at capture time, when known. Together with
+    /// `display_bounds` this pins the capture scale so a later preflight can
+    /// refuse an action planned against a different geometry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_pixel_width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_pixel_height: Option<u32>,
     /// Bounds of that display in screen points.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_bounds: Option<Rect>,
@@ -1398,6 +1421,16 @@ pub struct PreflightRequest {
     /// Session mutation epoch expected by this dispatch.
     #[serde(default)]
     pub expected_epoch: u64,
+    /// The session's current mutation epoch, when it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_epoch: Option<u64>,
+    /// How the action is expected to be delivered; focus checks differ for
+    /// background delivery.
+    #[serde(default)]
+    pub delivery: DeliveryMode,
+    /// The ladder rung being preflighted, when the caller knows it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rung: Option<Rung>,
 }
 
 /// The adapter's answer to a preflight check.
@@ -2060,6 +2093,136 @@ pub struct WindowInfo {
     pub maximized: bool,
     /// Whether this window is the currently focused window.
     pub focused: bool,
+}
+
+/// Which macOS privacy permission a failure is about.
+///
+/// Kept as a typed field on [`crate::ComputerError::PermissionMissing`] so a
+/// caller can tell Accessibility from Screen Recording without parsing a
+/// message, and so the guide can name the missing pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MacosPermissionKind {
+    /// Accessibility / assistive access (`AXIsProcessTrusted`).
+    Accessibility,
+    /// Screen Recording (`CGPreflightScreenCaptureAccess`).
+    ScreenRecording,
+    /// Posting synthetic input events (`CGPreflightPostEventAccess`).
+    PostEvent,
+    /// Listening to input events (`CGPreflightListenEventAccess`).
+    ListenEvent,
+}
+
+impl MacosPermissionKind {
+    /// Stable wire name, matching the `serde` representation.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Accessibility => "accessibility",
+            Self::ScreenRecording => "screen_recording",
+            Self::PostEvent => "post_event",
+            Self::ListenEvent => "listen_event",
+        }
+    }
+
+    /// The System Settings pane that grants this permission.
+    pub fn settings_pane(self) -> &'static str {
+        match self {
+            Self::Accessibility | Self::PostEvent => "Privacy & Security → Accessibility",
+            Self::ScreenRecording => "Privacy & Security → Screen Recording",
+            Self::ListenEvent => "Privacy & Security → Input Monitoring",
+        }
+    }
+
+    /// The permission's human name.
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Accessibility => "Accessibility",
+            Self::ScreenRecording => "Screen Recording",
+            Self::PostEvent => "Post Event",
+            Self::ListenEvent => "Input Monitoring",
+        }
+    }
+}
+
+/// Which backend answered a preflight.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PreflightBackend {
+    Native,
+    Legacy,
+    /// The adapter has no preflight-specific backend (default or synthetic).
+    Default,
+}
+
+impl PreflightBackend {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Native => "native",
+            Self::Legacy => "legacy",
+            Self::Default => "default",
+        }
+    }
+}
+
+/// Outcome class of a preflight attempt, for timing telemetry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PreflightResult {
+    Proceed,
+    Refused,
+    Error,
+}
+
+impl PreflightResult {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Proceed => "proceed",
+            Self::Refused => "refused",
+            Self::Error => "error",
+        }
+    }
+}
+
+/// Stable preflight refusal codes, kept typed so timing stays `Copy`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PreflightCode {
+    StaleObservation,
+    FocusChanged,
+    GeometryChanged,
+    Occluded,
+    TargetMissing,
+    PermissionMissing,
+    Error,
+    Other,
+}
+
+impl PreflightCode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::StaleObservation => "stale_observation",
+            Self::FocusChanged => "focus_changed",
+            Self::GeometryChanged => "geometry_changed",
+            Self::Occluded => "occluded",
+            Self::TargetMissing => "target_missing",
+            Self::PermissionMissing => "permission_missing",
+            Self::Error => "preflight_error",
+            Self::Other => "other",
+        }
+    }
+
+    pub fn from_code(code: &str) -> Self {
+        match code {
+            "stale_observation" => Self::StaleObservation,
+            "focus_changed" => Self::FocusChanged,
+            "geometry_changed" => Self::GeometryChanged,
+            "occluded" => Self::Occluded,
+            "target_missing" => Self::TargetMissing,
+            "permission_missing" => Self::PermissionMissing,
+            "preflight_error" => Self::Error,
+            _ => Self::Other,
+        }
+    }
 }
 
 #[cfg(test)]

@@ -325,6 +325,21 @@ struct ChangingDesktop {
     clicks: std::sync::atomic::AtomicUsize,
 }
 
+/// Solid 100x100 PNG frames. Real decodable images, so the diff is visible
+/// whether the build decodes pixels or samples the payload bytes.
+const RED_FRAME: &str = concat!(
+    "iVBORw0KGgoAAAANSUhEUgAAAGQAAABkCAIAAAD/gAIDAAAAkElEQVR42u3QMQ0AAAjAsPk3DRb4eJpU",
+    "QZviSIEsWbJkyUKBLFmyZMlCgSxZsmTJQoEsWbJkyUKBLFmyZMlCgSxZsmTJQoEsWbJkyUKBLFmyZMlC",
+    "gSxZsmTJQoEsWbJkyUKBLFmyZMlCgSxZsmTJQoEsWbJkyUKBLFmyZMlCgSxZsmTJQoEsWbJkyUKBLFnv",
+    "Fp4t6yugc3LNAAAAAElFTkSuQmCC"
+);
+const BLUE_FRAME: &str = concat!(
+    "iVBORw0KGgoAAAANSUhEUgAAAGQAAABkCAIAAAD/gAIDAAAAkElEQVR42u3QMQ0AAAjAsPk3DRb4eJpU",
+    "QavhTIEsWbJkyUKBLFmyZMlCgSxZsmTJQoEsWbJkyUKBLFmyZMlCgSxZsmTJQoEsWbJkyUKBLFmyZMlC",
+    "gSxZsmTJQoEsWbJkyUKBLFmyZMlCgSxZsmTJQoEsWbJkyUKBLFmyZMlCgSxZsmTJQoEsWbJkyUKBLFnP",
+    "Fse76yukbN6SAAAAAElFTkSuQmCC"
+);
+
 impl ChangingDesktop {
     fn new() -> Arc<Self> {
         Arc::new(Self {
@@ -337,11 +352,8 @@ impl ChangingDesktop {
 impl ComputerAdapter for ChangingDesktop {
     async fn screenshot(&self, _region: Option<Rect>) -> syscity::computer::Result<Screenshot> {
         let n = self.clicks.load(std::sync::atomic::Ordering::SeqCst);
-        // Two alternating byte patterns: different everywhere, so the diff is
-        // visible whether the build decodes pixels or samples them.
-        let fill = if n % 2 == 0 { b'A' } else { b'B' };
-        let data = vec![fill; 10_000];
-        Ok(Screenshot::new(String::from_utf8(data).unwrap_or_default(), 100, 100))
+        let frame = if n % 2 == 0 { RED_FRAME } else { BLUE_FRAME };
+        Ok(Screenshot::new(frame.to_string(), 100, 100))
     }
 
     async fn read_ui_tree(&self, _app: Option<&str>) -> syscity::computer::Result<Vec<UiElement>> {

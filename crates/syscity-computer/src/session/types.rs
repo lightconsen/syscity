@@ -72,6 +72,18 @@ pub struct StepTiming {
     /// Whether the post-action settle wait was driven by the perception hub
     /// (event-driven) rather than the sleep-and-poll path.
     pub event_driven_settle: bool,
+    /// Time spent in the action preflight before dispatch.
+    #[serde(default)]
+    pub preflight_ms: Option<u64>,
+    /// What the preflight decided (`proceed`, `refused`, or `error`).
+    #[serde(default)]
+    pub preflight_result: Option<crate::PreflightResult>,
+    /// Which backend answered the preflight (`native`, `legacy`, `default`).
+    #[serde(default)]
+    pub preflight_backend: Option<crate::PreflightBackend>,
+    /// Stable refusal code, when the preflight refused.
+    #[serde(default)]
+    pub preflight_code: Option<crate::PreflightCode>,
 }
 
 /// What happened to one action.

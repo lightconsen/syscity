@@ -223,10 +223,25 @@ impl ComputerSession {
     /// Refresh the recorded observation from the adapter.
     ///
     /// A backend that stops publishing a binding clears the old one rather
-    /// than letting a stale observation remain current.
+    /// than letting a stale observation remain current. Also tracks the
+    /// observation epoch at which a new binding was first seen so a dispatch
+    /// that mutates the screen invalidates observations taken before it.
     pub async fn sync_observation(&self) -> Option<ObservationBinding> {
         let binding = self.adapter.observation_binding();
-        self.state.lock().await.observation = binding.clone();
+        let mut state = self.state.lock().await;
+        state.observation = binding.clone();
+        match &binding {
+            Some(published) => {
+                if state.last_binding.as_ref() != Some(published) {
+                    state.last_binding = Some(published.clone());
+                    state.observation_epoch = state.mutation_epoch;
+                }
+            }
+            None => {
+                state.last_binding = None;
+                state.observation_epoch = state.mutation_epoch;
+            }
+        }
         binding
     }
 

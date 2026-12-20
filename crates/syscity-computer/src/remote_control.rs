@@ -2208,6 +2208,9 @@ mod tests {
             target: None,
             binding: None,
             expected_epoch: 0,
+            current_epoch: None,
+            delivery: crate::DeliveryMode::Foreground,
+            rung: None,
         };
         let verdict = adapter.preflight(&request).await.unwrap();
         assert_eq!(verdict.refusal().expect("refusal").code, "isolated_observation_required");

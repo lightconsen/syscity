@@ -9,6 +9,7 @@ mod delivery;
 mod fixtures;
 mod ladder;
 mod perception;
+mod preflight;
 mod safety;
 mod settling;
 mod typed;

@@ -109,6 +109,12 @@ pub enum ComputerError {
     BlankScreen(String),
     #[error("Accessibility permission not granted")]
     AccessibilityDenied,
+    /// A macOS privacy permission was not granted, with the pane named.
+    #[error("macOS {} permission is not granted", kind.display_name())]
+    PermissionMissing { kind: crate::MacosPermissionKind },
+    /// Screen Recording is not granted, so no pixels can be captured.
+    #[error("Screen Recording permission is not granted")]
+    ScreenRecordingDenied,
     #[error("Background input is not available: {0}")]
     BackgroundInputUnavailable(String),
     #[error("Tool execution failed: {0}")]
@@ -352,6 +358,12 @@ pub trait ComputerAdapter: Send + Sync {
             "{} has no way to deliver input to an app that is not in front",
             std::env::consts::OS
         )))
+    }
+
+    /// Whether [`preflight`](Self::preflight) already performs the point
+    /// hit-test for a pixel rung, so the session need not query it twice.
+    fn preflight_handles_occlusion(&self) -> bool {
+        false
     }
 
     /// Geometry of the displays this adapter drives, in screen points.

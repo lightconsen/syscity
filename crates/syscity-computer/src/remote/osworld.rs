@@ -1333,6 +1333,9 @@ mod tests {
             target: None,
             binding,
             expected_epoch: 0,
+            current_epoch: None,
+            delivery: crate::DeliveryMode::Foreground,
+            rung: None,
         }
     }
 

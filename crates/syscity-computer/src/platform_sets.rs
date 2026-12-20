@@ -211,32 +211,28 @@ mod macos_set {
                 return false;
             }
 
-            // The accessibility grant does not decide availability — screenshot and
-            // AppleScript work without it, and this method answers `true` either
-            // way. All the probe buys is a warning and the one-time TCC dialog, and
-            // it shells out to `osascript`, which takes seconds while TCC is
-            // answering. This is on the system-prompt build path, so probing
-            // synchronously blocked a runtime worker for that long *per fresh
-            // conversation*. Run it once, off the caller's thread, and answer now.
+            // The accessibility grant does not decide availability — screenshot
+            // and AppleScript work without it, and this method answers `true`
+            // either way. Detection never prompts: the native preflight probes
+            // are cheap and side-effect free, so the only thing done here is a
+            // one-time structured warning naming the missing grants. A
+            // permission dialog is shown only when the caller explicitly asks
+            // for one (the permission request / guide paths).
             //
-            // Not under `cfg(test)`: a test run must not shell out to the system
-            // that way (it can raise a permission dialog on a developer's machine).
+            // Not under `cfg(test)`: a test run must not touch the system's
+            // privacy state or emit permission warnings for a developer's
+            // machine.
             #[cfg(not(test))]
             {
-                static PROBE: std::sync::Once = std::sync::Once::new();
-                PROBE.call_once(|| {
-                    std::thread::spawn(|| {
-                        if !permissions::has_accessibility_permission() {
-                            tracing::warn!(
-                            "macOS Accessibility permission not granted. Desktop control tools \
-                             (accessibility, click, type) will not work."
-                        );
-                            tracing::warn!("{}", permissions::accessibility_permission_guide());
-                            // The dialog stays visible after `osascript` returns.
-                            permissions::trigger_accessibility_prompt();
-                        }
-                    });
-                });
+                permissions::log_permission_status_once();
+                let status = permissions::permission_status();
+                if !status.accessibility {
+                    tracing::warn!(
+                        missing = ?status.missing(),
+                        "macOS Accessibility permission not granted. Desktop control tools \
+                         (accessibility, click, type) will not work."
+                    );
+                }
             }
 
             true

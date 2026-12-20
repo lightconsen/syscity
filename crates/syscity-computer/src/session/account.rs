@@ -154,8 +154,9 @@ impl ComputerSession {
         }
         evidence.escalation = None;
         let mut result = ActionResult::error(format!(
-            "uncertain mutation (delivery uncertain, retry unsafe): {error} — {recovery}"
-        ));
+            "uncertain: mutation may have partly happened ({error}) — {recovery}"
+        ))
+        .with_data(serde_json::json!({ "uncertain": true }));
         result.evidence = Some(evidence.clone());
         let verification = StepVerification::Unverifiable;
         let (rolled_back, reflection) = self
@@ -346,7 +347,7 @@ pub fn score_evidence(
         }
     };
 
-    crate::ActionEvidence {
+    let mut evidence = crate::ActionEvidence {
         rung,
         effect,
         delivery,
@@ -363,5 +364,20 @@ pub fn score_evidence(
         preflight_refusal: driver.and_then(|d| d.preflight_refusal.clone()),
         observation: driver.and_then(|d| d.observation.clone()),
         mutation_epoch: driver.and_then(|d| d.mutation_epoch),
+    };
+    // An adapter that admitted the delivery outcome is uncertain is never
+    // upgraded to a confirmed delivery by a missing observation, never
+    // offered an escalation (the next rung would apply it a second time),
+    // and is never marked safe to retry.
+    if driver_delivery == crate::DeliveryDisposition::DeliveryUncertain
+        && evidence.effect != ActionEffect::Refused
+    {
+        if evidence.effect != ActionEffect::Confirmed {
+            evidence.effect = ActionEffect::Unverifiable;
+        }
+        evidence.delivery = crate::DeliveryDisposition::DeliveryUncertain;
+        evidence.retry = crate::RetryDisposition::Unsafe;
+        evidence.escalation = None;
     }
+    evidence
 }

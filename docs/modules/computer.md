@@ -112,9 +112,226 @@ the runtime caveat about execution providers.
 
 | Platform | Module | Backend |
 |----------|--------|---------|
-| macOS | `platform_macos.rs` | AXUIElement, AppleScript |
+| macOS | `platform_macos/` | Native permission probes, AXUIElement, ScreenCaptureKit (`SCScreenshotManager`, macOS 14+), with AppleScript / `screencapture` legacy fallback |
 | Windows | `platform_windows.rs` | UIAutomation, SendKeys |
 | Linux | `platform_linux.rs` | xdotool, AT-SPI |
+
+### macOS native path, permissions, and preflight
+
+The macOS driver is native-first without changing the public `ComputerAdapter`
+surface. Each subsystem can be returned to its old path independently with an
+environment switch; a missing native API or a permission refusal is not
+silently treated as success.
+
+#### Permission probes (P0)
+
+`platform_macos/permissions.rs` detects the four grants independently instead
+of parsing `osascript` error text:
+
+| `MacosPermissionKind` | Native probe | Needed by |
+|---|---|---|
+| `Accessibility` | `AXIsProcessTrusted()` | tree reads, AX actions, window enumeration/geometry/control, native preflight checks |
+| `ScreenRecording` | `CGPreflightScreenCaptureAccess()` | screenshots and screen capture |
+| `PostEvent` | `CGPreflightPostEventAccess()` | pointer/keyboard/scroll/drag synthetic input |
+| `ListenEvent` | `CGPreflightListenEventAccess()` | event monitoring / input observation |
+
+`permission_status()` returns a structured `MacosPermissionStatus` with one
+boolean per grant plus `missing()`, `granted(kind)`, `all_granted()`, and
+`to_json()` (`accessibility`, `screen_recording`, `post_event`,
+`listen_event`, `missing`, `native`). `require_permission(kind)` maps a
+withheld grant to `ComputerError::ScreenRecordingDenied` for Screen Recording
+and `ComputerError::PermissionMissing { kind }` for the others; the permission
+dialogue is never triggered by detection. `log_permission_status_once()`
+records the structured status once per process, and macOS tool results include
+a `macos_permissions` diagnostic object. `permission_guide_for` /
+`accessibility_permission_guide` build recovery instructions naming only the
+missing System Settings panes; opening a pane is explicit
+(`open_settings_pane`, `open_missing_settings`), as is showing the Accessibility
+prompt (`trigger_accessibility_prompt`).
+
+TCC attaches grants to the signed application or responsible process that
+requests them (for example Terminal/iTerm2/IDE for a CLI build, or the
+`Syscity Desktop` bundle for the desktop app). Rebuilding, re-signing, moving
+the executable, or switching host process may require granting again in System
+Settings → Privacy & Security and restarting that host process; macOS does not
+apply a newly granted permission to an already-running process. The guide
+states this explicitly.
+
+#### Native Accessibility tree, actions, and look validation (P1)
+
+`platform_macos/ax.rs` uses `AXUIElement` directly through a small FFI wrapper
+whose blocking work runs on a bounded worker thread. Calls set
+`AXUIElementSetMessagingTimeout` and add an outer deadline, so a hung
+application cannot stall a tokio worker. Raw CF/AX references never cross an
+`.await` and none are serialized into JSON.
+
+- **Tree reads** walk from the application element with depth, node and
+  timeouts limits (`TreeLimits`), cycle protection, and an explicit truncation
+  flag. The walk is written against the `AxSource` trait so unit tests drive a
+  fake source without TCC or a desktop.
+- **Actions** (`AXPress`, `AXFocused` focus, and settable `AXValue`) resolve the
+  exact snapshot path and validate its native look before acting. A new
+  `NativeLook { pid, window_number, role, label, bounds }` is plain metadata;
+  a mismatch means the snapshot element is stale, never an invitation to fuzzy
+  relocate by similar label. `AXUIElementRef` lifetime stays inside the worker.
+- **Frontmost application** comes from the native focused-application query.
+  A refusal or failed native query returns `None` instead of falling through to
+  `osascript`; the legacy path is selected only by the explicit switch.
+- **Fallback** to System Events/AppleScript happens only when native AX reports
+  `Unsupported` (missing API/old system) or `SYSCITY_MACOS_NATIVE_AX=0`.
+  Permission denied, timeout, stale/invalid element, and attribute errors are
+  returned as structured errors, not hidden by a second script attempt.
+  Results carry `backend: "native" | "legacy"` and `ax_backend`
+  (`"native"` or `"applescript"`) so fallback is visible in logs and tool data.
+
+#### ScreenCaptureKit capture and `screencapture` fallback (P2)
+
+`platform_macos/capture.rs` implements a single-frame capture service rather
+than a long-lived `SCStream`. Native capture uses ScreenCaptureKit
+`SCShareableContent` / `SCContentFilter` / `SCStreamConfiguration` and
+`SCScreenshotManager`, which requires macOS 14 or newer; on older macOS or when
+SCK reports `Unsupported`, the legacy `screencapture` backend is used.
+
+The `CaptureRequest` carries display selection, optional region in screen
+points, cursor inclusion (preserving the old `screencapture -C` default), and
+PNG/JPEG format. A `CaptureFrame` reports encoded bytes, pixel dimensions,
+actual backend, display id/bounds, scale, duration, and cursor state.
+`Screenshot`, region/scale contracts, and the JSON/base64 fields of the macOS
+screenshot tool are preserved. `screenshot_fresh` always calls the capture
+service and never reuses a cached frame.
+
+Fallback and failure rules are deliberate:
+
+- `SYSCITY_MACOS_NATIVE_CAPTURE=0` forces `screencapture` directly.
+- Native fallback occurs only for `CaptureError::Unsupported` (unavailable
+  framework / pre-macOS 14 `SCScreenshotManager`).
+- A missing Screen Recording grant returns `ScreenRecordingDenied`; it does
+  not fall back into a blank capture.
+- Native timeout, malformed/zero-size output, empty bytes, or a blank or
+  protected (for example DRM black) frame is an error, never a silent legacy
+  retry or a successful screenshot.
+- Zero-area regions and capture timeouts are refused before/without harming a
+  later attempt.
+- Native capture runs on a detached worker with a hard deadline; legacy keeps
+  the old `screencapture -x [-C] [-D] [-R] [-t jpg]` invocation.
+
+Capture diagnostics (`backend`, `display_id`, `display_bounds`, `scale`,
+`duration_ms`, `cursor_included`, `format`) are available in the tool result
+and logs.
+
+#### Observation binding, epochs, refusals, and uncertain delivery (P3)
+
+`ObservationBinding` and `PreflightRequest` / `PreflightVerdict` live in
+`types.rs` with defaulted `ComputerAdapter` methods (`observation_binding()`
+returns `None`, `preflight()` returns `Proceed`), so Linux, Windows, headless,
+and remote adapters keep compiling and are not refused for a binding they never
+promised. `MacosComputerAdapter` publishes a serializable binding after every
+successful screenshot or UI-tree read: snapshot id (for a tree), sequence,
+frontmost app name/pid, window number, main display id/bounds/pixel dimensions
+(`coordinate_space_known`), capture timestamp, and
+`backend: "native" | "legacy"`. Legacy AppleScript/`screencapture` bindings are
+still subject to the same epoch and preflight checks; they are not a bypass.
+
+The session keeps a monotonic mutation epoch. A fresh observation is stamped
+with the current epoch; after any screen-mutating dispatch — whether the adapter
+reported success, error, or an uncertain result — the epoch advances. Read-only
+actions do not advance it. Before each rung, `ComputerSession::check_preflight`
+runs under the step budget and supplies the action, resolved target, binding,
+expected/current epoch, delivery mode, and rung. If a binding exists and the
+epoch moved, the action is refused as `stale_observation` before `execute` is
+ever called (a permission refusal keeps priority in the documented check
+order).
+
+`platform_macos/preflight.rs` evaluates the native checks on a detached,
+deadline-bounded worker (4 s outer deadline; a failure to answer becomes a
+`preflight_error` refusal). The pure evaluator takes an injectable
+`PreflightProbe`, so every rule has fake-source unit tests without TCC:
+
+1. Permission for the action and for the native queries it needs.
+2. Observation binding exists and epoch matches; a target snapshot id must
+   match the current observation, otherwise `target_missing`.
+3. For foreground pointer/keyboard delivery (not background or AX/page rungs),
+   the frontmost app still matches the observed app by pid or normalized name;
+   otherwise `focus_changed`, with `current_app` when known. The session never
+   switches focus for the caller, and an unrecorded focus fails closed.
+4. Display id, bounds, pixel dimensions/scale, target point and element bounds
+   still match the observation; otherwise `geometry_changed`.
+5. Pixel-rung actions require known coordinate mapping and a valid non-zero
+   point.
+6. Pixel targets use `AXUIElementCopyElementAtPosition` plus
+   `CGWindowListCopyWindowInfo` z-order. A different AX element at the point
+   produces `occluded` with an `Occluder` (role/label/bounds); a different
+   foreground window or replaced window at a normal layer produces `occluded`
+   with a `CGWindow` occluder. A missing hit produces `target_missing`.
+7. Semantic element targets validate the exact native look (pid/window if
+   known, role, label, bounds) at the snapshot path. Any mismatch is stale and
+   refused as `target_missing`; no fuzzy relocation is attempted. Missing AX
+   target for an AX rung is also `target_missing`.
+
+Refusal codes are typed in `PreflightCode` (`stale_observation`,
+`focus_changed`, `geometry_changed`, `occluded`, `target_missing`,
+`permission_missing`, `preflight_error`, `other`). A refusal produces:
+
+- `ActionResult::error("refused: <code> — <recovery>")` with `data.preflight`
+  containing `result` (`refused`/`error`), `backend`
+  (`native`/`legacy`/`default`), `elapsed_ms`, code, recovery, and optional
+  `current_app` / `occluder`;
+- `ActionEvidence` with `effect = refused`, `delivery = not_delivered`,
+  `retry = safe`, the recovery text, tried rungs, and any occluder;
+- no call to the adapter's `execute`, no `executed`/`dispatch` attempt, and no
+  auto-focus or auto-repair. The model must re-observe (fresh screenshot/tree
+  read) and re-plan.
+
+Dispatch failures that may have reached the system (timeout, tool failure,
+budget exhausted during dispatch, etc.) are handled differently for
+side-effecting actions: the step stops with `ActionEffect::Unverifiable`,
+`DeliveryDisposition::DeliveryUncertain`, `RetryDisposition::Unsafe`, message
+prefix `uncertain:`, `data.uncertain = true`, and `data.preflight` when a
+preflight ran. No automatic retry or escalation is attempted; the recovery text
+tells the caller to re-observe before acting again. Pure reads that time out
+remain ordinary failed reads.
+
+Preflight telemetry is attached to every processed step: `StepTiming` carries
+`preflight_ms`, `preflight_result` (`proceed`/`refused`/`error`),
+`preflight_backend`, and `preflight_code`, and the root computer tool result
+exposes `preflight_result`, `preflight_backend`, `preflight_ms`, and
+`preflight_code` at top level alongside the nested `data.preflight` and
+`data.timing`. `preflight_handles_occlusion()` lets the macOS native path
+replace the older standalone pixel hit-test without doubling the work; an
+adapter that returns the default `false` keeps the old check.
+
+#### Fallback switches
+
+All four switches are enabled by default. Only an explicit `0`, `false`, `off`,
+or `no` disables a subsystem; unset values and unrecognized spellings leave the
+native path on so a typo cannot silently hide a regression.
+
+| Variable | Disables | Resulting path |
+|---|---|---|
+| `SYSCITY_MACOS_NATIVE_PERMISSIONS` | Native preflight permission APIs | Legacy `osascript` Accessibility probe; the other three grants report present as before |
+| `SYSCITY_MACOS_NATIVE_AX` | Native AX tree/actions/frontmost query | System Events/AppleScript tree, actions, and frontmost lookup |
+| `SYSCITY_MACOS_NATIVE_CAPTURE` | ScreenCaptureKit primary capture | `screencapture` directly |
+| `SYSCITY_MACOS_NATIVE_PREFLIGHT` | Native preflight checks | Adapter returns `Proceed`; bindings/epochs are still recorded |
+
+The switches are independent: forcing legacy AX still records `legacy`
+bindings, and native preflight continues to use its own native probes unless
+the preflight switch is also disabled.
+
+#### Live qualification
+
+Unit and fake-source tests always run without TCC. Live macOS tests probe
+`permission_status()` (Accessibility, Screen Recording, Post Event as needed)
+and the existence of a display/frontmost app; if any prerequisite is missing
+they print a loud `[LIVE SKIP]` line with the missing pane and restart
+instructions, and return rather than reporting a silent pass. Live coverage
+exists for the permission probe/guide, native AX tree read and look
+validation/stale refusal, screen capture dimension/region/freshness checks, and
+native preflight (focus, geometry, epoch, and pixel-target preflight verdicts).
+An opt-in ignored test (`live_capture_performance_100`) measures native versus
+legacy capture timing and process count. Destructive real-input qualification
+remains manual: actual `AXPress` on a live control, dialog/window occlusion
+scenarios, macOS TCC revoke/regrant cycles, multi-display and Retina coordinate
+checks, and capture latency A/B comparison.
 
 ### Checkpoints and resume
 

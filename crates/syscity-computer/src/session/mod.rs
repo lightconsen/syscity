@@ -52,6 +52,8 @@ mod account;
 mod core;
 mod helpers;
 mod ladder;
+mod preflight;
+pub(crate) use preflight::{action_has_side_effects, error_may_have_dispatched};
 mod read_back;
 mod scope;
 mod step;
@@ -130,11 +132,16 @@ struct SessionState {
     coordinate_space: Option<CoordinateSpace>,
     /// Where a `hover` probe left the pointer, when it is still there.
     pointer_on_probe: Option<ProbeRest>,
-    /// Monotonic mutation epoch: incremented before any potentially mutating
-    /// dispatch, whether or not dispatch reports success.
+    /// Monotonic mutation epoch: incremented before/after any potentially
+    /// mutating dispatch, whether or not dispatch reports success.
     mutation_epoch: u64,
     /// Latest observation binding recorded by the adapter.
     observation: Option<ObservationBinding>,
+    /// The last observation binding the adapter published, used to recognise
+    /// a fresh observation and remember the epoch it was recorded at.
+    last_binding: Option<crate::ObservationBinding>,
+    /// Epoch at which `last_binding` was observed.
+    observation_epoch: u64,
     /// Input this session may still hold down.
     held_input: HeldInputState,
     /// Last preflight refusal, for diagnostics and checkpointing.
