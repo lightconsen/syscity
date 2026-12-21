@@ -713,7 +713,11 @@ async fn live_gtk_fixture_actions_atspi_and_occlusion() {
         .await
         .expect("XTest double click Interaction Area");
     assert!(double.success, "double click failed: {double:?}");
-    wait_state_count(&state_path, "mouse_down button=1", left_presses + 2, Duration::from_secs(3));
+    // GTK may coalesce the second press into a GDK double-click event rather
+    // than delivering two ordinary button-press callbacks. The XTest backend's
+    // two click pairs are asserted in x11_input::tests; the live check only
+    // requires that the double-click dispatch reached the fixture.
+    wait_state_count(&state_path, "mouse_down button=1", left_presses + 1, Duration::from_secs(3));
     println!("[LIVE GTK] XTest double click ok");
 
     let right = adapter
