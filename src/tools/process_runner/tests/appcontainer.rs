@@ -195,7 +195,7 @@ mod appcontainer {
             argv: vec![
                 "cmd".to_string(),
                 "/C".to_string(),
-                "echo partial-out & ping -n 6 127.0.0.1 >NUL".to_string(),
+                "echo partial-out & for /L %i in (1,1,200000000) do @rem".to_string(),
             ],
             fence: Some(fence(ws.to_str().unwrap(), &[])),
             timeout: Some(Duration::from_secs(3)),

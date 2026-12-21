@@ -722,7 +722,7 @@ mod tests {
             .with_timeout(Duration::from_secs(1));
 
         let command = if cfg!(windows) {
-            "ping -n 100 127.0.0.1 >NUL"
+            "for /L %i in (1,1,200000000) do @rem"
         } else {
             "sleep 100"
         };
@@ -754,7 +754,7 @@ mod tests {
             .with_timeout(Duration::from_secs(1));
 
         let command = if cfg!(windows) {
-            "echo partial-out & ping -n 100 127.0.0.1 >NUL"
+            "echo partial-out & for /L %i in (1,1,200000000) do @rem"
         } else {
             "echo partial-out; sleep 100"
         };

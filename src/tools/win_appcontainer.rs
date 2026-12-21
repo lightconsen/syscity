@@ -538,7 +538,27 @@ pub(crate) fn deny_write_acl(
         },
         Trustee: sid_trustee(sid),
     };
-    apply_acl_entries(path, &[revoke, deny], false)
+    apply_acl_entries(path, &[revoke, deny], false)?;
+    // Inheritable ACEs added to an existing directory are not retroactively
+    // pushed into already-present descendants by SetNamedSecurityInfoW. Walk
+    // the protected subtree once so existing files (.git/config, hooks, ...)
+    // carry the deny too.
+    if is_dir {
+        let entries = std::fs::read_dir(path)
+            .map_err(|e| WinFenceError::acl(path, format!("read_dir: {e}")))?;
+        for entry in entries {
+            let entry =
+                entry.map_err(|e| WinFenceError::acl(path, format!("read_dir entry: {e}")))?;
+            let child = entry.path();
+            let meta = std::fs::symlink_metadata(&child)
+                .map_err(|e| WinFenceError::acl(&child, format!("symlink_metadata: {e}")))?;
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            deny_write_acl(&child, sid, meta.is_dir())?;
+        }
+    }
+    Ok(())
 }
 
 /// A Windows Job object configured with `KILL_ON_JOB_CLOSE`.
