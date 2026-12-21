@@ -81,7 +81,7 @@ syscity = { path = "..", default-features = false, features = ["mobile"] }
 # that is already in the tree, so neither `cargo deny` nor `cargo audit` gains a
 # coordinate.
 [target.'cfg(target_os = "android")'.dependencies]
-jni = "0.21"
+jni = "0.22"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
