@@ -105,8 +105,9 @@ use windows_sys::Win32::Security::Isolation::{
 use windows_sys::Win32::Security::{
     AddMandatoryAce, CopySid, GetLengthSid, InitializeAcl, ACL, ACL_REVISION,
     CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, LABEL_SECURITY_INFORMATION, NO_INHERITANCE,
-    OBJECT_INHERIT_ACE, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, SECURITY_CAPABILITIES,
-    SID_AND_ATTRIBUTES, SUB_CONTAINERS_AND_OBJECTS_INHERIT, TOKEN_MANDATORY_POLICY_NO_WRITE_UP,
+    OBJECT_INHERIT_ACE, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+    SECURITY_ATTRIBUTES, SECURITY_CAPABILITIES, SID_AND_ATTRIBUTES,
+    SUB_CONTAINERS_AND_OBJECTS_INHERIT, TOKEN_MANDATORY_POLICY_NO_WRITE_UP,
 };
 #[cfg(test)]
 use windows_sys::Win32::Security::{GetAce, ACE_HEADER};
@@ -390,6 +391,7 @@ fn apply_acl_entries(
     path: &Path,
     explicit: &[EXPLICIT_ACCESS_W],
     label_low: bool,
+    protect_dacl: bool,
 ) -> Result<(), WinFenceError> {
     let wide = to_wide_nul(&path.to_string_lossy());
     unsafe {
@@ -449,7 +451,13 @@ fn apply_acl_entries(
             }
         }
 
-        let flags = DACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION;
+        let flags = DACL_SECURITY_INFORMATION
+            | LABEL_SECURITY_INFORMATION
+            | if protect_dacl {
+                PROTECTED_DACL_SECURITY_INFORMATION
+            } else {
+                0
+            };
         let status = SetNamedSecurityInfoW(
             wide.as_ptr(),
             SE_FILE_OBJECT,
@@ -488,7 +496,7 @@ pub(crate) fn grant_write_acl(path: &Path, sid: &AppContainerSid) -> Result<(), 
         grfInheritance: SUB_CONTAINERS_AND_OBJECTS_INHERIT,
         Trustee: sid_trustee(sid),
     };
-    apply_acl_entries(path, &[revoke, grant], true)
+    apply_acl_entries(path, &[revoke, grant], true, false)
 }
 
 /// Grant the AppContainer SID read/execute access to a directory tree (used
@@ -507,7 +515,7 @@ pub(crate) fn grant_read_exec_acl(path: &Path, sid: &AppContainerSid) -> Result<
         grfInheritance: SUB_CONTAINERS_AND_OBJECTS_INHERIT,
         Trustee: sid_trustee(sid),
     };
-    apply_acl_entries(path, &[revoke, grant], false)
+    apply_acl_entries(path, &[revoke, grant], false, false)
 }
 
 /// Deny the AppContainer SID all write/delete/ACL rights on an existing
@@ -538,7 +546,9 @@ pub(crate) fn deny_write_acl(
         },
         Trustee: sid_trustee(sid),
     };
-    apply_acl_entries(path, &[revoke, deny], false)?;
+    // Protect the deny from being displaced by a re-propagated inherited
+    // allow ACE from the workspace root.
+    apply_acl_entries(path, &[revoke, deny], false, true)?;
     // Inheritable ACEs added to an existing directory are not retroactively
     // pushed into already-present descendants by SetNamedSecurityInfoW. Walk
     // the protected subtree once so existing files (.git/config, hooks, ...)
