@@ -2666,6 +2666,81 @@ mod tests {
     }
 
     #[test]
+    fn semantic_looks_cover_extended_actions_and_refuse_unsupported_ones() {
+        let state = Arc::new(Mutex::new(FakeState::default()));
+        {
+            let mut s = state.lock().unwrap();
+            s.node("app", FakeNode::new("application").named("Demo").child("ctl"));
+            s.node(
+                "ctl",
+                FakeNode::new("split button")
+                    .named("Control")
+                    .action(0, "select")
+                    .action(1, "expand")
+                    .action(2, "collapse")
+                    .action(3, "increment")
+                    .action(4, "decrement")
+                    .action(5, "show-menu"),
+            );
+            s.app(FakeApp {
+                token: "app".to_string(),
+                app_pid: Some(4242),
+                name: Some("Demo".to_string()),
+                accessible_id: None,
+                process_generation: Some(1),
+            });
+        }
+        let mut service = service_with_state(state);
+        let tree = service
+            .read_tree(&RootSelector::by_pid(4242), &TreeLimits::default())
+            .unwrap();
+        let _ = tree;
+        let token = "ctl";
+        for action in [
+            AxAction::Select,
+            AxAction::Expand,
+            AxAction::Collapse,
+            AxAction::Increment,
+            AxAction::Decrement,
+            AxAction::ShowMenu,
+        ] {
+            let look = service
+                .look_for_ax_action(&token, &action)
+                .unwrap_or_else(|e| panic!("{action:?}: {e:?}"));
+            assert_eq!(
+                look.action,
+                match action {
+                    AxAction::Select => LookAction::Semantic {
+                        semantic: SemanticAction::Select
+                    },
+                    AxAction::Expand => LookAction::Semantic {
+                        semantic: SemanticAction::Expand
+                    },
+                    AxAction::Collapse => LookAction::Semantic {
+                        semantic: SemanticAction::Collapse
+                    },
+                    AxAction::Increment => LookAction::Semantic {
+                        semantic: SemanticAction::Increment
+                    },
+                    AxAction::Decrement => LookAction::Semantic {
+                        semantic: SemanticAction::Decrement
+                    },
+                    AxAction::ShowMenu => LookAction::Semantic {
+                        semantic: SemanticAction::ShowMenu
+                    },
+                    _ => unreachable!(),
+                }
+            );
+        }
+        for action in [AxAction::AddToSelection, AxAction::RemoveFromSelection] {
+            assert!(matches!(
+                service.look_for_ax_action(&token, &action),
+                Err(AtspiError::UnsupportedAction(_))
+            ));
+        }
+    }
+
+    #[test]
     fn map_actions_omits_unknown_and_ambiguous_semantics() {
         let actions = vec![
             RawAction {

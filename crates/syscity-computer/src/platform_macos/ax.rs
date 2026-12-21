@@ -1826,6 +1826,34 @@ mod tests {
     }
 
     #[test]
+    fn native_extended_semantic_actions_map_or_refuse() {
+        let mut fake = sample_app();
+        let path = [0usize, 0, 0];
+        for (action, expected) in [
+            (AxAction::Increment, "AXIncrement"),
+            (AxAction::Decrement, "AXDecrement"),
+            (AxAction::ShowMenu, "AXShowMenu"),
+        ] {
+            let (_, _) =
+                perform_action_from_source(&mut fake, None, None, &path, None, &action).unwrap();
+            assert_eq!(fake.performed.last(), Some(&(12, expected.to_string())));
+        }
+        let before = fake.performed.len();
+        for action in [
+            AxAction::Select,
+            AxAction::AddToSelection,
+            AxAction::RemoveFromSelection,
+            AxAction::Expand,
+            AxAction::Collapse,
+        ] {
+            let err = perform_action_from_source(&mut fake, None, None, &path, None, &action)
+                .unwrap_err();
+            assert_eq!(err, AxError::Api(AX_ERROR_ACTION_UNSUPPORTED), "{action:?}");
+        }
+        assert_eq!(fake.performed.len(), before);
+    }
+
+    #[test]
     fn set_value_refuses_a_non_settable_element() {
         let mut fake = sample_app();
         fake.node(13, "AXTextField", Some("Title")).settable = false;
