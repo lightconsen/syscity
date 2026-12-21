@@ -248,6 +248,12 @@ pub fn isolate_keyring() {
     ONCE.call_once(|| std::env::set_var("SYSCITY_DISABLE_KEYRING", "1"));
 }
 
+/// SQLite URL for a test database path, normalized for Windows separators.
+pub fn test_sqlite_url(path: &std::path::Path) -> String {
+    let path = path.to_string_lossy().replace('\\', "/");
+    format!("sqlite:{path}")
+}
+
 pub fn test_config(port: u16, with_provider: bool) -> GatewayConfig {
     isolate_keyring();
     let mut config = GatewayConfig::default();
@@ -256,7 +262,7 @@ pub fn test_config(port: u16, with_provider: bool) -> GatewayConfig {
     config.storage.storage_type = "sqlite".to_string();
     let db_path = std::env::temp_dir().join(format!("syscity_e2e_ws_test_{}.db", port));
     let _ = std::fs::remove_file(&db_path);
-    config.storage.database_url = Some(format!("sqlite:{}", db_path.display()));
+    config.storage.database_url = Some(test_sqlite_url(&db_path));
     config.security.auth_mode = AuthMode::None;
     // The simulator connects as an anonymous local client and exercises
     // admin-tier commands (`/mcp`, `/debug`) — `commands.execute` routes those
@@ -553,6 +559,85 @@ pub fn test_paths_root() -> Arc<SyscityPaths> {
     let _already_installed = syscity::dirs::set_default_paths(paths.clone());
 
     paths
+}
+
+/// Name and arguments for the host's general-purpose command tool.
+///
+/// The shell tool is `/bin/sh` on Unix; Windows exposes PowerShell through its
+/// own tool. Tests that need a real command use this pair so the same journey
+/// runs on every CI platform.
+pub fn shell_tool_name() -> &'static str {
+    if cfg!(windows) {
+        "windows_powershell"
+    } else {
+        "shell"
+    }
+}
+
+pub fn shell_tool_arguments(command: &str) -> serde_json::Value {
+    if cfg!(windows) {
+        json!({ "script": command })
+    } else {
+        json!({ "command": command })
+    }
+}
+
+/// A command that writes `content` to `path` with the host command tool.
+pub fn shell_write_command(path: &std::path::Path, content: &str) -> String {
+    if cfg!(windows) {
+        // Use the full path with forward slashes: PowerShell treats it as one
+        // literal argument, avoiding escaping differences between hosts.
+        let path = path.to_string_lossy().replace('\\', "/");
+        format!("Set-Content -LiteralPath '{}' -Value '{}'", path, content)
+    } else {
+        format!("echo {} > '{}'", content, path.display())
+    }
+}
+
+/// Command that prints exact text (used by shell hooks returning JSON).
+pub fn shell_print_command(text: &str) -> String {
+    if cfg!(windows) {
+        format!("Write-Output '{}'", text.replace('\'', "''"))
+    } else {
+        format!("printf '%s' '{}'", text.replace('\'', "'\\''"))
+    }
+}
+
+/// Command that appends exact text to a file.
+pub fn shell_append_command(path: &std::path::Path, text: &str) -> String {
+    if cfg!(windows) {
+        let path = path.to_string_lossy().replace('\\', "/");
+        format!("Add-Content -LiteralPath '{}' -Value '{}'", path, text.replace('\'', "''"))
+    } else {
+        format!("printf '%s' '{}' >> '{}'", text.replace('\'', "'\\''"), path.display())
+    }
+}
+
+/// Command that reads a file (used by goal conditions).
+pub fn shell_read_command(path: &str) -> String {
+    if cfg!(windows) {
+        format!("Get-Content -Raw -LiteralPath '{}'", path.replace('\'', "''"))
+    } else {
+        format!("cat '{}'", path.replace('\'', "'\\''"))
+    }
+}
+
+/// A failing command that sleeps first, keeping a goal alive for one round.
+pub fn shell_sleep_fail_command(seconds: u64) -> String {
+    if cfg!(windows) {
+        format!("Start-Sleep -Seconds {seconds}; exit 1")
+    } else {
+        format!("sleep {seconds}; exit 1")
+    }
+}
+
+/// Command that prints `count` copies of `ch` followed by a newline.
+pub fn shell_repeat_line_command(ch: char, count: usize) -> String {
+    if cfg!(windows) {
+        format!("Write-Output ('{}' * {count})", ch)
+    } else {
+        format!("head -c {count} /dev/zero | tr '\\0' '{ch}'; echo")
+    }
 }
 
 /// Build a gateway that cannot touch the real `~/.syscity`.
@@ -1112,6 +1197,7 @@ mod computer_calculator_tests;
 mod computer_play_tests;
 mod computer_resume_tests;
 mod computer_run_tests;
+mod computer_safety_tests;
 mod computer_tests;
 mod cron_journey_tests;
 mod delegation_push_tests;

@@ -19,6 +19,8 @@ import stat
 import sys
 import tempfile
 import time
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -29,6 +31,7 @@ from sycity_agent import (  # noqa: E402
     SyscityStepAgent,
     summarize,
 )
+import run as osworld_run  # noqa: E402
 
 FAKE_SYSCITY = """#!/usr/bin/env python3
 import json, sys
@@ -195,6 +198,45 @@ class ReplayTest(unittest.TestCase):
     def test_no_scores_is_reported_as_unknown_not_as_zero(self):
         report = summarize([], [], ["vm/1: no kvm"])
         self.assertIsNone(report["success_rate"])
+
+    def test_report_carries_reproducible_metadata_and_no_environment_secrets(self):
+        args = SimpleNamespace(
+            split="test_small",
+            meta=None,
+            domain="all",
+            syscity="/opt/syscity",
+            mode="step",
+            provider="deepseek",
+            model="deepseek-v4-flash",
+            max_steps=60,
+            provider_name="docker",
+        )
+        started = datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
+        finished = started + timedelta(seconds=7.5)
+        os.environ["REPORT_TEST_SECRET"] = "never-in-report"
+        self.addCleanup(os.environ.pop, "REPORT_TEST_SECRET", None)
+        report = osworld_run.build_report(
+            args,
+            ["p/a/result.txt"],
+            [1.0, 0.0],
+            ["infra/1: no vnc"],
+            3,
+            started,
+            finished,
+            "abc123",
+        )
+        self.assertEqual(report["scored"], 2)
+        self.assertEqual(report["passed"], 1)
+        self.assertEqual(report["success_rate"], 0.5)
+        self.assertEqual(report["infra_errors"], 1)
+        self.assertEqual(report["tasks_requested"], 3)
+        self.assertEqual(report["vm_provider"], "docker")
+        self.assertEqual(report["mode"], "step")
+        self.assertEqual(report["started_at"], "2026-01-02T03:04:05Z")
+        self.assertEqual(report["finished_at"], "2026-01-02T03:04:12.500000Z")
+        self.assertEqual(report["duration_seconds"], 7.5)
+        self.assertEqual(report["source_commit"], "abc123")
+        self.assertNotIn("never-in-report", json.dumps(report))
 
 
 CLICK = "import pyautogui\npyautogui.click(1, 2, button='left')\n"

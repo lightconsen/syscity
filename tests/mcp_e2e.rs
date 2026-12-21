@@ -7,22 +7,27 @@ mod common;
 use syscity::mcp::{McpManager, McpServerConfig, McpTransport};
 use tokio::time::{timeout, Duration};
 
-/// Helper: skip test gracefully if `python3` is not available.
-async fn ensure_python3() {
-    if tokio::process::Command::new("python3")
-        .arg("--version")
-        .output()
-        .await
-        .is_err()
-    {
-        eprintln!("Skipping MCP E2E test: python3 not available");
-        std::process::exit(0);
+/// Find a Python executable on PATH (`python3` on Unix, `python` on Windows).
+async fn python_command() -> Option<&'static str> {
+    for candidate in ["python3", "python"] {
+        if tokio::process::Command::new(candidate)
+            .arg("--version")
+            .output()
+            .await
+            .is_ok_and(|out| out.status.success())
+        {
+            return Some(candidate);
+        }
     }
+    None
 }
 
 #[tokio::test]
 async fn test_mcp_manager_connects_to_mock_server_and_lists_tools() {
-    ensure_python3().await;
+    let Some(python) = python_command().await else {
+        eprintln!("Skipping MCP E2E test: no Python executable on PATH");
+        return;
+    };
     common::install_test_root();
 
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -30,7 +35,7 @@ async fn test_mcp_manager_connects_to_mock_server_and_lists_tools() {
 
     let config = McpServerConfig {
         transport: McpTransport::Stdio,
-        command: Some("python3".to_string()),
+        command: Some(python.to_string()),
         args: vec![mock_server.to_string_lossy().to_string()],
         ..Default::default()
     };
@@ -54,7 +59,10 @@ async fn test_mcp_manager_connects_to_mock_server_and_lists_tools() {
 
 #[tokio::test]
 async fn test_mcp_manager_reconnects_after_disconnect() {
-    ensure_python3().await;
+    let Some(python) = python_command().await else {
+        eprintln!("Skipping MCP E2E test: no Python executable on PATH");
+        return;
+    };
     common::install_test_root();
 
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -62,7 +70,7 @@ async fn test_mcp_manager_reconnects_after_disconnect() {
 
     let config = McpServerConfig {
         transport: McpTransport::Stdio,
-        command: Some("python3".to_string()),
+        command: Some(python.to_string()),
         args: vec![mock_server.to_string_lossy().to_string()],
         ..Default::default()
     };

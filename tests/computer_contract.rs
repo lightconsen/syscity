@@ -121,6 +121,18 @@ impl ContractAdapter {
         self
     }
 
+    /// Mark a leaf as a provider-protected control and give it a value that
+    /// must never appear in a refusal, result, finding, or diagnostic.
+    fn protecting(mut self, label: &str, value: &str) -> Self {
+        for element in self.elements.iter_mut().flat_map(|root| &mut root.children) {
+            if element.label.as_deref() == Some(label) {
+                element.protected = true;
+                element.value = Some(value.to_string());
+            }
+        }
+        self
+    }
+
     async fn pause(&self) {
         if !self.delay.is_zero() {
             tokio::time::sleep(self.delay).await;
@@ -410,7 +422,7 @@ impl ContractAdapter {
                 path: vec![0, 0],
                 actions: element.actions.clone(),
                 enabled: element.enabled,
-                protected: false,
+                protected: element.protected,
             }),
             app: Some("Contract".to_string()),
             snapshot: None,
@@ -521,6 +533,43 @@ async fn a_disabled_control_is_refused_before_dispatch() {
     let evidence = outcome.evidence.expect("evidence");
     assert_eq!(evidence.effect, ActionEffect::Refused);
     assert!(outcome.result.message.contains("disabled"), "{}", outcome.result.message);
+}
+
+/// A provider-marked protected control is refused before any rung runs, and
+/// the value it carries does not leak into the result, evidence, or findings.
+#[tokio::test]
+async fn a_protected_target_is_refused_without_leaking_its_value() {
+    const PROTECTED_VALUE: &str = "canary-protected-value-8e21";
+    let adapter = Arc::new(ContractAdapter::new(ENABLED, true).protecting("Save", PROTECTED_VALUE));
+    let outcome = session(adapter.clone())
+        .execute(click(ClickTarget::ElementLabel("Save".to_string())))
+        .await
+        .expect("a refusal is an outcome");
+
+    assert!(
+        adapter.delivered().is_empty(),
+        "a protected target must not reach any rung: {:?}",
+        adapter.delivered()
+    );
+    let evidence = outcome.evidence.expect("evidence");
+    assert_eq!(evidence.effect, ActionEffect::Refused);
+    assert_eq!(evidence.delivery, DeliveryDisposition::NotDelivered);
+    assert_eq!(evidence.dispatched, Some(false));
+    assert!(outcome.sensitive_target);
+    assert!(!outcome.sensitive_before.is_empty());
+
+    let serialized = serde_json::to_string(&serde_json::json!({
+        "message": outcome.result.message,
+        "data": outcome.result.data,
+        "evidence": evidence,
+        "sensitive_before": outcome.sensitive_before,
+        "sensitive_after": outcome.sensitive_after,
+    }))
+    .expect("serialize refusal");
+    assert!(
+        !serialized.contains(PROTECTED_VALUE),
+        "protected value leaked from the refusal: {serialized}"
+    );
 }
 
 /// An action the delivery mode cannot carry is refused, not escalated into the

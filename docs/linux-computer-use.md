@@ -342,6 +342,9 @@ preflight or X11 input cleanup.
 
 ## Live qualification tests
 
+The full scenario-to-test map, including the deterministic contract and
+gateway layers, is in [computer-use-test-matrix.md](computer-use-test-matrix.md).
+
 Fake-backed unit tests cover geometry/capture/input/AT-SPI/preflight logic on
 every host. Real display behaviour is covered by
 `crates/syscity-computer/tests/linux_live.rs`, which probes prerequisites and
@@ -354,8 +357,9 @@ with `at-spi-bus-launcher`, `openbox`, `python3-gi`, `gir1.2-atspi-2.0` and
 `SYSCITY_REQUIRE_LIVE_ATSPI=1`; with those flags a missing prerequisite fails
 the test instead of turning into a green skip. The suite launches a controlled
 GTK3 fixture (`tests/fixtures/gtk_fixture.py`) and exercises real XTest
-click/type/drag, AT-SPI tree read/Press/protected-control refusal and a
-separate-process cover window that must be refused as `occluded`.
+click/type/drag, AT-SPI tree read/Press/protected-control refusal (the fixture
+must record no `password_changed` state) and a separate-process cover window
+that must be refused as `occluded`.
 
 On a Linux host with a real X11 session:
 

@@ -19,15 +19,16 @@ fn shell_mock_provider() -> MockProvider {
             return ProviderMessage::assistant("The output is: hello-from-shell-test");
         }
 
-        // First turn — request the shell tool.
+        // First turn — request the host's command tool.
+        let (name, arguments) = (
+            super::shell_tool_name().to_string(),
+            super::shell_tool_arguments("echo hello-from-shell-test").to_string(),
+        );
         ProviderMessage::assistant("I'll run that command for you.").with_tool_calls(vec![
             ToolCall {
                 id: "call_shell_1".to_string(),
                 call_type: "function".to_string(),
-                function: FunctionCall {
-                    name: "shell".to_string(),
-                    arguments: r#"{"command":"echo hello-from-shell-test"}"#.to_string(),
-                },
+                function: FunctionCall { name, arguments },
                 index: None,
                 result: None,
             },
@@ -63,7 +64,8 @@ async fn mock_shell_tool_invoked_via_chat() {
                         match name {
                             Some("tool.calling") => {
                                 if let Some(ref p) = payload {
-                                    if p.get("tool_name").and_then(|v| v.as_str()) == Some("shell")
+                                    if p.get("tool_name").and_then(|v| v.as_str())
+                                        == Some(super::shell_tool_name())
                                     {
                                         shell_called = true;
                                     }
@@ -158,8 +160,9 @@ async fn request_tail_has_state_snapshot_and_system_prompt_lacks_current_time() 
 /// Build a MockProvider that drives a two-turn file tool conversation.
 ///
 /// Uses a callback so cache-check prompts don't consume a fixed-sequence slot.
-fn file_mock_provider() -> MockProvider {
-    MockProvider::new().with_callback(|messages| {
+fn file_mock_provider(path: std::path::PathBuf) -> MockProvider {
+    let path = path.to_string_lossy().to_string();
+    MockProvider::new().with_callback(move |messages| {
         // Cache-check prompt is a single user message asking about caching.
         if messages.len() == 1 && messages[0].content.contains("NOCACHE") {
             return ProviderMessage::assistant("NOCACHE");
@@ -172,13 +175,14 @@ fn file_mock_provider() -> MockProvider {
         }
 
         // First turn — request the file_write tool.
+        let arguments =
+            serde_json::json!({ "path": &path, "content": "mock-e2e-content" }).to_string();
         ProviderMessage::assistant("I'll write the file for you.").with_tool_calls(vec![ToolCall {
             id: "call_file_1".to_string(),
             call_type: "function".to_string(),
             function: FunctionCall {
                 name: "file_write".to_string(),
-                arguments: r#"{"path":"/tmp/syscity-mock-e2e.txt","content":"mock-e2e-content"}"#
-                    .to_string(),
+                arguments,
             },
             index: None,
             result: None,
@@ -189,11 +193,12 @@ fn file_mock_provider() -> MockProvider {
 #[tokio::test]
 #[serial]
 async fn mock_file_tool_invoked_via_chat() {
-    // Fresh target: the write guard would otherwise reject overwriting a
-    // leftover from a previous run.
-    let _ = std::fs::remove_file("/tmp/syscity-mock-e2e.txt");
+    // Fresh target under the OS temp directory: portable across Unix/Windows.
+    let dir = tempfile::tempdir().expect("mock file fixture dir");
+    let target = dir.path().join("syscity-mock-e2e.txt");
+    let _ = std::fs::remove_file(&target);
     let port = free_port();
-    start_test_gateway_with_mock(port, file_mock_provider()).await;
+    start_test_gateway_with_mock(port, file_mock_provider(target.clone())).await;
     let mut client = FrontendSimulator::connect(port).await;
 
     let sid = client.create_session().await;
@@ -202,8 +207,10 @@ async fn mock_file_tool_invoked_via_chat() {
     client
         .send_chat(
             &sid,
-            "Use the file_write tool to create a file at /tmp/syscity-mock-e2e.txt with content \
-             'mock-e2e-content'.",
+            &format!(
+                "Use the file_write tool to create a file at {} with content 'mock-e2e-content'.",
+                target.display()
+            ),
         )
         .await;
 
@@ -247,7 +254,7 @@ async fn mock_file_tool_invoked_via_chat() {
     assert!(chat_final.is_some(), "Expected chat.final event");
 
     // Verify the file was actually written
-    let content = std::fs::read_to_string("/tmp/syscity-mock-e2e.txt").unwrap();
+    let content = std::fs::read_to_string(&target).unwrap();
     assert_eq!(content, "mock-e2e-content");
 }
 

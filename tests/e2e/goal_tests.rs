@@ -95,8 +95,19 @@ fn goal_mock_provider() -> MockProvider {
         // Goal parsing call: system prompt contains "goal analyzer".
         let is_goal_parse = messages.iter().any(|m| m.content.contains("goal analyzer"));
         if is_goal_parse {
+            let command = shell_sleep_fail_command(2);
             return ProviderMessage::assistant(
-                r#"{"description":"test goal","conditions":[{"type":"exit_code","command":"sleep 2; exit 1","expected":0}],"max_rounds":1,"model_override":"mock-model"}"#,
+                serde_json::json!({
+                    "description": "test goal",
+                    "conditions": [{
+                        "type": "exit_code",
+                        "command": command,
+                        "expected": 0
+                    }],
+                    "max_rounds": 1,
+                    "model_override": "mock-model"
+                })
+                .to_string(),
             );
         }
 

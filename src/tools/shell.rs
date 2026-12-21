@@ -61,6 +61,7 @@ impl ShellTool {
 /// Allowed shell interpreters. Any other value of `$SHELL` falls back to
 /// `/bin/sh` to prevent a malicious or unexpected interpreter from being
 /// invoked by the shell tool.
+#[cfg(not(windows))]
 const ALLOWED_SHELLS: &[&str] = &[
     "/bin/sh",
     "/bin/bash",
@@ -70,11 +71,59 @@ const ALLOWED_SHELLS: &[&str] = &[
 ];
 
 /// Resolve the shell interpreter to use, validating against an allowlist.
+#[cfg(not(windows))]
 pub(crate) fn resolve_shell() -> String {
     std::env::var("SHELL")
         .ok()
         .filter(|s| ALLOWED_SHELLS.contains(&s.as_str()))
         .unwrap_or_else(|| "/bin/sh".to_string())
+}
+
+/// Build the command vector for one shell command on this host.
+///
+/// Unix keeps the allowlisted `/bin/sh`/`bash`/`zsh` wrapper. Windows has no
+/// POSIX shell at a stable path; hooks and goal conditions use PowerShell,
+/// whose `-Command` mode accepts the same inline command model.
+pub(crate) fn shell_argv(command: &str) -> Vec<String> {
+    #[cfg(windows)]
+    {
+        // Prefer the absolute system path: hooks run with a cleared
+        // environment, where PATH-based lookup of powershell.exe is not
+        // guaranteed on every Windows installation.
+        let powershell = std::env::var_os("SystemRoot")
+            .map(std::path::PathBuf::from)
+            .map(|root| {
+                root.join("System32")
+                    .join("WindowsPowerShell")
+                    .join("v1.0")
+                    .join("powershell.exe")
+            })
+            .filter(|path| path.is_file())
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "powershell.exe".to_string());
+        vec![
+            powershell,
+            "-NoProfile".to_string(),
+            "-NonInteractive".to_string(),
+            "-ExecutionPolicy".to_string(),
+            "Bypass".to_string(),
+            "-Command".to_string(),
+            command.to_string(),
+        ]
+    }
+    #[cfg(not(windows))]
+    {
+        vec![resolve_shell(), "-c".to_string(), command.to_string()]
+    }
+}
+
+/// A `tokio::process::Command` configured with the platform shell wrapper.
+pub(crate) fn shell_command(command: &str) -> tokio::process::Command {
+    let mut argv = shell_argv(command);
+    let program = argv.remove(0);
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.args(argv);
+    cmd
 }
 
 /// Returns `true` if `cmd` contains shell control operators that could be
@@ -226,14 +275,11 @@ impl Tool for ShellTool {
         info!("Executing shell command: {}", command_str);
         debug!("Working directory: {:?}", working_dir);
 
-        // Parse command (handle shell operators like |, &&, etc.)
-        let shell = resolve_shell();
-
         let start_time = std::time::Instant::now();
 
         // Build the request with resource limits if sandboxed
         let mut req = ProcessRequest {
-            argv: vec![shell, "-c".to_string(), command_str.to_string()],
+            argv: shell_argv(command_str),
             cwd: Some(working_dir),
             env_clear: true,
             env: context.environment().clone(),

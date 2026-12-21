@@ -248,13 +248,104 @@ jobs:
     needs: check
     # Drafts skip the expensive half; the cheap jobs below still run.
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
-    timeout-minutes: 120
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      # `--all-features` enables `embedded-assets`, which rust-embeds `dist/`
-      # at compile time; the directory must exist even though nothing builds
-      # the frontend here.
+      - name: Install pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: 9
+
+      - name: Get pnpm store directory
+        id: pnpm-cache
+        shell: bash
+        run: echo "STORE_PATH=$(pnpm store path --silent)" >> "$GITHUB_OUTPUT"
+
+      - name: Setup pnpm cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ steps.pnpm-cache.outputs.STORE_PATH }}
+          key: ${{ runner.os }}-pnpm-store-${{ hashFiles('web/pnpm-lock.yaml') }}
+          restore-keys: |
+            ${{ runner.os }}-pnpm-store-
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+
+      - name: Build frontend
+        working-directory: web
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm run build
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: "1.97"
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Ensure ffmpeg is available
+        shell: pwsh
+        run: |
+          if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
+            choco install ffmpeg -y --no-progress
+          }
+
+      - name: Check
+        run: cargo check --all-features
+
+      - name: Run unit and integration tests
+        shell: bash
+        run: "cargo test --all-features -- --skip e2e:: --nocapture"
+
+      - name: Run syscity-computer crate tests
+        shell: bash
+        run: cargo test -p syscity-computer --all-features -- --nocapture
+
+      - name: Run doc tests
+        shell: bash
+        run: cargo test --doc --all-features
+
+      - name: Run portable E2E tests (mock + no-provider)
+        shell: bash
+        # Excludes real desktop-permission suites and the real-display video
+        # test; browser and ffmpeg screen-recorder suites have dedicated
+        # required steps below. Hooks/goals run through the platform shell
+        # (PowerShell on Windows); all tool/file/MCP/spill fixtures are portable.
+        run: |
+          cargo test --all-features --test e2e_test -- \
+            --skip browser_chat_tests \
+            --skip computer_calculator_tests \
+            --skip computer_tests \
+            --skip a_recording_captures_a_video_when_the_option_is_on \
+            --test-threads=1
+
+      - name: Run browser E2E tests
+        shell: bash
+        env:
+          SYSCITY_REQUIRE_CHROME: "1"
+        run: "cargo test --all-features --test e2e_test -- e2e::browser_chat_tests:: --test-threads=1"
+
+      - name: Run screen recorder tests (ffmpeg required)
+        shell: bash
+        run: "cargo test --all-features --test e2e_test -- e2e::screen_recorder_tests:: --ignored --test-threads=1"
+
+  windows-qualification:
+    name: Windows Live Qualification
+    # Native Win32/UIA/SendInput checks stay separate from the portable test
+    # matrix above: they need the worker binary and an interactive desktop.
+    runs-on: windows-latest
+    needs: check
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
       - name: Ensure web assets directory exists
         run: New-Item -ItemType Directory -Force -Path dist | Out-Null
 
@@ -265,9 +356,6 @@ jobs:
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-
-      - name: Check
-        run: cargo check --all-features
 
       - name: Verify Windows UIA worker sidecar config
         shell: pwsh
@@ -405,7 +493,7 @@ jobs:
       - name: Install system build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y protobuf-compiler pkg-config libasound2-dev libdbus-1-dev
+          sudo apt-get install -y protobuf-compiler pkg-config libasound2-dev libdbus-1-dev ffmpeg
 
       - name: Install pnpm
         uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
@@ -466,44 +554,47 @@ jobs:
 
       - name: Run E2E tests (mock + no-provider)
         # The chat journeys fall back to the mock provider when none is
-        # configured, so they run here. `browser_chat_tests` is skipped on
-        # purpose: it needs a real Chrome and self-skips without one, which
-        # would report green without running anything.
+        # configured, so they run here. Browser tests get their own required
+        # step below so a missing Chrome fails instead of self-skipping.
         run: |
           cargo test --test e2e_test -- \
             --skip browser_chat_tests \
             --test-threads=1
+
+      - name: Run browser E2E tests
+        env:
+          SYSCITY_REQUIRE_CHROME: "1"
+        run: "cargo test --test e2e_test -- e2e::browser_chat_tests:: --test-threads=1"
+
+      - name: Run screen recorder tests (ffmpeg required)
+        run: "cargo test --test e2e_test -- e2e::screen_recorder_tests:: --ignored --test-threads=1"
 
       - name: Run doc tests
         run: cargo test --doc --all-features
 
   test-macos:
     name: Test (macOS)
-    # Post-merge only. At GitHub's macOS rate this job alone is ~$4.6 per run —
-    # roughly four times the entire Linux matrix — and it was the single
-    # largest line in the metered usage. Pull requests are therefore gated by
-    # the Linux and Windows jobs; the macOS-only code (Seatbelt, the macOS
-    # platform modules) is verified on `main` instead.
+    # Post-merge only: the full macOS suite is long and shares the limited
+    # macOS runner pool. Pull requests are gated by the Linux and Windows
+    # jobs; the macOS-only code (Seatbelt, the macOS platform modules) is
+    # verified on `main` instead.
     #
     # The trade: a macOS-only break now lands on `main` rather than on the
-    # pull request. Move this back to pull requests if that ever costs more
-    # than the minutes it saves.
+    # pull request. Move this back to pull requests if the macOS runner
+    # queue and wall-clock budget allow it.
     if: github.event_name == 'push'
     runs-on: macos-latest
     needs: check
-    # 120, the same ceiling `windows` carries. 90 was already the job's real
-    # duration rather than a comfortable margin: on consecutive runs the same
-    # command took 80.1 min (passed) and was still linking when 90 expired
-    # (cancelled at 09:57:46, 88.3 min into the step). The variance is the
-    # runner, not the code — `macos-latest` restores a cold `target/` whenever
-    # the cache key misses and links ~1300 test binaries. A job that is
-    # cancelled looks like a failure in the branch status for no reason.
-    timeout-minutes: 120
+    # 180: room for the full unit/integration suite, the syscity-computer
+    # crate, the portable E2E suite and doc tests. A cold `macos-latest`
+    # restore links ~1300 test binaries; 90 was already tight before the
+    # portable matrix was added.
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Install system build dependencies
-        run: brew install protobuf
+        run: brew install protobuf ffmpeg
 
       - name: Install pnpm
         uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
@@ -545,6 +636,32 @@ jobs:
       - name: Run tests
         run: "cargo test --all-features -- --skip e2e:: --nocapture"
 
+      - name: Run syscity-computer crate tests
+        run: cargo test -p syscity-computer --all-features -- --nocapture
+
+      - name: Run portable E2E tests (mock + no-provider)
+        # Excludes real desktop tools, real-screen calculator runs and the
+        # real-display video recording test. Browser and ffmpeg suites have
+        # their own required steps below.
+        run: |
+          cargo test --all-features --test e2e_test -- \
+            --skip browser_chat_tests \
+            --skip computer_calculator_tests \
+            --skip computer_tests \
+            --skip a_recording_captures_a_video_when_the_option_is_on \
+            --test-threads=1
+
+      - name: Run browser E2E tests
+        env:
+          SYSCITY_REQUIRE_CHROME: "1"
+        run: "cargo test --all-features --test e2e_test -- e2e::browser_chat_tests:: --test-threads=1"
+
+      - name: Run screen recorder tests (ffmpeg required)
+        run: "cargo test --all-features --test e2e_test -- e2e::screen_recorder_tests:: --ignored --test-threads=1"
+
+      - name: Run doc tests
+        run: cargo test --doc --all-features
+
   build:
     name: Build
     # The one combination nothing else covers: **default** features on Linux.
@@ -552,8 +669,8 @@ jobs:
     # Windows, and `test-macos` does it on macOS after a merge.
     #
     # The macOS arm was dropped here rather than kept as a default-features
-    # compile check: at $0.062/min it cost about $0.50 per run — ~$69 a month
-    # — to re-verify a feature set `test-macos` already covers on `main`.
+    # compile check: it would re-verify a feature set `test-macos` already
+    # covers on `main`, while adding another long macOS queue wait.
     runs-on: ubuntu-latest
     needs: check
     # Drafts skip the expensive half; the cheap jobs below still run.

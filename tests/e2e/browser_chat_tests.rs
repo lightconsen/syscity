@@ -7,36 +7,55 @@
 
 use super::*;
 
-/// Check if Chrome/Chromium is available on the system
+/// Whether a Chrome/Chromium binary is usable on this host.
 fn chrome_available() -> bool {
-    // Check common executable names
+    if std::env::var("CHROME_PATH")
+        .ok()
+        .is_some_and(|path| !path.trim().is_empty() && std::path::Path::new(&path).exists())
+    {
+        return true;
+    }
     for cmd in [
         "google-chrome",
         "google-chrome-stable",
         "chromium",
         "chromium-browser",
+        "chrome",
+        "chrome.exe",
     ] {
-        if std::process::Command::new("which")
-            .arg(cmd)
+        if std::process::Command::new(cmd)
+            .arg("--version")
             .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
+            .is_ok_and(|o| o.status.success())
         {
             return true;
         }
     }
-    // Also check macOS default location
-    std::path::Path::new("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome").exists()
-        || std::path::Path::new("/Applications/Chromium.app/Contents/MacOS/Chromium").exists()
+    let candidates = [
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        "/Applications/Chromium.app/Contents/MacOS/Chromium",
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+    ];
+    candidates
+        .iter()
+        .any(|path| std::path::Path::new(path).exists())
 }
 
 fn skip_if_no_chrome() {
-    if !chrome_available() {
-        eprintln!(
-            "Skipping browser E2E test: Chrome/Chromium not found. Install Chrome or set \
-             CHROME_PATH env var."
-        );
+    if chrome_available() {
+        return;
     }
+    if std::env::var("SYSCITY_REQUIRE_CHROME")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+        .unwrap_or(false)
+    {
+        panic!("Chrome/Chromium is required in CI but was not found");
+    }
+    eprintln!(
+        "Skipping browser E2E test: Chrome/Chromium not found. Install Chrome or set \
+         CHROME_PATH env var."
+    );
 }
 
 #[tokio::test]

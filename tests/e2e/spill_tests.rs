@@ -12,14 +12,13 @@ fn big_output_mock_provider() -> MockProvider {
         if messages.iter().any(|m| m.role == Role::Tool) {
             return ProviderMessage::assistant("Done.");
         }
-        // `echo` is a shell builtin, so this works even with a cleared env.
-        let command = format!("echo {}", "x".repeat(40_000));
+        let command = shell_repeat_line_command('x', 40_000);
         ProviderMessage::assistant("Running a noisy command.").with_tool_calls(vec![ToolCall {
             id: "call_big_1".to_string(),
             call_type: "function".to_string(),
             function: FunctionCall {
-                name: "shell".to_string(),
-                arguments: serde_json::json!({ "command": command }).to_string(),
+                name: shell_tool_name().to_string(),
+                arguments: shell_tool_arguments(&command).to_string(),
             },
             index: None,
             result: None,
@@ -86,7 +85,16 @@ async fn test_oversized_tool_output_spills_to_workspace_file() {
         .collect();
     assert_eq!(files.len(), 1);
     let on_disk = std::fs::read_to_string(files[0].path()).unwrap();
-    assert_eq!(on_disk.len(), 40_001, "40KB of x's plus echo's newline");
+    assert_eq!(
+        on_disk.trim_end_matches(['\r', '\n']).len(),
+        40_000,
+        "the spill file keeps all 40 KB of output"
+    );
+    assert!(
+        on_disk.ends_with('\n'),
+        "the command output ends with a newline: {:?}",
+        on_disk.chars().rev().take(4).collect::<String>()
+    );
 
     let _ = std::fs::remove_dir_all(&ws);
 }

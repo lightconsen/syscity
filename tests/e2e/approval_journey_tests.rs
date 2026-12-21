@@ -91,8 +91,12 @@ async fn approval_required_then_approve_lets_the_tool_run() {
     let sentinel = std::env::temp_dir().join(format!("syscity_appr_ok_{}.marker", port));
     let _ = std::fs::remove_file(&sentinel);
 
-    let command = format!("echo approved-ran > '{}'", sentinel.display());
-    start_gatekeeperless_gateway(port, journey_mock("shell", json!({ "command": command }))).await;
+    let command = shell_write_command(&sentinel, "approved-ran");
+    start_gatekeeperless_gateway(
+        port,
+        journey_mock(shell_tool_name(), shell_tool_arguments(&command)),
+    )
+    .await;
 
     let mut client = FrontendSimulator::connect(port).await;
     let sid = client.create_session().await;
@@ -126,8 +130,8 @@ async fn approval_deny_blocks_the_tool_body() {
     let sentinel = std::env::temp_dir().join(format!("syscity_appr_deny_{}.marker", port));
     let _ = std::fs::remove_file(&sentinel);
 
-    let command = format!("echo denied-ran > '{}'", sentinel.display());
-    let mock = journey_mock("shell", json!({ "command": command }));
+    let command = shell_write_command(&sentinel, "denied-ran");
+    let mock = journey_mock(shell_tool_name(), shell_tool_arguments(&command));
     start_gatekeeperless_gateway(port, mock.clone()).await;
 
     let mut client = FrontendSimulator::connect(port).await;
@@ -174,13 +178,13 @@ async fn permissions_deny_rule_blocks_without_an_approval_prompt() {
     let sentinel = std::env::temp_dir().join(format!("syscity_rule_deny_{}.marker", port));
     let _ = std::fs::remove_file(&sentinel);
 
-    let command = format!("echo rule-deny-ran > '{}'", sentinel.display());
-    let mock = journey_mock("shell", json!({ "command": command }));
+    let command = shell_write_command(&sentinel, "rule-deny-ran");
+    let mock = journey_mock(shell_tool_name(), shell_tool_arguments(&command));
     start_rules_gateway(
         port,
         mock.clone(),
         PermissionsConfig {
-            deny: vec!["shell".to_string()],
+            deny: vec![shell_tool_name().to_string()],
             ..Default::default()
         },
     )

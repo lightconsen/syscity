@@ -7,6 +7,8 @@
 
 use std::path::Path;
 
+use crate::tools::shell::shell_command;
+
 /// Comparison operator for numeric conditions.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Comparison {
@@ -192,12 +194,7 @@ impl GoalCondition {
         };
         let _desc = format!("exit code {} (expected {})", expected, expected);
 
-        match tokio::process::Command::new("sh")
-            .arg("-c")
-            .arg(command)
-            .output()
-            .await
-        {
+        match shell_command(command).output().await {
             Ok(output) => {
                 let code = output.status.code().unwrap_or(-1);
                 let stderr = String::from_utf8_lossy(&output.stderr);
@@ -256,12 +253,7 @@ impl GoalCondition {
             threshold,
         };
 
-        match tokio::process::Command::new("sh")
-            .arg("-c")
-            .arg(command)
-            .output()
-            .await
-        {
+        match shell_command(command).output().await {
             Ok(output) => {
                 let stdout = String::from_utf8_lossy(&output.stdout);
                 let trimmed = stdout.trim();
@@ -296,12 +288,7 @@ impl GoalCondition {
             must_contain: must_contain.to_string(),
         };
 
-        match tokio::process::Command::new("sh")
-            .arg("-c")
-            .arg(command)
-            .output()
-            .await
-        {
+        match shell_command(command).output().await {
             Ok(output) => {
                 let stdout = String::from_utf8_lossy(&output.stdout);
                 let contains = stdout.contains(must_contain);
@@ -335,12 +322,7 @@ impl GoalCondition {
             must_not_contain: must_not_contain.to_string(),
         };
 
-        match tokio::process::Command::new("sh")
-            .arg("-c")
-            .arg(command)
-            .output()
-            .await
-        {
+        match shell_command(command).output().await {
             Ok(output) => {
                 let stdout = String::from_utf8_lossy(&output.stdout);
                 let contains = stdout.contains(must_not_contain);

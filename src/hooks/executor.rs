@@ -13,7 +13,7 @@ use tracing::warn;
 
 use crate::tools::hooks::PostExecuteDecision;
 use crate::tools::process_runner::{run_collect, ProcessRequest};
-use crate::tools::shell::resolve_shell;
+use crate::tools::shell::shell_argv;
 
 /// Wall-clock cap for a single hook-command invocation.
 pub const HOOK_TIMEOUT: Duration = Duration::from_secs(10);
@@ -91,7 +91,7 @@ impl HookContext {
 /// string (which downstream parsers treat as the permissive default).
 pub async fn run_command(command: &str, ctx: &HookContext) -> String {
     let req = ProcessRequest {
-        argv: vec![resolve_shell(), "-c".to_string(), command.to_string()],
+        argv: shell_argv(command),
         cwd: ctx.cwd.clone(),
         stdin: Some(ctx.to_stdin()),
         timeout: Some(HOOK_TIMEOUT),

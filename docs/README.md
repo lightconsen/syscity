@@ -31,6 +31,7 @@ agents perceive and act on your computer.
 | [Self-Upgrade](self-upgrade.md) | In-place upgrade flow |
 | [State Snapshot](state-snapshot.md) | State capture / restore |
 | [Tools Testing](tools_testing.md) | How tools are tested |
+| [Computer Use Test Matrix](computer-use-test-matrix.md) | Scenario-to-test map across contract, WebSocket, live fixtures, manual qualification and OSWorld |
 
 ## Benchmarks & evals
 

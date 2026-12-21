@@ -607,6 +607,11 @@ async fn live_gtk_fixture_actions_atspi_and_occlusion() {
         Some(ActionEffect::Refused),
         "protected refusal must carry Refused evidence: {refused:?}"
     );
+    assert!(
+        !read_state(&state_path).contains("password_changed"),
+        "protected SetValue changed the GTK password field: {:?}",
+        read_state(&state_path)
+    );
     println!("[LIVE GTK] protected control refused");
 
     let rename = find_label(&roots, "Rename Target").expect("Rename Target button");
