@@ -146,9 +146,9 @@ const PROFILE_DESCRIPTION: &str = "AppContainer write fence for workspace-only f
 /// Well-known capability SIDs. An AppContainer token with no capabilities has
 /// zero network access; these three are the internet / private-network
 /// "network client" set used by Chromium's sandbox.
-const INTERNET_CLIENT_SID: &str = "S-1-15-2-1";
-const INTERNET_CLIENT_SERVER_SID: &str = "S-1-15-2-2";
-const PRIVATE_NETWORK_CLIENT_SERVER_SID: &str = "S-1-15-2-3";
+const INTERNET_CLIENT_SID: &str = "S-1-15-3-1";
+const INTERNET_CLIENT_SERVER_SID: &str = "S-1-15-3-2";
+const PRIVATE_NETWORK_CLIENT_SERVER_SID: &str = "S-1-15-3-3";
 
 /// Mandatory integrity label of an AppContainer token / Low process. Applied
 /// to the workspace so the Low child can write to it (equal-integrity write).
@@ -320,7 +320,7 @@ fn network_capabilities() -> Result<Capabilities, WinFenceError> {
     Ok(Capabilities { _sids: sids, attrs })
 }
 
-/// Parse a SID string (`S-1-15-2-1`) into an owned [`AppContainerSid`].
+/// Parse a SID string (`S-1-15-3-1`) into an owned [`AppContainerSid`].
 fn string_to_sid(s: &str) -> Result<AppContainerSid, WinFenceError> {
     let wide = to_wide_nul(s);
     unsafe {
@@ -1166,9 +1166,9 @@ mod tests {
 
     #[test]
     fn network_capability_sids_are_the_well_known_values() {
-        assert_eq!(INTERNET_CLIENT_SID, "S-1-15-2-1");
-        assert_eq!(INTERNET_CLIENT_SERVER_SID, "S-1-15-2-2");
-        assert_eq!(PRIVATE_NETWORK_CLIENT_SERVER_SID, "S-1-15-2-3");
+        assert_eq!(INTERNET_CLIENT_SID, "S-1-15-3-1");
+        assert_eq!(INTERNET_CLIENT_SERVER_SID, "S-1-15-3-2");
+        assert_eq!(PRIVATE_NETWORK_CLIENT_SERVER_SID, "S-1-15-3-3");
     }
 
     #[test]
@@ -1200,7 +1200,7 @@ mod tests {
 
     #[test]
     fn string_to_sid_roundtrips_well_known_sid() {
-        let sid = string_to_sid("S-1-15-2-1").expect("parse S-1-15-2-1");
+        let sid = string_to_sid("S-1-15-3-1").expect("parse S-1-15-3-1");
         assert!(sid.bytes.len() >= 8);
     }
 
