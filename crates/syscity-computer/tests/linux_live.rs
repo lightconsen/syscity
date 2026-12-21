@@ -811,12 +811,12 @@ async fn live_gtk_fixture_actions_atspi_and_occlusion() {
     );
     let roots = wait_fixture_label(&adapter, &target_pid, "Press Me Changed", &state_path).await;
     let button = find_label(&roots, "Press Me Changed").expect("button after AT-SPI restart");
-    let target = adapter
+    let ax_target = adapter
         .resolve_target(&ClickTarget::ElementId(button.id.clone()))
         .await
         .expect("resolve AT-SPI button after restart");
     let pressed = adapter
-        .perform_ax_action(&target, AxAction::Press)
+        .perform_ax_action(&ax_target, AxAction::Press)
         .await
         .expect("AT-SPI Press after worker restart");
     assert!(pressed.success, "AT-SPI Press after restart failed: {pressed:?}");
@@ -850,7 +850,7 @@ async fn live_gtk_fixture_actions_atspi_and_occlusion() {
     let binding = adapter.observation_binding().expect("observation binding");
     let button = find_label(&roots, "Press Me").expect("Press Me button");
     let center = button.center().expect("button center");
-    let target = adapter
+    let occluded_target = adapter
         .resolve_target(&ClickTarget::ElementId(button.id.clone()))
         .await
         .expect("resolve occluded target");
@@ -859,7 +859,7 @@ async fn live_gtk_fixture_actions_atspi_and_occlusion() {
             target: ClickTarget::Coordinate(center),
             button: MouseButton::Left,
         },
-        target: Some(target),
+        target: Some(occluded_target),
         binding: Some(binding.clone()),
         expected_epoch: adapter.mutation_epoch(),
         current_epoch: Some(adapter.mutation_epoch()),
