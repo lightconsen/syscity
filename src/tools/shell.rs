@@ -277,12 +277,28 @@ impl Tool for ShellTool {
 
         let start_time = std::time::Instant::now();
 
+        // PowerShell needs the Windows system variables even when the child
+        // environment is otherwise cleared; they carry no user secrets.
+        let child_env = {
+            #[cfg(target_os = "windows")]
+            {
+                let mut env = context.environment().clone();
+                for (key, value) in crate::tools::process_runner::windows_essential_env() {
+                    env.entry(key).or_insert(value);
+                }
+                env
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                context.environment().clone()
+            }
+        };
         // Build the request with resource limits if sandboxed
         let mut req = ProcessRequest {
             argv: shell_argv(command_str),
             cwd: Some(working_dir),
             env_clear: true,
-            env: context.environment().clone(),
+            env: child_env,
             timeout: Some(context.timeout()),
             fence: context.workspace_only().then(|| {
                 WriteFence::new(

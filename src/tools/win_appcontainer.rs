@@ -791,17 +791,21 @@ fn to_wide_nul(s: &str) -> Vec<u16> {
 /// otherwise the current process environment with `req.env` overlaid.
 fn build_env_block(req: &ProcessRequest) -> Vec<u16> {
     let mut vars: Vec<(String, String)> = if req.env_clear {
-        crate::tools::process_runner::windows_essential_env()
+        Vec::new()
     } else {
         std::env::vars().collect()
     };
     for (k, v) in &req.env {
-        if let Some(slot) = vars.iter_mut().find(|(ek, _)| ek == k) {
+        if let Some(slot) = vars.iter_mut().find(|(ek, _)| ek.eq_ignore_ascii_case(k)) {
+            slot.0 = k.clone();
             slot.1 = v.clone();
         } else {
             vars.push((k.clone(), v.clone()));
         }
     }
+    // CreateProcessW requires the environment block sorted case-insensitively
+    // by variable name; std::env::vars() is unordered.
+    vars.sort_by(|a, b| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()));
     let mut block = Vec::new();
     for (k, v) in vars {
         block.extend(k.encode_utf16());
