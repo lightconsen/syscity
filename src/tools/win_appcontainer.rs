@@ -751,9 +751,9 @@ fn create_pipe() -> Result<(HANDLE, HANDLE), WinFenceError> {
         let sa = SECURITY_ATTRIBUTES {
             nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
             lpSecurityDescriptor: null_mut(),
-            // Non-inheritable at creation; the inheritable subset is chosen
-            // explicitly via PROC_THREAD_ATTRIBUTE_HANDLE_LIST.
-            bInheritHandle: 0,
+            // Created inheritable so PROC_THREAD_ATTRIBUTE_HANDLE_LIST accepts
+            // them; the handle list limits inheritance to this child set.
+            bInheritHandle: 1,
         };
         if CreatePipe(&mut read, &mut write, &sa, 0) == 0 {
             return Err(WinFenceError::Stdio(format!("CreatePipe: {}", GetLastError())));
@@ -765,12 +765,17 @@ fn create_pipe() -> Result<(HANDLE, HANDLE), WinFenceError> {
 /// Open the NUL device (the `\\.\NUL` equivalent of `/dev/null`).
 fn open_nul() -> Result<HANDLE, WinFenceError> {
     let name = to_wide_nul("NUL");
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: null_mut(),
+        bInheritHandle: 1,
+    };
     unsafe {
         let h = CreateFileW(
             name.as_ptr(),
             GENERIC_READ | GENERIC_WRITE,
             FILE_SHARE_READ | FILE_SHARE_WRITE,
-            null(),
+            &sa,
             OPEN_EXISTING,
             FILE_ATTRIBUTE_NORMAL,
             null_mut(),
@@ -804,8 +809,11 @@ fn build_env_block(req: &ProcessRequest) -> Vec<u16> {
         }
     }
     // CreateProcessW requires the environment block sorted case-insensitively
-    // by variable name; std::env::vars() is unordered.
+    // by variable name; std::env::vars() is unordered. Skip empty names and
+    // the Windows per-drive pseudo entries beginning with `=`.
+    vars.retain(|(k, _)| !k.is_empty() && !k.starts_with('='));
     vars.sort_by(|a, b| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()));
+    vars.dedup_by(|a, b| a.0.eq_ignore_ascii_case(&b.0));
     let mut block = Vec::new();
     for (k, v) in vars {
         block.extend(k.encode_utf16());
