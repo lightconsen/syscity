@@ -653,18 +653,34 @@ mod tests {
         assert_ne!(resolved, crate::heartbeat::HeartbeatConfig::default());
     }
 
+    /// Active hours are minute-resolution and end-exclusive, so no literal
+    /// HH:MM range covers every minute of the day. Anchor a ten-minute window
+    /// at the current minute instead of using `00:00`–`23:59`, which is
+    /// inactive during the 23:59 minute and made these tests time-of-day
+    /// dependent.
+    fn active_window_now() -> (String, String) {
+        let now = chrono::Local::now();
+        let start = now.hour() * 60 + now.minute();
+        let end = (start + 10) % (24 * 60);
+        (
+            format!("{:02}:{:02}", start / 60, start % 60),
+            format!("{:02}:{:02}", end / 60, end % 60),
+        )
+    }
+
     #[tokio::test]
     async fn test_two_agents_different_intervals() {
         // Agent A: heartbeat every 1s
         // Agent B: heartbeat every 3s
         // Run for ~3.5s, expect A ~3-4 times, B ~1 time
 
+        let (start, end) = active_window_now();
         let mut gateway_config = crate::gateway::GatewayConfig::default();
         gateway_config.heartbeat = HeartbeatConfig {
             enabled: true,
             interval_seconds: 10, // global default, overridden per agent
-            active_hours_start: "00:00".to_string(),
-            active_hours_end: "23:59".to_string(),
+            active_hours_start: start.clone(),
+            active_hours_end: end.clone(),
             max_consecutive_idle: 100,
             ..Default::default()
         };
@@ -680,8 +696,8 @@ mod tests {
                 Some(HeartbeatConfig {
                     enabled: true,
                     interval_seconds: 1,
-                    active_hours_start: "00:00".to_string(),
-                    active_hours_end: "23:59".to_string(),
+                    active_hours_start: start.clone(),
+                    active_hours_end: end.clone(),
                     max_consecutive_idle: 100,
                     ..Default::default()
                 }),
@@ -691,8 +707,8 @@ mod tests {
                 Some(HeartbeatConfig {
                     enabled: true,
                     interval_seconds: 3,
-                    active_hours_start: "00:00".to_string(),
-                    active_hours_end: "23:59".to_string(),
+                    active_hours_start: start,
+                    active_hours_end: end,
                     max_consecutive_idle: 100,
                     ..Default::default()
                 }),

@@ -13,6 +13,7 @@
 
 use super::*;
 
+use chrono::Timelike;
 use tokio::sync::RwLock;
 
 use syscity::heartbeat::{HeartbeatConfig, WakePriority, WakeRequest};
@@ -78,15 +79,22 @@ impl syscity::channels::Channel for SchedTestChannel {
     }
 }
 
-/// A 24-hour heartbeat window with a long interval: the interval must not fire
-/// during the test, and the active-hours gate must not depend on the wall
-/// clock.
+/// A heartbeat window that is active now and stays active for ten minutes.
+///
+/// The configured range is end-exclusive at minute resolution, so there is
+/// no literal HH:MM pair that means all day: `00:00`–`23:59` is inactive
+/// during the whole 23:59 minute. Anchoring a short window around the current
+/// minute keeps these tests independent of the wall clock; the wraparound at
+/// midnight exercises the same rule the runner uses.
 fn always_on_heartbeat() -> HeartbeatConfig {
+    let now = chrono::Local::now();
+    let start = now.hour() * 60 + now.minute();
+    let end = (start + 10) % (24 * 60);
     HeartbeatConfig {
         enabled: true,
         interval_seconds: 3600,
-        active_hours_start: "00:00".to_string(),
-        active_hours_end: "23:59".to_string(),
+        active_hours_start: format!("{:02}:{:02}", start / 60, start % 60),
+        active_hours_end: format!("{:02}:{:02}", end / 60, end % 60),
         ..Default::default()
     }
 }

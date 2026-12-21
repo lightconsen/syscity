@@ -13,9 +13,6 @@
   <a href="https://img.shields.io/github/stars/lightconsen/syscity">
     <img src="https://img.shields.io/github/stars/lightconsen/syscity" alt="GitHub Stars" />
   </a>
-  <a href="https://discord.gg/aaXghvzD">
-    <img src="https://img.shields.io/discord/1342803221369724929?logo=discord&label=Discord" alt="Discord" />
-  </a>
   <a href="https://github.com/lightconsen/syscity#requirements">
     <img src="https://img.shields.io/badge/MSRV-1.97-orange.svg" alt="MSRV" />
   </a>
