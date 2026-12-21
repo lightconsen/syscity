@@ -6,6 +6,7 @@ pub mod config;
 pub mod hit_test;
 pub mod permissions;
 pub mod preflight;
+pub mod quartz_input;
 pub mod window_list;
 
 use std::collections::HashMap;
@@ -109,6 +110,27 @@ struct ScriptRun {
     output: String,
     /// Why it raised, when it did.
     error: Option<String>,
+}
+
+/// Run one native Core Graphics input operation on a blocking worker.
+///
+/// The operation is synchronous and short, but holding input is not free on a
+/// runtime worker: a blocking thread keeps the event sequence together and its
+/// RAII release guard runs even if the async waiter is dropped.
+async fn native_input_operation<T, F>(label: &'static str, operation: F) -> Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> std::result::Result<T, String> + Send + 'static,
+{
+    match tokio::task::spawn_blocking(operation).await {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(error)) => {
+            Err(ComputerError::ToolFailed(format!("native macOS {label} failed: {error}")))
+        }
+        Err(error) => {
+            Err(ComputerError::Other(format!("native macOS {label} worker failed: {error}")))
+        }
+    }
 }
 
 /// macOS adapter backed by `macos_screenshot`, `macos_accessibility`,
@@ -399,6 +421,13 @@ impl ComputerAdapter for MacosComputerAdapter {
             }
             DesktopAction::Click { target, button } => {
                 let (x, y) = self.resolve_click_point(target).await?;
+                if config::native_input_enabled() {
+                    let output = native_input_operation("click", move || {
+                        quartz_input::click(x, y, button, 1)
+                    })
+                    .await?;
+                    return Ok(ActionResult::success(output));
+                }
                 let script = mouse_click_script(x, y, button, 1);
                 let run = self.run_script(script, Some("JavaScript")).await?;
                 if !run.success {
@@ -411,6 +440,13 @@ impl ComputerAdapter for MacosComputerAdapter {
             }
             DesktopAction::DoubleClick { target, button } => {
                 let (x, y) = self.resolve_click_point(target).await?;
+                if config::native_input_enabled() {
+                    let output = native_input_operation("double click", move || {
+                        quartz_input::click(x, y, button, 2)
+                    })
+                    .await?;
+                    return Ok(ActionResult::success(output));
+                }
                 let script = mouse_click_script(x, y, button, 2);
                 let run = self.run_script(script, Some("JavaScript")).await?;
                 if !run.success {
@@ -423,6 +459,15 @@ impl ComputerAdapter for MacosComputerAdapter {
             }
             DesktopAction::Hover { target } => {
                 let (x, y) = self.resolve_click_point(target).await?;
+                if config::native_input_enabled() {
+                    native_input_operation("hover", move || quartz_input::pointer_move(x, y))
+                        .await?;
+                    return Ok(ActionResult::success(
+                        "the pointer is now over the target; the next capture shows whether the \
+                         control reacted",
+                    )
+                    .with_data(serde_json::json!({ "pointer": { "x": x, "y": y } })));
+                }
                 let script = pointer_move_script(x, y);
                 let run = self.run_script(script, Some("JavaScript")).await?;
                 if !run.success {
@@ -443,6 +488,17 @@ impl ComputerAdapter for MacosComputerAdapter {
                 .with_data(serde_json::json!({ "pointer": { "x": x, "y": y } })))
             }
             DesktopAction::PointerMove { to } => {
+                if config::native_input_enabled() {
+                    let (x, y) = (to.x, to.y);
+                    native_input_operation("pointer move", move || {
+                        quartz_input::pointer_move(x, y)
+                    })
+                    .await?;
+                    return Ok(ActionResult::success(format!(
+                        "the pointer moved to ({}, {}); nothing was pressed",
+                        to.x, to.y
+                    )));
+                }
                 let script = pointer_move_script(to.x, to.y);
                 let run = self.run_script(script, Some("JavaScript")).await?;
                 if !run.success {
@@ -465,6 +521,13 @@ impl ComputerAdapter for MacosComputerAdapter {
                 // scrolls a list it has not clicked yet. That is the ordinary
                 // case: you look at a pane and scroll it without selecting it.
                 let (x, y) = self.resolve_click_point(target).await?;
+                if config::native_input_enabled() {
+                    let output = native_input_operation("scroll", move || {
+                        quartz_input::scroll(x, y, direction, amount)
+                    })
+                    .await?;
+                    return Ok(ActionResult::success(output));
+                }
                 let script = scroll_script(x, y, direction, amount);
                 let run = self.run_script(script, Some("JavaScript")).await?;
                 if !run.success {
@@ -479,6 +542,13 @@ impl ComputerAdapter for MacosComputerAdapter {
             DesktopAction::Drag { from, to } => {
                 let (from_x, from_y) = self.resolve_click_point(from).await?;
                 let (to_x, to_y) = self.resolve_click_point(to).await?;
+                if config::native_input_enabled() {
+                    let output = native_input_operation("drag", move || {
+                        quartz_input::drag(from_x, from_y, to_x, to_y)
+                    })
+                    .await?;
+                    return Ok(ActionResult::success(output));
+                }
                 // A drag is three Core Graphics events with the button held
                 // between the first and the last; see [`drag_script`]. It is
                 // JXA because AppleScript has no verb for a held-button move.
@@ -565,6 +635,12 @@ end tell"#,
                 Ok(ActionResult::success(format!("closed the window matching {:?}", title_pattern)))
             }
             DesktopAction::Type { text, .. } => {
+                if config::native_input_enabled() {
+                    let text_owned = text.clone();
+                    native_input_operation("type", move || quartz_input::type_text(&text_owned))
+                        .await?;
+                    return Ok(ActionResult::success("the text was typed"));
+                }
                 let args = serde_json::json!({ "action": "type", "text": text });
                 let result = self
                     .backend
@@ -586,6 +662,14 @@ end tell"#,
                 Ok(ActionResult::success("the text was typed"))
             }
             DesktopAction::KeyPress { keys } => {
+                if config::native_input_enabled() {
+                    let keys_owned = keys.clone();
+                    native_input_operation("key press", move || {
+                        quartz_input::key_press(&keys_owned)
+                    })
+                    .await?;
+                    return Ok(ActionResult::success(format!("pressed {}", keys.join("+"))));
+                }
                 let args = serde_json::json!({ "action": "key_shortcut", "keys": keys });
                 let result = self
                     .backend
