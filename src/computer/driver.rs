@@ -83,6 +83,7 @@ Actions are one of:
   {"type": "hover", "x": 100, "y": 200}
   {"type": "pointer_move", "x": 900, "y": 600}
   {"type": "semantic", "element_id": "...", "action": "toggle"}
+  {"type": "semantic", "element_id": "...", "action": "scroll_down"}
   {"type": "semantic", "element_id": "...", "action": "set_value", "value": "..."}
   {"type": "wait", "milliseconds": 2000}
   {"type": "clipboard_set", "text": "..."}
@@ -2758,6 +2759,30 @@ mod tests {
                 action: crate::computer::AxAction::SetValue { value: "42".to_string() },
             })
         );
+    }
+
+    #[test]
+    fn a_semantic_scroll_action_parses_its_direction() {
+        for (direction, expected) in [
+            ("scroll_up", crate::computer::ScrollDirection::Up),
+            ("scroll-down", crate::computer::ScrollDirection::Down),
+            ("scroll_left", crate::computer::ScrollDirection::Left),
+            ("scroll-right", crate::computer::ScrollDirection::Right),
+        ] {
+            let input = format!(
+                r#"{{"decision": "act", "action": {{"type": "semantic", "element_id": "f1", "action": "{direction}"}}}}"#
+            );
+            let decision =
+                parse_decision(&input).unwrap_or_else(|error| panic!("{direction}: {error}"));
+            assert_eq!(
+                decision,
+                LoopDecision::Action(DesktopAction::Semantic {
+                    target: ClickTarget::ElementId("f1".to_string()),
+                    action: crate::computer::AxAction::Scroll { direction: expected },
+                }),
+                "{direction}"
+            );
+        }
     }
 
     #[test]

@@ -28,8 +28,9 @@ use crate::platform_windows::root::{
     RootRegistry, RootTokenFactory, WindowDescriptor, WindowIdentity, WindowObservation,
 };
 use crate::platform_windows::uia::{
-    LookElement, LookTarget, TreeLimits, UiaAction, UiaBackend, UiaEngine, UiaError, UiaOutcome,
-    UiaPatternKind, UiaReadback,
+    LookElement, LookTarget, ScrollAmount as UiaScrollAmount,
+    ScrollDirection as UiaScrollDirection, TreeLimits, UiaAction, UiaBackend, UiaEngine, UiaError,
+    UiaOutcome, UiaPatternKind, UiaReadback,
 };
 use crate::platform_windows::uia_worker::WorkerClient;
 use crate::types::{
@@ -148,6 +149,121 @@ fn display_index_by_id(desktop: &VirtualDesktop, id: &str) -> Option<usize> {
         .enumerate()
         .find(|(index, _)| desktop.display_id(*index) == id)
         .map(|(index, _)| index)
+}
+
+/// Map a public semantic action onto a supported UIA pattern operation.
+fn map_uia_action(
+    token: &str,
+    action: &AxAction,
+    supports: impl Fn(UiaPatternKind) -> bool,
+    read_expanded: impl FnOnce() -> std::result::Result<bool, UiaError>,
+) -> std::result::Result<UiaAction, UiaError> {
+    let unsupported = |pattern: UiaPatternKind| UiaError::PatternUnsupported {
+        pattern,
+        element: token.to_string(),
+    };
+    match action {
+        AxAction::Press => {
+            if supports(UiaPatternKind::Invoke) {
+                Ok(UiaAction::Invoke)
+            } else if supports(UiaPatternKind::Toggle) {
+                Ok(UiaAction::Toggle)
+            } else if supports(UiaPatternKind::SelectionItem) {
+                Ok(UiaAction::Select)
+            } else if supports(UiaPatternKind::ExpandCollapse) {
+                if read_expanded()? {
+                    Ok(UiaAction::Collapse)
+                } else {
+                    Ok(UiaAction::Expand)
+                }
+            } else {
+                Err(unsupported(UiaPatternKind::Invoke))
+            }
+        }
+        AxAction::Invoke => {
+            if supports(UiaPatternKind::Invoke) {
+                Ok(UiaAction::Invoke)
+            } else {
+                Err(unsupported(UiaPatternKind::Invoke))
+            }
+        }
+        AxAction::Toggle => {
+            if supports(UiaPatternKind::Toggle) {
+                Ok(UiaAction::Toggle)
+            } else {
+                Err(unsupported(UiaPatternKind::Toggle))
+            }
+        }
+        AxAction::Select => {
+            if supports(UiaPatternKind::SelectionItem) {
+                Ok(UiaAction::Select)
+            } else {
+                Err(unsupported(UiaPatternKind::SelectionItem))
+            }
+        }
+        AxAction::AddToSelection => {
+            if supports(UiaPatternKind::SelectionItem) {
+                Ok(UiaAction::AddToSelection)
+            } else {
+                Err(unsupported(UiaPatternKind::SelectionItem))
+            }
+        }
+        AxAction::RemoveFromSelection => {
+            if supports(UiaPatternKind::SelectionItem) {
+                Ok(UiaAction::RemoveFromSelection)
+            } else {
+                Err(unsupported(UiaPatternKind::SelectionItem))
+            }
+        }
+        AxAction::Expand => {
+            if supports(UiaPatternKind::ExpandCollapse) {
+                Ok(UiaAction::Expand)
+            } else {
+                Err(unsupported(UiaPatternKind::ExpandCollapse))
+            }
+        }
+        AxAction::Collapse => {
+            if supports(UiaPatternKind::ExpandCollapse) {
+                Ok(UiaAction::Collapse)
+            } else {
+                Err(unsupported(UiaPatternKind::ExpandCollapse))
+            }
+        }
+        AxAction::SetValue { value } => {
+            if supports(UiaPatternKind::Value) {
+                Ok(UiaAction::SetValue { value: value.clone() })
+            } else if supports(UiaPatternKind::RangeValue) {
+                let parsed = value.trim().parse::<f64>().ok().filter(|v| v.is_finite());
+                match parsed {
+                    Some(value) => Ok(UiaAction::SetRangeValue { value }),
+                    None => Err(unsupported(UiaPatternKind::RangeValue)),
+                }
+            } else {
+                Err(unsupported(UiaPatternKind::Value))
+            }
+        }
+        AxAction::Scroll { direction } => {
+            if supports(UiaPatternKind::Scroll) {
+                let direction = match direction {
+                    crate::types::ScrollDirection::Up => UiaScrollDirection::Up,
+                    crate::types::ScrollDirection::Down => UiaScrollDirection::Down,
+                    crate::types::ScrollDirection::Left => UiaScrollDirection::Left,
+                    crate::types::ScrollDirection::Right => UiaScrollDirection::Right,
+                };
+                Ok(UiaAction::Scroll {
+                    direction,
+                    amount: UiaScrollAmount::LargeIncrement,
+                    steps: 1,
+                })
+            } else {
+                Err(unsupported(UiaPatternKind::Scroll))
+            }
+        }
+        AxAction::Focus => Ok(UiaAction::Focus),
+        AxAction::Increment | AxAction::Decrement | AxAction::ShowMenu => {
+            Err(unsupported(UiaPatternKind::RangeValue))
+        }
+    }
 }
 
 /// Compose native capture, input, UIA and preflight over one probe.
@@ -1090,125 +1206,12 @@ impl NativeRuntime {
         action: &AxAction,
     ) -> std::result::Result<UiaAction, UiaError> {
         let element = self.uia.resolve_token(token)?;
-        match action {
-            AxAction::Press => {
-                if element.node.supports(UiaPatternKind::Invoke) {
-                    Ok(UiaAction::Invoke)
-                } else if element.node.supports(UiaPatternKind::Toggle) {
-                    Ok(UiaAction::Toggle)
-                } else if element.node.supports(UiaPatternKind::SelectionItem) {
-                    Ok(UiaAction::Select)
-                } else if element.node.supports(UiaPatternKind::ExpandCollapse) {
-                    let expanded = self.uia.read_expanded(token)?;
-                    if expanded {
-                        Ok(UiaAction::Collapse)
-                    } else {
-                        Ok(UiaAction::Expand)
-                    }
-                } else {
-                    Err(UiaError::PatternUnsupported {
-                        pattern: UiaPatternKind::Invoke,
-                        element: token.to_string(),
-                    })
-                }
-            }
-            AxAction::Invoke => {
-                if element.node.supports(UiaPatternKind::Invoke) {
-                    Ok(UiaAction::Invoke)
-                } else {
-                    Err(UiaError::PatternUnsupported {
-                        pattern: UiaPatternKind::Invoke,
-                        element: token.to_string(),
-                    })
-                }
-            }
-            AxAction::Toggle => {
-                if element.node.supports(UiaPatternKind::Toggle) {
-                    Ok(UiaAction::Toggle)
-                } else {
-                    Err(UiaError::PatternUnsupported {
-                        pattern: UiaPatternKind::Toggle,
-                        element: token.to_string(),
-                    })
-                }
-            }
-            AxAction::Select => {
-                if element.node.supports(UiaPatternKind::SelectionItem) {
-                    Ok(UiaAction::Select)
-                } else {
-                    Err(UiaError::PatternUnsupported {
-                        pattern: UiaPatternKind::SelectionItem,
-                        element: token.to_string(),
-                    })
-                }
-            }
-            AxAction::AddToSelection => {
-                if element.node.supports(UiaPatternKind::SelectionItem) {
-                    Ok(UiaAction::AddToSelection)
-                } else {
-                    Err(UiaError::PatternUnsupported {
-                        pattern: UiaPatternKind::SelectionItem,
-                        element: token.to_string(),
-                    })
-                }
-            }
-            AxAction::RemoveFromSelection => {
-                if element.node.supports(UiaPatternKind::SelectionItem) {
-                    Ok(UiaAction::RemoveFromSelection)
-                } else {
-                    Err(UiaError::PatternUnsupported {
-                        pattern: UiaPatternKind::SelectionItem,
-                        element: token.to_string(),
-                    })
-                }
-            }
-            AxAction::Expand => {
-                if element.node.supports(UiaPatternKind::ExpandCollapse) {
-                    Ok(UiaAction::Expand)
-                } else {
-                    Err(UiaError::PatternUnsupported {
-                        pattern: UiaPatternKind::ExpandCollapse,
-                        element: token.to_string(),
-                    })
-                }
-            }
-            AxAction::Collapse => {
-                if element.node.supports(UiaPatternKind::ExpandCollapse) {
-                    Ok(UiaAction::Collapse)
-                } else {
-                    Err(UiaError::PatternUnsupported {
-                        pattern: UiaPatternKind::ExpandCollapse,
-                        element: token.to_string(),
-                    })
-                }
-            }
-            AxAction::SetValue { value } => {
-                if element.node.supports(UiaPatternKind::Value) {
-                    Ok(UiaAction::SetValue { value: value.clone() })
-                } else if element.node.supports(UiaPatternKind::RangeValue) {
-                    let parsed = value.trim().parse::<f64>().ok().filter(|v| v.is_finite());
-                    match parsed {
-                        Some(value) => Ok(UiaAction::SetRangeValue { value }),
-                        None => Err(UiaError::PatternUnsupported {
-                            pattern: UiaPatternKind::RangeValue,
-                            element: token.to_string(),
-                        }),
-                    }
-                } else {
-                    Err(UiaError::PatternUnsupported {
-                        pattern: UiaPatternKind::Value,
-                        element: token.to_string(),
-                    })
-                }
-            }
-            AxAction::Focus => Ok(UiaAction::Focus),
-            AxAction::Increment | AxAction::Decrement | AxAction::ShowMenu => {
-                Err(UiaError::PatternUnsupported {
-                    pattern: UiaPatternKind::RangeValue,
-                    element: token.to_string(),
-                })
-            }
-        }
+        map_uia_action(
+            token,
+            action,
+            |pattern| element.node.supports(pattern),
+            || self.uia.read_expanded(token),
+        )
     }
 
     fn uia_error_result(
@@ -1849,5 +1852,148 @@ mod live_qualification_probe_tests {
             input_desktop.kind.describe(),
             permission.describe()
         );
+    }
+}
+
+#[cfg(test)]
+mod semantic_mapping_tests {
+    use super::*;
+
+    fn choose(
+        patterns: &[UiaPatternKind],
+        action: &AxAction,
+        expanded: bool,
+    ) -> std::result::Result<UiaAction, UiaError> {
+        map_uia_action("uat_test", action, |pattern| patterns.contains(&pattern), || Ok(expanded))
+    }
+
+    #[test]
+    fn press_prefers_invoke_then_toggle_selection_and_expand_state() {
+        assert_eq!(
+            choose(&[UiaPatternKind::Invoke, UiaPatternKind::Toggle], &AxAction::Press, false),
+            Ok(UiaAction::Invoke)
+        );
+        assert_eq!(
+            choose(&[UiaPatternKind::Toggle], &AxAction::Press, false),
+            Ok(UiaAction::Toggle)
+        );
+        assert_eq!(
+            choose(&[UiaPatternKind::SelectionItem], &AxAction::Press, false),
+            Ok(UiaAction::Select)
+        );
+        assert_eq!(
+            choose(&[UiaPatternKind::ExpandCollapse], &AxAction::Press, false),
+            Ok(UiaAction::Expand)
+        );
+        assert_eq!(
+            choose(&[UiaPatternKind::ExpandCollapse], &AxAction::Press, true),
+            Ok(UiaAction::Collapse)
+        );
+        assert!(matches!(
+            choose(&[], &AxAction::Press, false),
+            Err(UiaError::PatternUnsupported {
+                pattern: UiaPatternKind::Invoke,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn explicit_actions_require_their_pattern_or_refuse() {
+        for (patterns, action, expected) in [
+            (vec![UiaPatternKind::Invoke], AxAction::Invoke, UiaAction::Invoke),
+            (vec![UiaPatternKind::Toggle], AxAction::Toggle, UiaAction::Toggle),
+            (vec![UiaPatternKind::SelectionItem], AxAction::Select, UiaAction::Select),
+            (
+                vec![UiaPatternKind::SelectionItem],
+                AxAction::AddToSelection,
+                UiaAction::AddToSelection,
+            ),
+            (
+                vec![UiaPatternKind::SelectionItem],
+                AxAction::RemoveFromSelection,
+                UiaAction::RemoveFromSelection,
+            ),
+            (vec![UiaPatternKind::ExpandCollapse], AxAction::Expand, UiaAction::Expand),
+            (vec![UiaPatternKind::ExpandCollapse], AxAction::Collapse, UiaAction::Collapse),
+            (
+                vec![UiaPatternKind::Value],
+                AxAction::SetValue { value: "x".into() },
+                UiaAction::SetValue { value: "x".into() },
+            ),
+            (
+                vec![UiaPatternKind::RangeValue],
+                AxAction::SetValue { value: "2.5".into() },
+                UiaAction::SetRangeValue { value: 2.5 },
+            ),
+            (vec![], AxAction::Focus, UiaAction::Focus),
+        ] {
+            assert_eq!(choose(&patterns, &action, false), Ok(expected), "{action:?}");
+        }
+
+        for action in [
+            AxAction::Invoke,
+            AxAction::Toggle,
+            AxAction::Select,
+            AxAction::AddToSelection,
+            AxAction::RemoveFromSelection,
+            AxAction::Expand,
+            AxAction::Collapse,
+            AxAction::SetValue { value: "x".into() },
+        ] {
+            assert!(
+                matches!(choose(&[], &action, false), Err(UiaError::PatternUnsupported { .. })),
+                "unsupported {action:?} must refuse"
+            );
+        }
+        assert!(matches!(
+            choose(
+                &[UiaPatternKind::RangeValue],
+                &AxAction::SetValue { value: "not-a-number".into() },
+                false
+            ),
+            Err(UiaError::PatternUnsupported { .. })
+        ));
+    }
+
+    #[test]
+    fn semantic_scroll_maps_direction_and_requires_scroll_pattern() {
+        for (direction, expected) in [
+            (crate::types::ScrollDirection::Up, UiaScrollDirection::Up),
+            (crate::types::ScrollDirection::Down, UiaScrollDirection::Down),
+            (crate::types::ScrollDirection::Left, UiaScrollDirection::Left),
+            (crate::types::ScrollDirection::Right, UiaScrollDirection::Right),
+        ] {
+            assert_eq!(
+                choose(&[UiaPatternKind::Scroll], &AxAction::Scroll { direction }, false),
+                Ok(UiaAction::Scroll {
+                    direction: expected,
+                    amount: UiaScrollAmount::LargeIncrement,
+                    steps: 1,
+                })
+            );
+        }
+        assert!(matches!(
+            choose(
+                &[],
+                &AxAction::Scroll {
+                    direction: crate::types::ScrollDirection::Down
+                },
+                false
+            ),
+            Err(UiaError::PatternUnsupported {
+                pattern: UiaPatternKind::Scroll,
+                ..
+            })
+        ));
+        for action in [AxAction::Increment, AxAction::Decrement, AxAction::ShowMenu] {
+            assert!(
+                matches!(
+                    choose(&[UiaPatternKind::RangeValue], &action, false),
+                    Err(UiaError::PatternUnsupported { .. })
+                ),
+                "{action:?} must refuse rather than guess a range step"
+            );
+        }
     }
 }

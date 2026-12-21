@@ -20,8 +20,8 @@ use super::atspi_worker::{
     WorkerError, WorkerOp, WorkerResponse, WorkerTransport, BACKEND_ATSPI_NATIVE,
 };
 use crate::types::{
-    ActionEffect, ActionEvidence, AxAction, DeliveryDisposition, Rect, RetryDisposition, Rung, Tri,
-    UiElement,
+    ActionEffect, ActionEvidence, AxAction, DeliveryDisposition, Rect, RetryDisposition, Rung,
+    ScrollDirection, Tri, UiElement,
 };
 
 /// Maximum immutable looks kept at once.
@@ -1529,6 +1529,15 @@ impl AtspiService {
             AxAction::ShowMenu => {
                 semantic_look(&meta.node.actions, SemanticAction::ShowMenu, token)?
             }
+            AxAction::Scroll { direction } => {
+                let semantic = match direction {
+                    ScrollDirection::Up => SemanticAction::ScrollUp,
+                    ScrollDirection::Down => SemanticAction::ScrollDown,
+                    ScrollDirection::Left => SemanticAction::ScrollLeft,
+                    ScrollDirection::Right => SemanticAction::ScrollRight,
+                };
+                semantic_look(&meta.node.actions, semantic, token)?
+            }
             AxAction::AddToSelection | AxAction::RemoveFromSelection => {
                 return Err(AtspiError::UnsupportedAction(format!(
                     "AT-SPI has no distinct add/remove selection action for {token:?}"
@@ -2680,7 +2689,11 @@ mod tests {
                     .action(2, "collapse")
                     .action(3, "increment")
                     .action(4, "decrement")
-                    .action(5, "show-menu"),
+                    .action(5, "show-menu")
+                    .action(6, "scroll-up")
+                    .action(7, "scroll-down")
+                    .action(8, "scroll-left")
+                    .action(9, "scroll-right"),
             );
             s.app(FakeApp {
                 token: "app".to_string(),
@@ -2703,6 +2716,16 @@ mod tests {
             AxAction::Increment,
             AxAction::Decrement,
             AxAction::ShowMenu,
+            AxAction::Scroll { direction: ScrollDirection::Up },
+            AxAction::Scroll {
+                direction: ScrollDirection::Down,
+            },
+            AxAction::Scroll {
+                direction: ScrollDirection::Left,
+            },
+            AxAction::Scroll {
+                direction: ScrollDirection::Right,
+            },
         ] {
             let look = service
                 .look_for_ax_action(&token, &action)
@@ -2728,6 +2751,32 @@ mod tests {
                     AxAction::ShowMenu => LookAction::Semantic {
                         semantic: SemanticAction::ShowMenu
                     },
+                    AxAction::Scroll { direction: ScrollDirection::Up } => {
+                        LookAction::Semantic {
+                            semantic: SemanticAction::ScrollUp,
+                        }
+                    }
+                    AxAction::Scroll {
+                        direction: ScrollDirection::Down,
+                    } => {
+                        LookAction::Semantic {
+                            semantic: SemanticAction::ScrollDown,
+                        }
+                    }
+                    AxAction::Scroll {
+                        direction: ScrollDirection::Left,
+                    } => {
+                        LookAction::Semantic {
+                            semantic: SemanticAction::ScrollLeft,
+                        }
+                    }
+                    AxAction::Scroll {
+                        direction: ScrollDirection::Right,
+                    } => {
+                        LookAction::Semantic {
+                            semantic: SemanticAction::ScrollRight,
+                        }
+                    }
                     _ => unreachable!(),
                 }
             );

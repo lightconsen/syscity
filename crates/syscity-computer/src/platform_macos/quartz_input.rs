@@ -198,16 +198,20 @@ pub fn pointer_move(x: i32, y: i32) -> Result<String, String> {
     Ok(format!("moved to {x},{y}"))
 }
 
-pub fn scroll(x: i32, y: i32, direction: ScrollDirection, amount: i32) -> Result<String, String> {
-    // Core Graphics wheel signs are inverted from the document words: a
-    // positive vertical delta scrolls down, a positive horizontal delta
-    // scrolls left.
-    let (vertical, horizontal): (i32, i32) = match direction {
+/// Core Graphics wheel signs are inverted from the document words: a
+/// positive vertical delta scrolls down, a positive horizontal delta scrolls
+/// left.
+fn wheel_deltas(direction: ScrollDirection) -> (i32, i32) {
+    match direction {
         ScrollDirection::Up => (1, 0),
         ScrollDirection::Down => (-1, 0),
         ScrollDirection::Left => (0, 1),
         ScrollDirection::Right => (0, -1),
-    };
+    }
+}
+
+pub fn scroll(x: i32, y: i32, direction: ScrollDirection, amount: i32) -> Result<String, String> {
+    let (vertical, horizontal) = wheel_deltas(direction);
     post_mouse(K_CG_EVENT_MOUSE_MOVED, x, y, 0)?;
     for _ in 0..amount.max(0) {
         // SAFETY: the FFI function accepts a null source and returns either
@@ -277,16 +281,34 @@ fn post_keyboard(
     Ok(())
 }
 
-pub fn type_text(text: &str) -> Result<String, String> {
-    const MAX_UNITS_PER_EVENT: usize = 20;
+const MAX_UNITS_PER_EVENT: usize = 20;
+
+/// Split text into UTF-16 keyboard payloads without cutting a surrogate pair
+/// across two events. A split pair would deliver neither character: macOS
+/// receives an unpaired high or low surrogate.
+fn unicode_event_chunks(text: &str) -> Vec<Vec<u16>> {
     let units: Vec<u16> = text.encode_utf16().collect();
+    let mut chunks = Vec::new();
     let mut start = 0;
     while start < units.len() {
-        let end = (start + MAX_UNITS_PER_EVENT).min(units.len());
-        let chunk = &units[start..end];
-        post_keyboard(0, true, 0, Some(chunk))?;
-        post_keyboard(0, false, 0, Some(chunk))?;
+        let mut end = (start + MAX_UNITS_PER_EVENT).min(units.len());
+        if end < units.len()
+            && end > start
+            && (0xD800..=0xDBFF).contains(&units[end - 1])
+            && (0xDC00..=0xDFFF).contains(&units[end])
+        {
+            end -= 1;
+        }
+        chunks.push(units[start..end].to_vec());
         start = end;
+    }
+    chunks
+}
+
+pub fn type_text(text: &str) -> Result<String, String> {
+    for chunk in unicode_event_chunks(text) {
+        post_keyboard(0, true, 0, Some(&chunk))?;
+        post_keyboard(0, false, 0, Some(&chunk))?;
     }
     Ok("typed the text".to_string())
 }
@@ -399,7 +421,7 @@ fn resolve_key_code(name: &str) -> Option<u16> {
     Some(code)
 }
 
-pub fn key_press(keys: &[String]) -> Result<String, String> {
+fn plan_key_chord(keys: &[String]) -> Result<(Vec<Modifier>, u16), String> {
     if keys.is_empty() {
         return Err("a key press with no keys".to_string());
     }
@@ -420,6 +442,11 @@ pub fn key_press(keys: &[String]) -> Result<String, String> {
         primary = Some(code);
     }
     let primary = primary.ok_or_else(|| "a chord needs a non-modifier key".to_string())?;
+    Ok((modifiers, primary))
+}
+
+pub fn key_press(keys: &[String]) -> Result<String, String> {
+    let (modifiers, primary) = plan_key_chord(keys)?;
 
     let mut flags = 0u64;
     let mut pressed: Vec<Modifier> = Vec::new();
@@ -490,5 +517,86 @@ mod tests {
 
     fn voca<const N: usize>(items: [&str; N]) -> Vec<String> {
         items.into_iter().map(str::to_string).collect()
+    }
+
+    #[test]
+    fn wheel_deltas_match_core_graphics_signs() {
+        assert_eq!(wheel_deltas(ScrollDirection::Up), (1, 0));
+        assert_eq!(wheel_deltas(ScrollDirection::Down), (-1, 0));
+        assert_eq!(wheel_deltas(ScrollDirection::Left), (0, 1));
+        assert_eq!(wheel_deltas(ScrollDirection::Right), (0, -1));
+    }
+
+    #[test]
+    fn unicode_chunks_never_split_a_surrogate_pair() {
+        for text in [
+            "",
+            "short",
+            &"a".repeat(20),
+            &format!("{}😀{}", "a".repeat(19), "b".repeat(5)),
+            &"😀".repeat(25),
+        ] {
+            let chunks = unicode_event_chunks(text);
+            assert!(chunks
+                .iter()
+                .all(|chunk| chunk.len() <= MAX_UNITS_PER_EVENT));
+            for chunk in &chunks {
+                assert!(
+                    !(0xD800..=0xDBFF).contains(&chunk[chunk.len() - 1]),
+                    "chunk ends in an unpaired high surrogate: {chunk:?}"
+                );
+            }
+            let units: Vec<u16> = chunks.iter().flatten().copied().collect();
+            assert_eq!(String::from_utf16(&units).unwrap(), text);
+        }
+    }
+
+    #[test]
+    fn key_chord_planning_resolves_modifiers_and_rejects_ambiguous_chords() {
+        let (modifiers, primary) = plan_key_chord(&voca(["cmd", "shift", "s"])).unwrap();
+        assert_eq!(modifiers, vec![Modifier::Command, Modifier::Shift]);
+        assert_eq!(primary, resolve_key_code("s").unwrap());
+
+        let (modifiers, _) = plan_key_chord(&voca(["cmd", "command", "c"])).unwrap();
+        assert_eq!(modifiers, vec![Modifier::Command]);
+
+        assert!(plan_key_chord(&[]).is_err());
+        assert!(plan_key_chord(&voca(["cmd", "shift"])).is_err());
+        assert!(plan_key_chord(&voca(["a", "b"])).is_err());
+        assert!(plan_key_chord(&voca(["cmd", "not-a-key"])).is_err());
+    }
+
+    #[test]
+    fn mouse_buttons_map_to_distinct_down_up_and_drag_events() {
+        let left = click_types(MouseButton::Left);
+        let right = click_types(MouseButton::Right);
+        let middle = click_types(MouseButton::Middle);
+        assert_eq!(
+            (left.0, left.1, left.2, left.3),
+            (
+                K_CG_EVENT_LEFT_MOUSE_DOWN,
+                K_CG_EVENT_LEFT_MOUSE_UP,
+                K_CG_EVENT_LEFT_MOUSE_DRAGGED,
+                K_CG_MOUSE_BUTTON_LEFT
+            )
+        );
+        assert_eq!(
+            (right.0, right.1, right.2, right.3),
+            (
+                K_CG_EVENT_RIGHT_MOUSE_DOWN,
+                K_CG_EVENT_RIGHT_MOUSE_UP,
+                K_CG_EVENT_RIGHT_MOUSE_DRAGGED,
+                K_CG_MOUSE_BUTTON_RIGHT
+            )
+        );
+        assert_eq!(
+            (middle.0, middle.1, middle.2, middle.3),
+            (
+                K_CG_EVENT_OTHER_MOUSE_DOWN,
+                K_CG_EVENT_OTHER_MOUSE_UP,
+                K_CG_EVENT_OTHER_MOUSE_DRAGGED,
+                K_CG_MOUSE_BUTTON_CENTER
+            )
+        );
     }
 }

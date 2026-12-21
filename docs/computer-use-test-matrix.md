@@ -30,7 +30,7 @@ flags); a silent skip is not evidence.
 | Stale element / snapshot id | Refuse as stale, not not-found; dispatch nothing | `computer_contract::a_stale_id_is_refused_as_stale`, `session::tests::safety::a_stale_observation_is_refused_before_dispatch_and_does_not_advance_epoch` | `computer_play_tests::a_replay_whose_targets_became_ambiguous_is_refused_before_it_moves` | real app evicting a cache after its own mutation |
 | Ambiguous label/target | Never pick one of several matches | `computer_contract::an_ambiguous_label_is_refused` | `computer_play_tests` ambiguity refusal | real UI with duplicate labels |
 | Disabled control | Refuse before any rung | `computer_contract::a_disabled_control_is_refused_before_dispatch`, `session::tests::delivery::a_disabled_control_is_refused_not_clicked` | — | real disabled widget |
-| Explicit semantic action | Use only the accessibility rung; reject unknown verbs and coordinates | `session::tests::ladder::a_semantic_action_walks_only_the_accessibility_rung`, `computer_contract::a_semantic_action_uses_only_the_ax_rung`, `computer::driver::tests::a_semantic_action_*` | Toggle/SetValue driver parse; platform mappings covered by adapter tests | real provider acceptance for each platform action |
+| Explicit semantic action | Use only the accessibility rung; reject unknown verbs and coordinates; expose the same vocabulary to the model tool and WS driver | `session::tests::ladder::a_semantic_action_walks_only_the_accessibility_rung`, `computer_contract::a_semantic_action_uses_only_the_ax_rung`, `computer::driver::tests::a_semantic_action_*`, `tools::computer::tests::semantic_actions_*`, `types::tests::semantic_scroll_parses_all_direction_spellings`, `platform_windows::runtime::semantic_mapping_tests::*`, `platform_linux::atspi::tests::semantic_looks_*`, `platform_macos::ax::tests::native_extended_semantic_actions_map_or_refuse` | Linux GTK Toggle/SetValue and Windows WinForms Toggle/SetValue (plus protected refusal on both); semantic Scroll maps through AT-SPI scroll actions and UIA ScrollPattern and refuses on macOS AX | provider-advertised acceptance for every action on every real desktop |
 | Unsupported capability / no fallback | Refuse instead of using another delivery path | `computer_contract::background_undeliverable_actions_are_refused`, `session::tests::delivery::background_delivery_refuses_instead_of_taking_the_foreground` | — | platform driver accepting an unsupported path |
 | AX success is not confirmation | Unobserved accessibility success stays unconfirmed | `computer_contract::an_unobserved_ax_success_is_not_confirmed`, `session::tests::verify::an_unchecked_ax_action_is_not_promoted_to_confirmed` | — | real UIA/AT-SPI/AX readback |
 | Occlusion / hit test | Positive occluder refuses pointer action; unknown does not pretend clear | `computer_contract::an_intercepted_point_is_refused_with_the_occluder`, `an_unknown_hit_test_does_not_block_the_action`, `a_clear_hit_test_lets_the_action_through`, `session::tests::linux_preflight::a_named_occluder_from_hit_test_refuses_the_pixel_rung` | Linux GTK cover-process occlusion in `live_gtk_fixture_actions_atspi_and_occlusion` | real multi-window stacking on Windows/macOS and mixed DPI |
@@ -101,9 +101,10 @@ modules remain in platform live qualification.
 - `live_wayland_probe_reports_honest_capabilities_when_available`
 - `live_atspi_worker_handshakes_or_reports_skip_reason`
 - `live_gtk_fixture_actions_atspi_and_occlusion`
-  - GTK fixture state is the oracle for AT-SPI Press, protected SetValue refusal
-    (including no `password_changed`), XTest click/rename, click/type/drag and
-    separate-process occlusion refusal.
+  - GTK fixture state is the oracle for AT-SPI Press, Toggle and SetValue,
+    protected SetValue refusal (including no `password_changed`), XTest
+    click/rename, double/right/middle click, vertical wheel, Ctrl+A hotkey,
+    click/type/drag and separate-process occlusion refusal.
 
 CI runs these with `SYSCITY_REQUIRE_LIVE_X11=1` and
 `SYSCITY_REQUIRE_LIVE_ATSPI=1` in the Linux Live Qualification job.
@@ -112,17 +113,20 @@ CI runs these with `SYSCITY_REQUIRE_LIVE_X11=1` and
 
 - `live_windows_fixture_actions_uia_and_worker_restart`
   - WinForms fixture state is the oracle for capture/fresh capture, UIA Press,
-    protected SetValue refusal (no `password_changed`), SendInput click/type/drag,
-    and worker kill/restart with a fresh Press.
+    Toggle and SetValue, protected SetValue refusal (no `password_changed`),
+    SendInput click/type/drag, and worker kill/restart with a fresh Press.
 - `platform_windows::runtime::live_windows_desktop_qualification_probe` runs in
   the Windows Live Qualification job with `SYSCITY_REQUIRE_LIVE_WINDOWS=1`.
 
 ### macOS
 
 Local permission/capture probes and fixture validation exist in
-`platform_macos`; TCC revoke/regrant, external/Retina displays, occlusion and
-AX timeout acceptance remain manual items in `todo.local.md` and require an
-interactive authorized desktop.
+`platform_macos`; pure Core Graphics input planning/chunk tests (key codes and
+modifiers, wheel signs, mouse button event mapping, surrogate-pair-safe
+Unicode chunking and invalid chords) run in hosted macOS CI. TCC
+revoke/regrant, external/Retina displays, real `CGEventPost` delivery,
+occlusion and AX timeout acceptance remain manual items in `todo.local.md` and
+require an interactive authorized desktop.
 
 ## OSWorld benchmark boundary
 

@@ -176,6 +176,34 @@ async fn live_windows_fixture_actions_uia_and_worker_restart() {
     );
     println!("[LIVE WIN] protected control refused");
 
+    let roots = wait_tree(&adapter, "Toggle Option", &state_path).await;
+    let toggle = find_label(&roots, "Toggle Option").expect("Toggle Option check box");
+    let toggle_target = adapter
+        .resolve_target(&ClickTarget::ElementId(toggle.id.clone()))
+        .await
+        .expect("resolve UIA toggle target");
+    let toggled = adapter
+        .perform_ax_action(&toggle_target, AxAction::Toggle)
+        .await
+        .expect("native UIA Toggle result");
+    assert!(toggled.success, "native UIA Toggle failed: {toggled:?}");
+    wait_state(&state_path, "toggle checked=true", Duration::from_secs(3));
+    println!("[LIVE WIN] native UIA Toggle ok");
+
+    let roots = wait_tree(&adapter, "Input Field", &state_path).await;
+    let input_field = find_label(&roots, "Input Field").expect("Input Field");
+    let input_target = adapter
+        .resolve_target(&ClickTarget::ElementId(input_field.id.clone()))
+        .await
+        .expect("resolve UIA input target");
+    let set_value = adapter
+        .perform_ax_action(&input_target, AxAction::SetValue { value: "semantic".to_string() })
+        .await
+        .expect("native UIA SetValue result");
+    assert!(set_value.success, "native UIA SetValue failed: {set_value:?}");
+    wait_state(&state_path, "text=semantic", Duration::from_secs(3));
+    println!("[LIVE WIN] native UIA SetValue ok");
+
     let rename = find_label(&roots, "Rename Target").expect("Rename Target button");
     let rename_center = rename.center().expect("rename center");
     let clicked = adapter

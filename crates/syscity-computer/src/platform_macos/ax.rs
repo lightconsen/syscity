@@ -1233,7 +1233,8 @@ pub fn perform_action_from_source(
         | AxAction::AddToSelection
         | AxAction::RemoveFromSelection
         | AxAction::Expand
-        | AxAction::Collapse => {
+        | AxAction::Collapse
+        | AxAction::Scroll { .. } => {
             return Err(AxError::Api(AX_ERROR_ACTION_UNSUPPORTED));
         }
     };
@@ -1845,6 +1846,9 @@ mod tests {
             AxAction::RemoveFromSelection,
             AxAction::Expand,
             AxAction::Collapse,
+            AxAction::Scroll {
+                direction: crate::types::ScrollDirection::Down,
+            },
         ] {
             let err = perform_action_from_source(&mut fake, None, None, &path, None, &action)
                 .unwrap_err();

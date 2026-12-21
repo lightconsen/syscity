@@ -1104,6 +1104,12 @@ pub enum AxAction {
     Decrement,
     /// Open a control's context/menu action.
     ShowMenu,
+    /// Scroll the element through its native scroll action.
+    ///
+    /// Direction-specific provider actions map to `scroll_up`, `scroll_down`,
+    /// `scroll_left` and `scroll_right`; a platform that exposes no semantic
+    /// scroll action refuses instead of injecting wheel input.
+    Scroll { direction: ScrollDirection },
     /// Set the element's value (text fields, editable combos, range values).
     SetValue { value: String },
     /// Give the element keyboard focus.
@@ -1125,6 +1131,16 @@ impl AxAction {
             Self::Increment => "increment",
             Self::Decrement => "decrement",
             Self::ShowMenu => "show_menu",
+            Self::Scroll { direction: ScrollDirection::Up } => "scroll_up",
+            Self::Scroll {
+                direction: ScrollDirection::Down,
+            } => "scroll_down",
+            Self::Scroll {
+                direction: ScrollDirection::Left,
+            } => "scroll_left",
+            Self::Scroll {
+                direction: ScrollDirection::Right,
+            } => "scroll_right",
             Self::SetValue { .. } => "set_value",
             Self::Focus => "focus",
         }
@@ -1144,6 +1160,31 @@ impl AxAction {
             "increment" => Some(Self::Increment),
             "decrement" => Some(Self::Decrement),
             "show_menu" | "showmenu" | "menu" => Some(Self::ShowMenu),
+            "scroll_up" | "scrollup" => Some(Self::Scroll { direction: ScrollDirection::Up }),
+            "scroll_down" | "scrolldown" => Some(Self::Scroll {
+                direction: ScrollDirection::Down,
+            }),
+            "scroll_left" | "scrollleft" => Some(Self::Scroll {
+                direction: ScrollDirection::Left,
+            }),
+            "scroll_right" | "scrollright" => Some(Self::Scroll {
+                direction: ScrollDirection::Right,
+            }),
+            "scroll" => {
+                value.and_then(|direction| match direction.trim().to_ascii_lowercase().as_str() {
+                    "up" => Some(Self::Scroll { direction: ScrollDirection::Up }),
+                    "down" => Some(Self::Scroll {
+                        direction: ScrollDirection::Down,
+                    }),
+                    "left" => Some(Self::Scroll {
+                        direction: ScrollDirection::Left,
+                    }),
+                    "right" => Some(Self::Scroll {
+                        direction: ScrollDirection::Right,
+                    }),
+                    _ => None,
+                })
+            }
             "set_value" | "set_text" => value.map(|value| Self::SetValue { value }),
             "focus" => Some(Self::Focus),
             _ => None,
@@ -1185,6 +1226,17 @@ impl AxAction {
             Self::Increment => &["AXIncrement", "increment"],
             Self::Decrement => &["AXDecrement", "decrement"],
             Self::ShowMenu => &["AXShowMenu", "show-menu", "show_menu", "showmenu"],
+            Self::Scroll { .. } => &[
+                "Scroll",
+                "scroll_up",
+                "scroll-up",
+                "scroll_down",
+                "scroll-down",
+                "scroll_left",
+                "scroll-left",
+                "scroll_right",
+                "scroll-right",
+            ],
             Self::SetValue { .. } => &[
                 // macOS
                 "AXValueChanged",
@@ -3090,6 +3142,29 @@ mod tests {
         ] {
             assert!(!action.needs_input_lock(), "{action:?} must not serialise the batch");
         }
+    }
+
+    #[test]
+    fn semantic_scroll_parses_all_direction_spellings() {
+        for (name, value, expected) in [
+            ("scroll_up", None, ScrollDirection::Up),
+            ("scroll-down", None, ScrollDirection::Down),
+            ("scroll_left", None, ScrollDirection::Left),
+            ("scroll_right", None, ScrollDirection::Right),
+            ("scroll", Some("up".to_string()), ScrollDirection::Up),
+            ("scroll", Some("DOWN".to_string()), ScrollDirection::Down),
+            ("scroll", Some("left".to_string()), ScrollDirection::Left),
+            ("scroll", Some("right".to_string()), ScrollDirection::Right),
+        ] {
+            assert_eq!(
+                AxAction::from_name(name, value),
+                Some(AxAction::Scroll { direction: expected }),
+                "{name}"
+            );
+        }
+        assert_eq!(AxAction::from_name("scroll", None), None);
+        assert_eq!(AxAction::from_name("scroll", Some("sideways".to_string())), None);
+        assert_eq!(AxAction::Scroll { direction: ScrollDirection::Up }.as_str(), "scroll_up");
     }
 
     #[test]

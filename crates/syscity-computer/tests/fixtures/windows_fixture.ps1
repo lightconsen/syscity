@@ -29,7 +29,7 @@ $form = $script:form
 $form.Text = "Syscity Win Fixture Target"
 $form.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual
 $form.Location = New-Object System.Drawing.Point(180, 180)
-$form.Size = New-Object System.Drawing.Size(520, 340)
+$form.Size = New-Object System.Drawing.Size(520, 400)
 $form.BackColor = [System.Drawing.Color]::WhiteSmoke
 
 $pressButton = New-Object System.Windows.Forms.Button
@@ -103,8 +103,20 @@ $dragPanel.Add_MouseUp({
     }
 })
 
+$toggleOption = New-Object System.Windows.Forms.CheckBox
+$toggleOption.Text = "Toggle Option"
+$toggleOption.AccessibleName = "Toggle Option"
+$toggleOption.Location = New-Object System.Drawing.Point(20, 252)
+$toggleOption.Size = New-Object System.Drawing.Size(200, 24)
+$script:toggleOption = $toggleOption
+$toggleOption.Add_CheckedChanged({
+    $state = if ($script:toggleOption.Checked) { "true" } else { "false" }
+    Write-FixtureState "toggle checked=$state"
+})
+
 $form.Controls.AddRange(@(
-    $pressButton, $renameButton, $countLabel, $inputField, $passwordField, $dragPanel
+    $pressButton, $renameButton, $countLabel, $inputField, $passwordField, $dragPanel,
+    $toggleOption
 ))
 
 $form.Add_Shown({

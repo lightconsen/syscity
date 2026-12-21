@@ -30,7 +30,7 @@ use syscity_computer::platform_linux::X11ComputerAdapter;
 use syscity_computer::{
     ActionEffect, AxAction, ClickTarget, ComputerAdapter, DeliveryMode, DesktopAction,
     HitTestResult, IsolationTarget, MouseButton, Point, PreflightRequest, PreflightVerdict, Rung,
-    UiElement,
+    ScrollDirection, UiElement,
 };
 
 fn command_on_path(name: &str) -> bool {
@@ -435,6 +435,20 @@ fn wait_state(path: &Path, needle: &str, timeout: Duration) -> String {
     }
 }
 
+fn wait_state_count(path: &Path, needle: &str, expected: usize, timeout: Duration) -> String {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let text = read_state(path);
+        if text.matches(needle).count() >= expected {
+            return text;
+        }
+        if Instant::now() >= deadline {
+            panic!("timed out waiting for {expected} occurrence(s) of {needle:?}; state={text:?}");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 fn find_label<'a>(roots: &'a [UiElement], label: &str) -> Option<&'a UiElement> {
     roots.iter().find_map(|element| {
         if element.label.as_deref() == Some(label) {
@@ -614,6 +628,34 @@ async fn live_gtk_fixture_actions_atspi_and_occlusion() {
     );
     println!("[LIVE GTK] protected control refused");
 
+    let roots = wait_fixture_label(&adapter, &target_pid, "Toggle Option", &state_path).await;
+    let toggle = find_label(&roots, "Toggle Option").expect("Toggle Option check box");
+    let toggle_target = adapter
+        .resolve_target(&ClickTarget::ElementId(toggle.id.clone()))
+        .await
+        .expect("resolve AT-SPI toggle target");
+    let toggled = adapter
+        .perform_ax_action(&toggle_target, AxAction::Toggle)
+        .await
+        .expect("AT-SPI Toggle result");
+    assert!(toggled.success, "AT-SPI Toggle failed: {toggled:?}");
+    wait_state(&state_path, "toggle active=true", Duration::from_secs(2));
+    println!("[LIVE GTK] AT-SPI Toggle ok");
+
+    let roots = wait_fixture_label(&adapter, &target_pid, "Input Field", &state_path).await;
+    let input_field = find_label(&roots, "Input Field").expect("Input Field entry");
+    let input_target = adapter
+        .resolve_target(&ClickTarget::ElementId(input_field.id.clone()))
+        .await
+        .expect("resolve AT-SPI input target");
+    let set_value = adapter
+        .perform_ax_action(&input_target, AxAction::SetValue { value: "semantic".to_string() })
+        .await
+        .expect("AT-SPI SetValue result");
+    assert!(set_value.success, "AT-SPI SetValue failed: {set_value:?}");
+    wait_state(&state_path, "text=semantic", Duration::from_secs(2));
+    println!("[LIVE GTK] AT-SPI SetValue ok");
+
     let rename = find_label(&roots, "Rename Target").expect("Rename Target button");
     let rename_center = rename.center().expect("rename center");
     let clicked = adapter
@@ -640,6 +682,68 @@ async fn live_gtk_fixture_actions_atspi_and_occlusion() {
     assert!(clicked.success, "renamed button click failed: {clicked:?}");
     wait_state(&state_path, "press count=2", Duration::from_secs(2));
 
+    let roots = wait_fixture_label(&adapter, &target_pid, "Drag Area", &state_path).await;
+    let interaction = find_label(&roots, "Drag Area").expect("Drag Area control");
+    let interaction_center = interaction.center().expect("interaction center");
+
+    let left_presses = read_state(&state_path)
+        .matches("mouse_down button=1")
+        .count();
+    let double = adapter
+        .execute(DesktopAction::DoubleClick {
+            target: ClickTarget::Coordinate(interaction_center),
+            button: MouseButton::Left,
+        })
+        .await
+        .expect("XTest double click Interaction Area");
+    assert!(double.success, "double click failed: {double:?}");
+    wait_state_count(&state_path, "mouse_down button=1", left_presses + 2, Duration::from_secs(3));
+    println!("[LIVE GTK] XTest double click ok");
+
+    let right = adapter
+        .execute(DesktopAction::Click {
+            target: ClickTarget::Coordinate(interaction_center),
+            button: MouseButton::Right,
+        })
+        .await
+        .expect("XTest right click Interaction Area");
+    assert!(right.success, "right click failed: {right:?}");
+    wait_state(&state_path, "mouse_down button=3", Duration::from_secs(3));
+
+    let middle = adapter
+        .execute(DesktopAction::Click {
+            target: ClickTarget::Coordinate(interaction_center),
+            button: MouseButton::Middle,
+        })
+        .await
+        .expect("XTest middle click Interaction Area");
+    assert!(middle.success, "middle click failed: {middle:?}");
+    wait_state(&state_path, "mouse_down button=2", Duration::from_secs(3));
+    println!("[LIVE GTK] XTest right/middle click ok");
+
+    let scrolled = adapter
+        .execute(DesktopAction::Scroll {
+            target: ClickTarget::Coordinate(interaction_center),
+            direction: ScrollDirection::Down,
+            amount: 2,
+        })
+        .await
+        .expect("XTest scroll Interaction Area");
+    assert!(scrolled.success, "scroll failed: {scrolled:?}");
+    wait_state_count(&state_path, "scroll direction=down", 2, Duration::from_secs(3));
+    println!("[LIVE GTK] XTest wheel ok");
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let hotkey = adapter
+        .execute(DesktopAction::KeyPress {
+            keys: vec!["ctrl".to_string(), "a".to_string()],
+        })
+        .await
+        .expect("XTest ctrl+a");
+    assert!(hotkey.success, "hotkey failed: {hotkey:?}");
+    wait_state(&state_path, "key name=a ctrl=true", Duration::from_secs(3));
+    println!("[LIVE GTK] XTest hotkey ok");
+
     let entry = find_label(&roots, "Input Field").expect("Input Field entry");
     let entry_center = entry.center().expect("entry center");
     let focused = adapter
@@ -664,6 +768,7 @@ async fn live_gtk_fixture_actions_atspi_and_occlusion() {
 
     let drag = find_label(&roots, "Drag Area").expect("Drag Area control");
     let drag_center = drag.center().expect("drag center");
+    let mouse_ups = read_state(&state_path).matches("mouse_up").count();
     let dragged = adapter
         .execute(DesktopAction::Drag {
             from: ClickTarget::Coordinate(drag_center),
@@ -672,7 +777,8 @@ async fn live_gtk_fixture_actions_atspi_and_occlusion() {
         .await
         .expect("XTest drag");
     assert!(dragged.success, "drag failed: {dragged:?}");
-    let drag_state = wait_state(&state_path, "mouse_up", Duration::from_secs(3));
+    let drag_state =
+        wait_state_count(&state_path, "mouse_up", mouse_ups + 1, Duration::from_secs(3));
     assert!(drag_state.contains("mouse_down"), "missing mouse_down: {drag_state:?}");
     assert!(drag_state.contains("mouse_dragged"), "missing mouse_dragged: {drag_state:?}");
     println!("[LIVE GTK] XTest drag ok");
