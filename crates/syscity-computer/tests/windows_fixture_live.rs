@@ -87,6 +87,62 @@ fn find_protected(roots: &[UiElement]) -> Option<&UiElement> {
     })
 }
 
+fn parse_geometry(message: &str) -> (i32, i32, u32, u32) {
+    let parts: Vec<&str> = message.split(',').map(str::trim).collect();
+    assert_eq!(parts.len(), 4, "unexpected geometry result: {message:?}");
+    let x = parts[0].parse::<i32>().expect("geometry x");
+    let y = parts[1].parse::<i32>().expect("geometry y");
+    let width = parts[2].parse::<u32>().expect("geometry width");
+    let height = parts[3].parse::<u32>().expect("geometry height");
+    (x, y, width, height)
+}
+
+async fn wait_window_flags(
+    adapter: &WindowsComputerAdapter,
+    expected_minimized: Option<bool>,
+    expected_maximized: Option<bool>,
+) -> (bool, bool) {
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let mut last = None;
+    loop {
+        let result = adapter
+            .execute(DesktopAction::ListWindows)
+            .await
+            .expect("native ListWindows for fixture state");
+        assert!(result.success, "ListWindows failed: {result:?}");
+        if let Some(windows) = result
+            .data
+            .as_ref()
+            .and_then(|data| data.get("windows"))
+            .and_then(|windows| windows.as_array())
+        {
+            if let Some(window) = windows.iter().find(|window| {
+                window["title"]
+                    .as_str()
+                    .is_some_and(|title| title.contains(APP_TITLE))
+            }) {
+                let flags = (
+                    window["minimized"].as_bool().unwrap_or(false),
+                    window["maximized"].as_bool().unwrap_or(false),
+                );
+                last = Some(flags);
+                if expected_minimized.is_none_or(|expected| flags.0 == expected)
+                    && expected_maximized.is_none_or(|expected| flags.1 == expected)
+                {
+                    return flags;
+                }
+            }
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "window flags did not reach minimized={expected_minimized:?} \
+                 maximized={expected_maximized:?}; last={last:?}"
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 async fn wait_tree(
     adapter: &WindowsComputerAdapter,
     label: &str,
@@ -292,6 +348,99 @@ async fn live_windows_fixture_actions_uia_and_worker_restart() {
     assert!(pressed.success, "Press after worker restart failed: {pressed:?}");
     wait_state(&state_path, "press count=3", Duration::from_secs(3));
     println!("[LIVE WIN] worker restart/generation ok");
+
+    let clipboard_marker = format!("syscity-live-clipboard-{}", std::process::id());
+    let copied = adapter
+        .execute(DesktopAction::ClipboardSet { text: clipboard_marker.clone() })
+        .await
+        .expect("native Windows clipboard set");
+    assert!(copied.success, "clipboard set failed: {copied:?}");
+    let read = adapter
+        .execute(DesktopAction::ClipboardGet)
+        .await
+        .expect("native Windows clipboard get");
+    assert!(read.success, "clipboard get failed: {read:?}");
+    assert!(
+        read.message.contains(&clipboard_marker),
+        "clipboard roundtrip lost the marker: {:?}",
+        read.message
+    );
+    println!("[LIVE WIN] native clipboard roundtrip ok");
+
+    let moved = adapter
+        .execute(DesktopAction::MoveWindow {
+            title_pattern: APP_TITLE.to_string(),
+            x: 240,
+            y: 180,
+        })
+        .await
+        .expect("native MoveWindow");
+    assert!(moved.success, "MoveWindow failed: {moved:?}");
+    let resized = adapter
+        .execute(DesktopAction::ResizeWindow {
+            title_pattern: APP_TITLE.to_string(),
+            width: 560,
+            height: 420,
+        })
+        .await
+        .expect("native ResizeWindow");
+    assert!(resized.success, "ResizeWindow failed: {resized:?}");
+    let geometry = adapter
+        .execute(DesktopAction::GetWindowGeometry {
+            title_pattern: APP_TITLE.to_string(),
+        })
+        .await
+        .expect("native GetWindowGeometry");
+    assert!(geometry.success, "GetWindowGeometry failed: {geometry:?}");
+    let (x, y, width, height) = parse_geometry(&geometry.message);
+    assert!(
+        (x - 240).abs() <= 8 && (y - 180).abs() <= 8,
+        "window moved to unexpected origin: {x},{y}"
+    );
+    assert!(
+        (width as i32 - 560).abs() <= 8 && (height as i32 - 420).abs() <= 8,
+        "window resized to unexpected dimensions: {width}x{height}"
+    );
+    println!("[LIVE WIN] native move/resize/geometry ok ({x},{y} {width}x{height})");
+
+    let minimized = adapter
+        .execute(DesktopAction::MinimizeWindow {
+            title_pattern: APP_TITLE.to_string(),
+        })
+        .await
+        .expect("native MinimizeWindow");
+    assert!(minimized.success, "MinimizeWindow failed: {minimized:?}");
+    let flags = wait_window_flags(&adapter, Some(true), None).await;
+    assert!(flags.0, "window did not report minimized: {flags:?}");
+    let activated = adapter
+        .execute(DesktopAction::ActivateWindow {
+            title_pattern: APP_TITLE.to_string(),
+        })
+        .await
+        .expect("native ActivateWindow after minimize");
+    assert!(activated.success, "ActivateWindow failed: {activated:?}");
+    let flags = wait_window_flags(&adapter, Some(false), None).await;
+    assert!(!flags.0, "window did not restore from minimized: {flags:?}");
+
+    let maximized = adapter
+        .execute(DesktopAction::MaximizeWindow {
+            title_pattern: APP_TITLE.to_string(),
+        })
+        .await
+        .expect("native MaximizeWindow");
+    assert!(maximized.success, "MaximizeWindow failed: {maximized:?}");
+    let flags = wait_window_flags(&adapter, None, Some(true)).await;
+    assert!(flags.1, "window did not report maximized: {flags:?}");
+    let activated = adapter
+        .execute(DesktopAction::ActivateWindow {
+            title_pattern: APP_TITLE.to_string(),
+        })
+        .await
+        .expect("native ActivateWindow after maximize");
+    assert!(activated.success, "ActivateWindow after maximize failed: {activated:?}");
+    let flags = wait_window_flags(&adapter, None, Some(false)).await;
+    assert!(!flags.1, "window did not restore from maximized: {flags:?}");
+    println!("[LIVE WIN] native minimize/maximize/activate ok");
 
     drop(fixture);
 }

@@ -435,6 +435,22 @@ fn wait_state(path: &Path, needle: &str, timeout: Duration) -> String {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn restart_shared_atspi_worker() -> (u64, u64, bool) {
+    use syscity_computer::platform_linux::atspi_worker::ProcessWorkerTransport;
+
+    let before = shared_service().generation();
+    let transport = ProcessWorkerTransport::spawn().expect("spawn replacement AT-SPI worker");
+    let readiness = shared_service().restart(Box::new(transport));
+    let after = shared_service().generation();
+    (before, after, readiness.ready)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn restart_shared_atspi_worker() -> (u64, u64, bool) {
+    unreachable!("AT-SPI worker restart is only called on Linux")
+}
+
 fn wait_state_count(path: &Path, needle: &str, expected: usize, timeout: Duration) -> String {
     let deadline = Instant::now() + timeout;
     loop {
@@ -782,6 +798,26 @@ async fn live_gtk_fixture_actions_atspi_and_occlusion() {
     assert!(drag_state.contains("mouse_down"), "missing mouse_down: {drag_state:?}");
     assert!(drag_state.contains("mouse_dragged"), "missing mouse_dragged: {drag_state:?}");
     println!("[LIVE GTK] XTest drag ok");
+
+    let (before_generation, after_generation, ready) = restart_shared_atspi_worker();
+    assert!(ready, "replacement AT-SPI worker did not become ready");
+    assert!(
+        after_generation > before_generation,
+        "AT-SPI worker restart must advance generation: {before_generation} -> {after_generation}"
+    );
+    let roots = wait_fixture_label(&adapter, &target_pid, "Press Me Changed", &state_path).await;
+    let button = find_label(&roots, "Press Me Changed").expect("button after AT-SPI restart");
+    let target = adapter
+        .resolve_target(&ClickTarget::ElementId(button.id.clone()))
+        .await
+        .expect("resolve AT-SPI button after restart");
+    let pressed = adapter
+        .perform_ax_action(&target, AxAction::Press)
+        .await
+        .expect("AT-SPI Press after worker restart");
+    assert!(pressed.success, "AT-SPI Press after restart failed: {pressed:?}");
+    wait_state(&state_path, "press count=3", Duration::from_secs(3));
+    println!("[LIVE GTK] AT-SPI worker restart/generation ok");
     drop(target);
 
     // ── Separate cover process: real EWMH stacking occlusion refusal ──

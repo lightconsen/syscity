@@ -42,7 +42,7 @@ flags); a silent skip is not evidence.
 | Protected / sensitive controls | Refuse before dispatch; value never reaches prompt/output/diagnostics | `session::tests::native_preflight::provider_protected_target_refuses_before_preflight`, `tree_scanned_sensitive_target_refuses_before_preflight`, `linux_preflight::a_protected_control_is_refused_before_any_rung_is_dispatched`, `perception::a_stable_sensitive_target_is_refused_unless_confirmed`, `computer_contract::a_protected_target_is_refused_without_leaking_its_value` | `computer_safety_tests::protected_target_refusal_does_not_leak_value_over_ws`, GTK protected SetValue leaves `password_changed` absent, Windows fixture protected refusal | every real app's password semantics |
 | Typed read-back redaction | Sensitive/masked tree fields are not cropped or read | `session::tests::typed::a_field_the_tree_marks_sensitive_is_not_read`, `what_the_field_read_back_is_never_carried_in_the_verdict` | — | tree-less app whose renderer shows plaintext |
 | App allowlist / receiver attribution | Refuse off-list, unattributable or wrong-focus receivers, including fallback rungs | `computer_contract::an_app_off_the_allowlist_is_refused_before_dispatch`, `an_unattributable_coordinate_action_is_still_refused`, `an_allowed_apps_action_is_not_typed_into_another_app`, `an_allowed_apps_action_is_not_clicked_through_another_apps_window`, `session::tests::linux_preflight::allowlist_*` | — | real app identity on all platforms |
-| Isolated targets / approval | Isolated effectful work requires approval provenance; refusals do not advance epoch | `session::tests::safety::isolated_effectful_action_without_approval_is_refused_before_preflight`, `isolated_preflight_refusal_blocks_dispatch_without_advancing_epoch`, `local_adapter_does_not_require_isolation_approval` | — | real SSH/OSWorld/headless target end to end (manual) |
+| Isolated targets / approval | Isolated effectful work requires approval provenance; refusals do not advance epoch | `session::tests::safety::isolated_effectful_action_without_approval_is_refused_before_preflight`, `isolated_preflight_refusal_blocks_dispatch_without_advancing_epoch`, `local_adapter_does_not_require_isolation_approval`, `remote_ssh_contract::ssh_adapter_builds_commands_handles_stdin_failures_and_timeouts` | fake `ssh` executable verifies destination/port/display argv, clipboard stdin, nonzero exit and connect timeout | real SSH/OSWorld/headless target end to end (manual) |
 | Shared desktop authority / concurrency | Two owners cannot interleave input; refusal before dispatch | `authority::tests::two_mutating_owners_do_not_overlap`, `held_input_blocks_until_the_originating_owner_confirms_cleanup`, `session::tests::safety::a_second_session_is_refused_while_the_desktop_authority_is_held` | `isolation_tests` (principal isolation, not desktop authority) | two real agents driving one host concurrently (manual) |
 | Worker / generation restart | Restarted worker invalidates old references; fresh look needed | `platform_windows::uia` generation tests, `platform_linux::atspi` readiness/generation tests, `session::tests::native_preflight::observation_binding_is_recorded_and_epoch_advances_only_on_change` | Windows fixture test kills `syscity-uia-worker.exe` then reads/presses again; Linux fixture covers AT-SPI worker handshake | crash of a real accessibility daemon |
 | OSWorld official score + infra separation | Only official evaluator scores; infra failures excluded | `bench/osworld/test_sycity_agent.py` (replay/step joins, `summarize`, report metadata) | `bench/osworld/run.py` on a real OSWorld checkout (manual/self-hosted) | benchmark result itself |
@@ -101,10 +101,11 @@ modules remain in platform live qualification.
 - `live_wayland_probe_reports_honest_capabilities_when_available`
 - `live_atspi_worker_handshakes_or_reports_skip_reason`
 - `live_gtk_fixture_actions_atspi_and_occlusion`
-  - GTK fixture state is the oracle for AT-SPI Press, Toggle and SetValue,
+  - GTK fixture state is the oracle for AT-SPI Press/Toggle/SetValue,
     protected SetValue refusal (including no `password_changed`), XTest
-    click/rename, double/right/middle click, vertical wheel, Ctrl+A hotkey,
-    click/type/drag and separate-process occlusion refusal.
+    click/rename, double/right/middle click, vertical + horizontal wheel,
+    Ctrl+A hotkey, click/type/drag, AT-SPI worker restart/generation bump and
+    separate-process occlusion refusal.
 
 CI runs these with `SYSCITY_REQUIRE_LIVE_X11=1` and
 `SYSCITY_REQUIRE_LIVE_ATSPI=1` in the Linux Live Qualification job.
@@ -114,7 +115,8 @@ CI runs these with `SYSCITY_REQUIRE_LIVE_X11=1` and
 - `live_windows_fixture_actions_uia_and_worker_restart`
   - WinForms fixture state is the oracle for capture/fresh capture, UIA Press,
     Toggle and SetValue, protected SetValue refusal (no `password_changed`),
-    SendInput click/type/drag, and worker kill/restart with a fresh Press.
+    SendInput click/type/drag, native clipboard roundtrip, move/resize/geometry,
+    minimize/maximize/activate state, and worker kill/restart with a fresh Press.
 - `platform_windows::runtime::live_windows_desktop_qualification_probe` runs in
   the Windows Live Qualification job with `SYSCITY_REQUIRE_LIVE_WINDOWS=1`.
 
