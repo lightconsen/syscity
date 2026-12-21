@@ -306,7 +306,8 @@ jobs:
           # exhausted the Windows runner's memory (rustc-LLVM OOM in test
           # targets). The library is already built by the Check step above, so
           # serialize only the remaining test-target compilation.
-          CARGO_BUILD_JOBS: "1"
+          CARGO_BUILD_JOBS: "2"
+          CARGO_PROFILE_TEST_DEBUG: "1"
         run: "cargo test --all-features -- --skip e2e:: --nocapture"
 
       - name: Run syscity-computer crate tests

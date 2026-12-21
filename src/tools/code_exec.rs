@@ -1000,7 +1000,11 @@ mod tests {
         let ctx = ToolContext::new("user1", "conv1").with_workspace_root(dir.path().to_path_buf());
         let args = serde_json::json!({"code": "print('hello world')"});
         let result = tool.execute(args, &ctx).await.unwrap();
-        assert!(result.success);
+        assert!(
+            result.success,
+            "python execution failed: output={:?} error={:?}",
+            result.output, result.error
+        );
         assert!(result.output.contains("hello world"));
     }
 
@@ -1013,7 +1017,11 @@ mod tests {
         let result = tool.execute(args, &ctx).await.unwrap();
         assert!(!result.success);
         let err_text = result.error.as_ref().unwrap();
-        assert!(err_text.contains("boom") || err_text.contains("ValueError"));
+        assert!(
+            err_text.contains("boom") || err_text.contains("ValueError"),
+            "unexpected python error: {err_text:?} (output={:?})",
+            result.output
+        );
     }
 
     #[tokio::test]

@@ -687,7 +687,11 @@ mod tests {
         });
 
         let result = tool.execute(args, &context).await.unwrap();
-        assert!(result.success);
+        assert!(
+            result.success,
+            "shell execution failed: output={:?} error={:?}",
+            result.output, result.error
+        );
         assert!(result.output.contains("hello"));
     }
 
@@ -879,7 +883,11 @@ mod tests {
         });
 
         let result = tool.execute(args, &context).await.unwrap();
-        assert!(result.success);
+        assert!(
+            result.success,
+            "shell execution failed: output={:?} error={:?}",
+            result.output, result.error
+        );
         assert!(result.output.contains("hello"));
     }
 
