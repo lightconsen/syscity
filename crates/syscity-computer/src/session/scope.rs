@@ -125,7 +125,8 @@ impl ComputerSession {
             DesktopAction::Click { target, .. }
             | DesktopAction::DoubleClick { target, .. }
             | DesktopAction::Hover { target }
-            | DesktopAction::Scroll { target, .. } => vec![target],
+            | DesktopAction::Scroll { target, .. }
+            | DesktopAction::Semantic { target, .. } => vec![target],
             DesktopAction::Type { target: Some(target), .. } => vec![target],
             _ => Vec::new(),
         };
@@ -161,7 +162,8 @@ impl ComputerSession {
             DesktopAction::Click { target, .. }
             | DesktopAction::DoubleClick { target, .. }
             | DesktopAction::Hover { target }
-            | DesktopAction::Scroll { target, .. } => {
+            | DesktopAction::Scroll { target, .. }
+            | DesktopAction::Semantic { target, .. } => {
                 if let ClickTarget::Coordinate(point) = target {
                     push_point(*point);
                 }
@@ -198,7 +200,8 @@ impl ComputerSession {
             DesktopAction::Click { target, .. }
             | DesktopAction::DoubleClick { target, .. }
             | DesktopAction::Hover { target }
-            | DesktopAction::Scroll { target, .. } => vec![target],
+            | DesktopAction::Scroll { target, .. }
+            | DesktopAction::Semantic { target, .. } => vec![target],
             DesktopAction::Type { target: Some(target), .. } => vec![target],
             _ => Vec::new(),
         };
@@ -264,7 +267,8 @@ impl ComputerSession {
             DesktopAction::Click { target, .. }
             | DesktopAction::DoubleClick { target, .. }
             | DesktopAction::Hover { target }
-            | DesktopAction::Scroll { target, .. } => {
+            | DesktopAction::Scroll { target, .. }
+            | DesktopAction::Semantic { target, .. } => {
                 if let ClickTarget::Coordinate(point) = target {
                     unnamed_parts += 1;
                     receivers.push(self.adapter.application_at(*point).await);

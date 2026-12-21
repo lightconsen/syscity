@@ -1112,8 +1112,102 @@ impl NativeRuntime {
                     })
                 }
             }
-            AxAction::SetValue { value } => Ok(UiaAction::SetValue { value: value.clone() }),
+            AxAction::Invoke => {
+                if element.node.supports(UiaPatternKind::Invoke) {
+                    Ok(UiaAction::Invoke)
+                } else {
+                    Err(UiaError::PatternUnsupported {
+                        pattern: UiaPatternKind::Invoke,
+                        element: token.to_string(),
+                    })
+                }
+            }
+            AxAction::Toggle => {
+                if element.node.supports(UiaPatternKind::Toggle) {
+                    Ok(UiaAction::Toggle)
+                } else {
+                    Err(UiaError::PatternUnsupported {
+                        pattern: UiaPatternKind::Toggle,
+                        element: token.to_string(),
+                    })
+                }
+            }
+            AxAction::Select => {
+                if element.node.supports(UiaPatternKind::SelectionItem) {
+                    Ok(UiaAction::Select)
+                } else {
+                    Err(UiaError::PatternUnsupported {
+                        pattern: UiaPatternKind::SelectionItem,
+                        element: token.to_string(),
+                    })
+                }
+            }
+            AxAction::AddToSelection => {
+                if element.node.supports(UiaPatternKind::SelectionItem) {
+                    Ok(UiaAction::AddToSelection)
+                } else {
+                    Err(UiaError::PatternUnsupported {
+                        pattern: UiaPatternKind::SelectionItem,
+                        element: token.to_string(),
+                    })
+                }
+            }
+            AxAction::RemoveFromSelection => {
+                if element.node.supports(UiaPatternKind::SelectionItem) {
+                    Ok(UiaAction::RemoveFromSelection)
+                } else {
+                    Err(UiaError::PatternUnsupported {
+                        pattern: UiaPatternKind::SelectionItem,
+                        element: token.to_string(),
+                    })
+                }
+            }
+            AxAction::Expand => {
+                if element.node.supports(UiaPatternKind::ExpandCollapse) {
+                    Ok(UiaAction::Expand)
+                } else {
+                    Err(UiaError::PatternUnsupported {
+                        pattern: UiaPatternKind::ExpandCollapse,
+                        element: token.to_string(),
+                    })
+                }
+            }
+            AxAction::Collapse => {
+                if element.node.supports(UiaPatternKind::ExpandCollapse) {
+                    Ok(UiaAction::Collapse)
+                } else {
+                    Err(UiaError::PatternUnsupported {
+                        pattern: UiaPatternKind::ExpandCollapse,
+                        element: token.to_string(),
+                    })
+                }
+            }
+            AxAction::SetValue { value } => {
+                if element.node.supports(UiaPatternKind::Value) {
+                    Ok(UiaAction::SetValue { value: value.clone() })
+                } else if element.node.supports(UiaPatternKind::RangeValue) {
+                    let parsed = value.trim().parse::<f64>().ok().filter(|v| v.is_finite());
+                    match parsed {
+                        Some(value) => Ok(UiaAction::SetRangeValue { value }),
+                        None => Err(UiaError::PatternUnsupported {
+                            pattern: UiaPatternKind::RangeValue,
+                            element: token.to_string(),
+                        }),
+                    }
+                } else {
+                    Err(UiaError::PatternUnsupported {
+                        pattern: UiaPatternKind::Value,
+                        element: token.to_string(),
+                    })
+                }
+            }
             AxAction::Focus => Ok(UiaAction::Focus),
+            AxAction::Increment | AxAction::Decrement | AxAction::ShowMenu => {
+                Err(UiaError::PatternUnsupported {
+                    pattern: UiaPatternKind::RangeValue,
+                    element: token.to_string(),
+                })
+            }
         }
     }
 

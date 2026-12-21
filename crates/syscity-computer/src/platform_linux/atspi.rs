@@ -253,6 +253,27 @@ pub fn classify_action_name(name: &str) -> Option<SemanticAction> {
     }
 }
 
+fn semantic_look(
+    actions: &[RawAction],
+    semantic: SemanticAction,
+    token: &str,
+) -> Result<LookAction, AtspiError> {
+    let map = map_actions(actions);
+    if let Some(mapped) = map.get(semantic) {
+        return Ok(LookAction::Semantic { semantic: mapped.semantic });
+    }
+    if map.omitted_ambiguous > 0 {
+        return Err(AtspiError::AmbiguousAction(format!(
+            "element {token:?} publishes ambiguous actions for {}",
+            semantic.as_str()
+        )));
+    }
+    Err(AtspiError::UnsupportedAction(format!(
+        "element {token:?} publishes no {} action",
+        semantic.as_str()
+    )))
+}
+
 /// A mapped action with its immutable native action binding.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MappedAction {
@@ -1470,6 +1491,48 @@ impl AtspiService {
                         "element {token:?} has no writable text or value capability"
                     )));
                 }
+            }
+            AxAction::Invoke => {
+                let map = map_actions(&meta.node.actions);
+                if let Some(mapped) = map
+                    .get(SemanticAction::Invoke)
+                    .or_else(|| map.get(SemanticAction::Press))
+                {
+                    LookAction::Semantic { semantic: mapped.semantic }
+                } else {
+                    return Err(AtspiError::UnsupportedAction(format!(
+                        "element {token:?} publishes no invoke/press action"
+                    )));
+                }
+            }
+            AxAction::Toggle => {
+                let map = map_actions(&meta.node.actions);
+                if let Some(mapped) = map.get(SemanticAction::Press) {
+                    LookAction::Semantic { semantic: mapped.semantic }
+                } else {
+                    return Err(AtspiError::UnsupportedAction(format!(
+                        "element {token:?} publishes no toggle action"
+                    )));
+                }
+            }
+            AxAction::Select => semantic_look(&meta.node.actions, SemanticAction::Select, token)?,
+            AxAction::Expand => semantic_look(&meta.node.actions, SemanticAction::Expand, token)?,
+            AxAction::Collapse => {
+                semantic_look(&meta.node.actions, SemanticAction::Collapse, token)?
+            }
+            AxAction::Increment => {
+                semantic_look(&meta.node.actions, SemanticAction::Increment, token)?
+            }
+            AxAction::Decrement => {
+                semantic_look(&meta.node.actions, SemanticAction::Decrement, token)?
+            }
+            AxAction::ShowMenu => {
+                semantic_look(&meta.node.actions, SemanticAction::ShowMenu, token)?
+            }
+            AxAction::AddToSelection | AxAction::RemoveFromSelection => {
+                return Err(AtspiError::UnsupportedAction(format!(
+                    "AT-SPI has no distinct add/remove selection action for {token:?}"
+                )));
             }
             AxAction::Focus => {
                 if meta.node.interfaces.component && meta.node.states.focusable == Some(true) {

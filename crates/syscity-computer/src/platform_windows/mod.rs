@@ -818,6 +818,10 @@ impl ComputerAdapter for WindowsComputerAdapter {
                 let tree = self.read_ui_tree(app.as_deref()).await?;
                 Ok(ActionResult::success(serde_json::to_string(&tree).unwrap_or_default()))
             }
+            DesktopAction::Semantic { target, action } => {
+                let resolved = ComputerAdapter::resolve_target(self, &target).await?;
+                ComputerAdapter::perform_ax_action(self, &resolved, action).await
+            }
         }
     }
 
@@ -999,6 +1003,12 @@ impl WindowsComputerAdapter {
             AxAction::Press => "press",
             AxAction::Focus => "focus",
             AxAction::SetValue { .. } => "set_value",
+            _ => {
+                return Err(ComputerError::UnsupportedPlatform(format!(
+                    "legacy Windows accessibility tool cannot perform {}",
+                    action.as_str()
+                )))
+            }
         };
         let mut args = serde_json::json!({
             "action": action_name,

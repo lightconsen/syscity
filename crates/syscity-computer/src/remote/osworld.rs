@@ -939,6 +939,7 @@ fn action_name(action: &DesktopAction) -> &'static str {
         DesktopAction::Scroll { .. } => "scroll",
         DesktopAction::Drag { .. } => "drag",
         DesktopAction::ReadUiTree { .. } => "read_ui_tree",
+        DesktopAction::Semantic { .. } => "semantic",
         DesktopAction::LaunchApp { .. } => "launch_app",
         DesktopAction::ActivateWindow { .. } => "activate_window",
         DesktopAction::CloseWindow { .. } => "close_window",

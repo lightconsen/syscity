@@ -105,6 +105,26 @@ async fn typing_without_a_target_types_into_the_current_focus() {
     );
 }
 
+#[tokio::test]
+async fn a_semantic_action_walks_only_the_accessibility_rung() {
+    let adapter = Arc::new(LadderAdapter::new("toggle", true));
+    let session = ladder_session(&adapter);
+    let outcome = session
+        .execute(DesktopAction::Semantic {
+            target: ClickTarget::ElementId("e1".to_string()),
+            action: crate::AxAction::Toggle,
+        })
+        .await
+        .expect("semantic action");
+    assert!(outcome.result.success);
+    assert_eq!(
+        adapter.recorded().await,
+        vec!["semantic:toggle".to_string()],
+        "no pixel click or keyboard fallback for an explicit semantic action"
+    );
+    assert_eq!(outcome.evidence.expect("evidence").rung, Rung::AxAction);
+}
+
 // ── Page rung ────────────────────────────────────────────────────────
 
 /// A page that answers whatever it is asked, recording the question.

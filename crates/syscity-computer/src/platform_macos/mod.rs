@@ -245,7 +245,7 @@ pub(crate) fn required_permission_for_action(
     use DesktopAction::*;
     match action {
         Screenshot { .. } => Some(MacosPermissionKind::ScreenRecording),
-        ReadUiTree { .. } => Some(MacosPermissionKind::Accessibility),
+        ReadUiTree { .. } | Semantic { .. } => Some(MacosPermissionKind::Accessibility),
         Click { .. }
         | DoubleClick { .. }
         | Hover { .. }
@@ -910,6 +910,10 @@ end tell"#,
                 let tree = self.read_ui_tree(app.as_deref()).await?;
                 Ok(ActionResult::success(serde_json::to_string(&tree).unwrap_or_default()))
             }
+            DesktopAction::Semantic { target, action } => {
+                let resolved = ComputerAdapter::resolve_target(self, &target).await?;
+                ComputerAdapter::perform_ax_action(self, &resolved, action).await
+            }
         }
     }
 
@@ -993,6 +997,12 @@ end tell"#,
             AxAction::Press => "press",
             AxAction::Focus => "focus",
             AxAction::SetValue { .. } => "set_value",
+            _ => {
+                return Err(ComputerError::UnsupportedPlatform(format!(
+                    "legacy macOS accessibility tool cannot perform {}",
+                    action.as_str()
+                )))
+            }
         };
         let mut args = serde_json::json!({
             "action": action_name,

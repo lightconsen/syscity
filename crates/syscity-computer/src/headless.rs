@@ -743,6 +743,10 @@ impl ComputerAdapter for HeadlessComputerAdapter {
                 let tree = self.read_ui_tree(app.as_deref()).await?;
                 Ok(ActionResult::success(serde_json::to_string(&tree).unwrap_or_default()))
             }
+            DesktopAction::Semantic { target, action } => {
+                let resolved = self.resolve_target(&target).await?;
+                ComputerAdapter::perform_ax_action(self, &resolved, action).await
+            }
             DesktopAction::LaunchApp { name, args, wait_for_ready } => {
                 let mut cmd = tokio::process::Command::new(&name);
                 cmd.args(&args);

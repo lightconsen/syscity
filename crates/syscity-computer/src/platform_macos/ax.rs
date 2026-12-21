@@ -1201,9 +1201,21 @@ pub fn perform_action_from_source(
 ) -> Result<(String, ResolvedAxApp), AxError> {
     let (app, element, _) = resolve_and_validate(source, app_name, app_pid, path, expected)?;
     let message = match action {
-        AxAction::Press => {
+        AxAction::Press | AxAction::Invoke | AxAction::Toggle => {
             source.perform_action(element, "AXPress")?;
             "pressed the accessibility element".to_string()
+        }
+        AxAction::Increment => {
+            source.perform_action(element, "AXIncrement")?;
+            "incremented the accessibility element".to_string()
+        }
+        AxAction::Decrement => {
+            source.perform_action(element, "AXDecrement")?;
+            "decremented the accessibility element".to_string()
+        }
+        AxAction::ShowMenu => {
+            source.perform_action(element, "AXShowMenu")?;
+            "opened the accessibility element's menu".to_string()
         }
         AxAction::SetValue { value } => {
             let settable = source.is_settable(element, "AXValue")?;
@@ -1216,6 +1228,13 @@ pub fn perform_action_from_source(
         AxAction::Focus => {
             source.set_focused(element)?;
             "focused the accessibility element".to_string()
+        }
+        AxAction::Select
+        | AxAction::AddToSelection
+        | AxAction::RemoveFromSelection
+        | AxAction::Expand
+        | AxAction::Collapse => {
+            return Err(AxError::Api(AX_ERROR_ACTION_UNSUPPORTED));
         }
     };
     Ok((message, app))

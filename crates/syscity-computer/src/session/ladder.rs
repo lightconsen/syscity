@@ -28,6 +28,14 @@ impl ComputerSession {
         if matches!(action, DesktopAction::Hover { .. } | DesktopAction::PointerMove { .. }) {
             return vec![Rung::Pixel];
         }
+        if let DesktopAction::Semantic { target, .. } = action {
+            if matches!(target, ClickTarget::Coordinate(_)) {
+                return Vec::new();
+            }
+            // Explicit semantic actions have no pixel/keyboard fallback: a
+            // caller that asked for Toggle/Expand must not get a nearby click.
+            return vec![Rung::AxAction];
+        }
         let target = match action {
             DesktopAction::Click { target, .. }
             | DesktopAction::DoubleClick { target, .. }
@@ -317,7 +325,8 @@ impl ComputerSession {
         let target = match action {
             DesktopAction::Click { target, .. }
             | DesktopAction::DoubleClick { target, .. }
-            | DesktopAction::Type { target: Some(target), .. } => target,
+            | DesktopAction::Type { target: Some(target), .. }
+            | DesktopAction::Semantic { target, .. } => target,
             _ => return None,
         };
         if matches!(target, ClickTarget::Coordinate(_)) {
@@ -414,6 +423,12 @@ impl ComputerSession {
         rung: Rung,
     ) -> crate::Result<ActionResult> {
         match (rung, action) {
+            (Rung::AxAction, DesktopAction::Semantic { target, action }) => {
+                let resolved = self.adapter.resolve_target(target).await?;
+                self.adapter
+                    .perform_ax_action(&resolved, action.clone())
+                    .await
+            }
             (Rung::AxAction, DesktopAction::Click { target, .. })
             | (Rung::AxAction, DesktopAction::DoubleClick { target, .. }) => {
                 let resolved = self.adapter.resolve_target(target).await?;
@@ -490,7 +505,8 @@ impl ComputerSession {
             DesktopAction::Click { target, .. } | DesktopAction::DoubleClick { target, .. } => {
                 target
             }
-            DesktopAction::Type { target: Some(target), .. } => target,
+            DesktopAction::Type { target: Some(target), .. }
+            | DesktopAction::Semantic { target, .. } => target,
             _ => return None,
         };
         self.adapter.resolve_target(target).await.ok()
@@ -617,7 +633,8 @@ impl ComputerSession {
             | DesktopAction::DoubleClick { target, .. }
             | DesktopAction::Hover { target }
             | DesktopAction::Scroll { target, .. }
-            | DesktopAction::Type { target: Some(target), .. } => target,
+            | DesktopAction::Type { target: Some(target), .. }
+            | DesktopAction::Semantic { target, .. } => target,
             _ => return false,
         };
         let Ok(resolved) = self.adapter.resolve_target(target).await else {

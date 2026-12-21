@@ -82,6 +82,8 @@ Actions are one of:
   {"type": "hover", "element_id": "control to test"}
   {"type": "hover", "x": 100, "y": 200}
   {"type": "pointer_move", "x": 900, "y": 600}
+  {"type": "semantic", "element_id": "...", "action": "toggle"}
+  {"type": "semantic", "element_id": "...", "action": "set_value", "value": "..."}
   {"type": "wait", "milliseconds": 2000}
   {"type": "clipboard_set", "text": "..."}
   {"type": "clipboard_get"}
@@ -1185,6 +1187,19 @@ enum WireAction {
         x: i32,
         y: i32,
     },
+    /// Perform an explicit accessibility action on an element.
+    ///
+    /// The action names are the platform-neutral capability vocabulary:
+    /// press, invoke, toggle, select, add_to_selection, remove_from_selection,
+    /// expand, collapse, increment, decrement, show_menu, set_value, focus.
+    /// Unlike a click this never falls back to a pixel or keyboard gesture.
+    Semantic {
+        #[serde(default)]
+        element_id: Option<String>,
+        action: String,
+        #[serde(default)]
+        value: Option<String>,
+    },
     /// Capture the screen, or one rectangle of it.
     ///
     /// `region` is what makes "look closer" possible: the detector reads a
@@ -1324,6 +1339,17 @@ impl WireAction {
             }),
             WireAction::PointerMove { x, y } => {
                 Ok(DesktopAction::PointerMove { to: Point::new(x, y) })
+            }
+            WireAction::Semantic { element_id, action, value } => {
+                let id = element_id
+                    .filter(|id| !id.trim().is_empty())
+                    .ok_or_else(|| "a semantic action needs an element_id".to_string())?;
+                let parsed = crate::computer::AxAction::from_name(&action, value)
+                    .ok_or_else(|| format!("unknown semantic action {action:?}"))?;
+                Ok(DesktopAction::Semantic {
+                    target: ClickTarget::ElementId(id.trim().to_string()),
+                    action: parsed,
+                })
             }
             WireAction::Screenshot { region } => Ok(DesktopAction::Screenshot {
                 region: region
@@ -2705,6 +2731,45 @@ mod tests {
                 keys: vec!["cmd".to_string(), "s".to_string()]
             })
         );
+    }
+
+    #[test]
+    fn a_semantic_action_parses_into_the_typed_vocabulary() {
+        let decision = parse_decision(
+            r#"{"decision": "act", "action": {"type": "semantic", "element_id": "f1", "action": "toggle"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            decision,
+            LoopDecision::Action(DesktopAction::Semantic {
+                target: ClickTarget::ElementId("f1".to_string()),
+                action: crate::computer::AxAction::Toggle,
+            })
+        );
+
+        let decision = parse_decision(
+            r#"{"decision": "act", "action": {"type": "semantic", "element_id": "f1", "action": "set_value", "value": "42"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            decision,
+            LoopDecision::Action(DesktopAction::Semantic {
+                target: ClickTarget::ElementId("f1".to_string()),
+                action: crate::computer::AxAction::SetValue { value: "42".to_string() },
+            })
+        );
+    }
+
+    #[test]
+    fn a_semantic_action_requires_an_element_and_known_verb() {
+        for raw in [
+            r#"{"decision": "act", "action": {"type": "semantic", "action": "toggle"}}"#,
+            r#"{"decision": "act", "action": {"type": "semantic", "element_id": "f1"}}"#,
+            r#"{"decision": "act", "action": {"type": "semantic", "element_id": "f1", "action": "launch_rocket"}}"#,
+            r#"{"decision": "act", "action": {"type": "semantic", "element_id": "f1", "action": "set_value"}}"#,
+        ] {
+            assert!(parse_decision(raw).is_err(), "must reject {raw}");
+        }
     }
 
     // ── several actions against one look ────────────────────────────────
