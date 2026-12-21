@@ -5,6 +5,7 @@ use std::time::Duration;
 use crate::tools::process_runner::appcontainer::WindowsAppContainerRunner;
 use crate::tools::process_runner::{NamespacePosture, ProcessRequest, WriteFence};
 use crate::tools::process_runner::{ProcessChild, ProcessRunner};
+use crate::tools::win_appcontainer;
 
 #[cfg(target_os = "windows")]
 mod appcontainer {

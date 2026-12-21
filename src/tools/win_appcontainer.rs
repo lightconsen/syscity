@@ -109,6 +109,11 @@ use windows_sys::Win32::Security::{
 };
 #[cfg(test)]
 use windows_sys::Win32::Security::{GetAce, ACE_HEADER};
+
+/// `SYSTEM_MANDATORY_LABEL_ACE_TYPE` from WinNT.h (the feature that exports
+/// the constant is not enabled in the workspace's windows-sys list).
+#[cfg(test)]
+const SYSTEM_MANDATORY_LABEL_ACE_TYPE: u8 = 0x11;
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, DELETE, FILE_ATTRIBUTE_NORMAL, FILE_DELETE_CHILD, FILE_GENERIC_EXECUTE,
     FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,

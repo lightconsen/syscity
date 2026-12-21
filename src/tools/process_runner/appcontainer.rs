@@ -56,7 +56,7 @@ pub struct WindowsAppContainerRunner {
 /// Per-request fenced state: the AppContainer profile, ready to hand to
 /// [`win_appcontainer::launch_fenced`].
 #[cfg(target_os = "windows")]
-pub(super) struct Prepared {
+pub(crate) struct Prepared {
     profile: win_appcontainer::AppContainerProfile,
 }
 
@@ -65,7 +65,7 @@ impl WindowsAppContainerRunner {
     /// Prepare a fenced run when the request asks for the fence; `Ok(None)`
     /// means "run unfenced" (delegate to the inner runner). Fail-closed when
     /// the fence is requested but AppContainer is not usable.
-    fn prepare(&self, req: &ProcessRequest) -> Result<Option<Prepared>, ProcessError> {
+    pub(crate) fn prepare(&self, req: &ProcessRequest) -> Result<Option<Prepared>, ProcessError> {
         let Some(fence) = &req.fence else {
             return Ok(None);
         };
