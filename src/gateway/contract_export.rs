@@ -348,7 +348,10 @@ mod tests {
             let path = root.join(artifact);
             let committed = std::fs::read_to_string(&path).unwrap_or_else(|e| {
                 panic!("{artifact} is missing ({e}); regenerate with SYSCITY_UPDATE_CONTRACT=1")
-            });
+            })
+            // A Windows checkout may have rewritten LF to CRLF; line endings
+            // are not part of the contract freshness check.
+            .replace("\r\n", "\n");
             assert_eq!(
                 rendered, committed,
                 "{artifact} is stale relative to the contract tables — regenerate with \

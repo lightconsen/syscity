@@ -53,6 +53,16 @@ impl Default for SandboxConfig {
     }
 }
 
+/// Python executable name for this platform. Windows installs expose
+/// `python.exe`; the `python3` alias is often only the Store stub.
+fn python_program() -> &'static str {
+    if cfg!(windows) {
+        "python"
+    } else {
+        "python3"
+    }
+}
+
 /// Code execution tool
 #[derive(Debug)]
 pub struct CodeExecutionTool {
@@ -177,7 +187,7 @@ print(json.dumps(result))
 
         // Spawn Python process via the platform process runner
         let mut req = ProcessRequest {
-            argv: vec!["python3".to_string(), "-c".to_string(), wrapped_code],
+            argv: vec![python_program().to_string(), "-c".to_string(), wrapped_code],
             stdio: StdioMode::Piped,
             fence: context.workspace_only().then(|| {
                 WriteFence::new(
@@ -1008,10 +1018,10 @@ mod tests {
 
     #[tokio::test]
     async fn test_execute_python_timeout() {
-        // Skip if python3 is not available in the test environment.
+        // Skip if Python is not available in the test environment.
+        let python = python_program();
         let python_check =
-            crate::tools::process_runner::run(&ProcessRequest::argv(&["python3", "--version"]))
-                .await;
+            crate::tools::process_runner::run(&ProcessRequest::argv(&[python, "--version"])).await;
         if python_check.map(|o| !o.success()).unwrap_or(true) {
             return;
         }

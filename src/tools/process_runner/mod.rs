@@ -558,6 +558,10 @@ fn build_command(req: &ProcessRequest) -> Result<Command, ProcessError> {
     }
     if req.env_clear {
         cmd.env_clear();
+        #[cfg(target_os = "windows")]
+        for (key, value) in windows_essential_env() {
+            cmd.env(key, value);
+        }
     }
     for (key, value) in &req.env {
         cmd.env(key, value);
@@ -590,6 +594,29 @@ fn build_command(req: &ProcessRequest) -> Result<Command, ProcessError> {
         }
     }
     Ok(cmd)
+}
+
+/// Environment variables a Windows child still needs after `env_clear`: the
+/// system shell and PowerShell resolve their own installation and DLLs from
+/// these. Secrets are not in this list.
+#[cfg(target_os = "windows")]
+pub(crate) fn windows_essential_env() -> Vec<(String, String)> {
+    [
+        "SystemRoot",
+        "SystemDrive",
+        "windir",
+        "ComSpec",
+        "PATHEXT",
+        "PATH",
+        "PSModulePath",
+    ]
+    .iter()
+    .filter_map(|key| {
+        std::env::var(key)
+            .ok()
+            .map(|value| ((*key).to_string(), value))
+    })
+    .collect()
 }
 
 fn spawn_err(req: &ProcessRequest, source: std::io::Error) -> ProcessError {
