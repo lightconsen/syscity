@@ -20,13 +20,19 @@ use std::path::PathBuf;
 
 use syscity::mcp::{McpServerConfig, McpTransport};
 
-/// Skip early when python3 is unavailable (same stance as `tests/mcp_e2e.rs`).
-async fn require_python3() -> bool {
-    tokio::process::Command::new("python3")
-        .arg("--version")
-        .output()
-        .await
-        .is_ok()
+/// Find a Python executable on PATH (`python3` on Unix, `python` on Windows).
+async fn python_command() -> Option<&'static str> {
+    for candidate in ["python3", "python"] {
+        if tokio::process::Command::new(candidate)
+            .arg("--version")
+            .output()
+            .await
+            .is_ok_and(|out| out.status.success())
+        {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
 /// MockProvider that requests the MCP tool first, then answers finally.
@@ -56,10 +62,10 @@ fn mcp_mock(tool: &str, arguments: serde_json::Value) -> MockProvider {
 #[tokio::test]
 #[serial]
 async fn chat_invokes_a_registered_mcp_tool_and_replies() {
-    if !require_python3().await {
-        eprintln!("Skipping MCP chat journey: python3 not available");
+    let Some(python) = python_command().await else {
+        eprintln!("Skipping MCP chat journey: no Python executable on PATH");
         return;
-    }
+    };
 
     let port = free_port();
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -72,7 +78,7 @@ async fn chat_invokes_a_registered_mcp_tool_and_replies() {
         "mock".to_string(),
         McpServerConfig {
             transport: McpTransport::Stdio,
-            command: Some("python3".to_string()),
+            command: Some(python.to_string()),
             args: vec![fixture.to_string_lossy().to_string()],
             timeout_secs: 10,
             ..Default::default()

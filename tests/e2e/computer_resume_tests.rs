@@ -112,7 +112,7 @@ fn run_config(port: u16, db_path: &Path) -> GatewayConfig {
     let mut config = test_config(port, false);
     // One database for both gateways: the conversation that asked for the run
     // is the conversation the restart must notify.
-    config.storage.database_url = Some(format!("sqlite:{}", db_path.display()));
+    config.storage.database_url = Some(test_sqlite_url(&db_path));
     config.model_provider = "mock".to_string();
     config.model = "mock-model".to_string();
     config.computer.enabled = true;

@@ -641,9 +641,11 @@ cargo test -p syscity-computer --all-features --test windows_fixture_live -- --i
 It launches `tests/fixtures/windows_fixture.ps1`, then exercises native capture
 + `screenshot_fresh`, out-of-process UIA tree read/Press, protected password
 refusal, real `SendInput` click/type/drag, and killing/restarting
-`syscity-uia-worker.exe` before issuing a fresh UIA Press. Hosted-runner limits
-(single display/DPI, no secure desktop or lock screen, no release signing
-secrets) keep the multi-display/DPI/UIPI matrix below manual.
+`syscity-uia-worker.exe` before issuing a fresh UIA Press. The full
+scenario-to-test map is in
+[computer-use-test-matrix.md](computer-use-test-matrix.md). Hosted-runner
+limits (single display/DPI, no secure desktop or lock screen, no release
+signing secrets) keep the multi-display/DPI/UIPI matrix below manual.
 
 A full manual qualification on a disposable Windows 10/11 VM (never a
 developer's primary desktop) should still cover:

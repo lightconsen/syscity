@@ -93,6 +93,7 @@ def main():
     password.set_visibility(False)
     password.set_text("secret")
     password.get_accessible().set_name("Password Field")
+    password.connect("changed", lambda _widget: log("password_changed"))
     box.pack_start(password, False, False, 0)
 
     drag = Gtk.EventBox()

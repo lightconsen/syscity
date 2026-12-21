@@ -672,3 +672,56 @@ async fn local_adapter_does_not_require_isolation_approval() {
         "local adapter must not be refused by the isolated-target gate"
     );
 }
+
+/// Two sessions sharing one `DesktopAuthority` cannot interleave input: while
+/// the first is inside a mutating dispatch, the second is refused with
+/// `desktop_busy` before its adapter is called.
+#[tokio::test]
+async fn a_second_session_is_refused_while_the_desktop_authority_is_held() {
+    let authority = crate::authority::DesktopAuthority::new();
+
+    let mut first_adapter = Arc::try_unwrap(SafetyAdapter::new()).expect("unique");
+    first_adapter.execute_behavior = ExecuteBehavior::HangThenOk;
+    let first_adapter = Arc::new(first_adapter);
+    let first = fast_session(first_adapter.clone()).with_desktop_authority(authority.clone());
+
+    let second_adapter = SafetyAdapter::new();
+    let second = fast_session(second_adapter.clone()).with_desktop_authority(authority.clone());
+
+    let first_task = tokio::spawn(async move { first.execute(coordinate_click()).await });
+    first_adapter.started.notified().await;
+    assert_eq!(first_adapter.executes(), 1);
+    assert!(
+        authority.current_owner().is_some(),
+        "the first mutating dispatch must own the desktop"
+    );
+
+    let refused = second
+        .execute_with_budget(coordinate_click(), Some(StepBudget::new(Duration::from_millis(80))))
+        .await
+        .expect("a busy desktop is a refusal outcome");
+    let evidence = refused.evidence.expect("evidence");
+    assert_eq!(evidence.effect, ActionEffect::Refused);
+    assert_eq!(evidence.delivery, crate::DeliveryDisposition::NotDelivered);
+    assert_eq!(evidence.dispatched, Some(false));
+    let refusal = evidence.preflight_refusal.expect("authority refusal");
+    assert!(
+        matches!(
+            refusal.code.as_str(),
+            "desktop_busy" | "stale_observation" | "held_input_pending"
+        ),
+        "the second session must be refused by shared authority state: {refusal:?}"
+    );
+    assert_eq!(
+        second_adapter.executes(),
+        0,
+        "the second session must not reach native dispatch"
+    );
+
+    first_task.abort();
+    let _ = first_task.await;
+    assert!(
+        authority.current_owner().is_none(),
+        "aborting the dispatch releases the authority lease"
+    );
+}

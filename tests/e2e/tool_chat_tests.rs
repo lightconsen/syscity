@@ -230,13 +230,23 @@ async fn tool_file_edit_invoked_via_chat() {
     // The write guard requires read-before-edit: arrange a target file and
     // drive the read → edit flow (file_edit without a prior file_read is
     // rejected by design).
-    std::fs::write("/tmp/syscity-e2e-edit.txt", "old text").expect("seed edit target");
+    let dir = tempfile::tempdir().expect("edit fixture dir");
+    let target = dir.path().join("syscity-e2e-edit.txt");
+    std::fs::write(&target, "old text").expect("seed edit target");
+    let target_text = target.to_string_lossy().to_string();
     let port = free_port();
 
     /// Mock: read the target first, then edit it — the flow the write guard
     /// enforces.
-    fn read_then_edit_mock() -> MockProvider {
-        MockProvider::new().with_callback(|messages| {
+    fn read_then_edit_mock(target: String) -> MockProvider {
+        let read_args = serde_json::json!({ "path": &target }).to_string();
+        let edit_args = serde_json::json!({
+            "path": &target,
+            "old_string": "old text",
+            "new_string": "new text"
+        })
+        .to_string();
+        MockProvider::new().with_callback(move |messages| {
             if messages.len() == 1 && messages[0].content.contains("NOCACHE") {
                 return ProviderMessage::assistant("NOCACHE");
             }
@@ -248,7 +258,7 @@ async fn tool_file_edit_invoked_via_chat() {
                         call_type: "function".to_string(),
                         function: FunctionCall {
                             name: "file_read".to_string(),
-                            arguments: r#"{"path":"/tmp/syscity-e2e-edit.txt"}"#.to_string(),
+                            arguments: read_args.clone(),
                         },
                         index: None,
                         result: None,
@@ -259,8 +269,7 @@ async fn tool_file_edit_invoked_via_chat() {
                     call_type: "function".to_string(),
                     function: FunctionCall {
                         name: "file_edit".to_string(),
-                        arguments: r#"{"path":"/tmp/syscity-e2e-edit.txt","old_string":"old text","new_string":"new text"}"#
-                            .to_string(),
+                        arguments: edit_args.clone(),
                     },
                     index: None,
                     result: None,
@@ -273,7 +282,7 @@ async fn tool_file_edit_invoked_via_chat() {
     if pick_test_provider().is_some() {
         start_test_gateway(port, true).await;
     } else {
-        start_test_gateway_with_mock(port, read_then_edit_mock()).await;
+        start_test_gateway_with_mock(port, read_then_edit_mock(target_text.clone())).await;
     }
     let mut client = FrontendSimulator::connect(port).await;
 
@@ -283,8 +292,11 @@ async fn tool_file_edit_invoked_via_chat() {
     client
         .send_chat(
             &sid,
-            "First read /tmp/syscity-e2e-edit.txt with file_read, then use file_edit to replace \
-             'old text' with 'new text'.",
+            &format!(
+                "First read {} with file_read, then use file_edit to replace 'old text' with \
+                 'new text'.",
+                target.display()
+            ),
         )
         .await;
 
@@ -329,9 +341,8 @@ async fn tool_file_edit_invoked_via_chat() {
         "expected file_read followed by file_edit, got: {:?}",
         tools_called
     );
-    let content = std::fs::read_to_string("/tmp/syscity-e2e-edit.txt").unwrap();
+    let content = std::fs::read_to_string(&target).unwrap();
     assert_eq!(content, "new text");
-    let _ = std::fs::remove_file("/tmp/syscity-e2e-edit.txt");
 }
 
 #[tokio::test]

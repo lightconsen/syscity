@@ -31,9 +31,11 @@ could not start at all (bad path, missing upstream) exits 1.
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
 import json
 import logging
 import os
+import subprocess
 import sys
 import traceback
 
@@ -147,6 +149,60 @@ def select_examples(meta, test_config_base_dir, domain, ids):
     return selected
 
 
+
+def _source_commit():
+    """Commit under test, without ever reading credentials or provider keys."""
+    injected = os.environ.get("SYSCITY_COMMIT", "").strip()
+    if injected:
+        return injected
+    repo = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    try:
+        commit = subprocess.check_output(
+            ["git", "-C", repo, "rev-parse", "HEAD"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+        ).strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return commit or None
+
+
+def build_report(
+    args,
+    result_paths,
+    scores,
+    infra_errors,
+    task_count,
+    started_at,
+    finished_at,
+    source_commit,
+):
+    """The benchmark report: official scores plus reproducible run metadata."""
+    from sycity_agent import summarize
+
+    report = summarize(result_paths, scores, infra_errors)
+    report.update(
+        {
+            "split": args.split if not args.meta else args.meta,
+            "domain": args.domain,
+            "syscity": args.syscity,
+            "mode": args.mode,
+            "provider": args.provider,
+            "model": args.model,
+            "max_steps": args.max_steps,
+            "vm_provider": args.provider_name,
+            "tasks_requested": task_count,
+            "started_at": started_at.isoformat().replace("+00:00", "Z"),
+            "finished_at": finished_at.isoformat().replace("+00:00", "Z"),
+            "duration_seconds": round(
+                max(0.0, (finished_at - started_at).total_seconds()), 3
+            ),
+            "source_commit": source_commit,
+        }
+    )
+    return report
+
+
 def main(argv=None):
     args = parse_args(argv)
     logging.basicConfig(
@@ -176,6 +232,7 @@ def main(argv=None):
     logger.info("%d example(s) from %s", len(examples), meta_path)
 
     os.makedirs(args.result_dir, exist_ok=True)
+    started_at = datetime.now(timezone.utc)
 
     agent_class = SyscityStepAgent if args.mode == "step" else SyscityAgent
     agent = agent_class(
@@ -275,14 +332,16 @@ def main(argv=None):
         except Exception:  # noqa: BLE001 - a failed close must not hide the scores
             logger.warning("closing the environment failed:\n%s", traceback.format_exc())
 
-    report = summarize(result_paths, scores, infra_errors)
-    report["split"] = args.split if not args.meta else args.meta
-    report["domain"] = args.domain
-    report["syscity"] = args.syscity
-    report["mode"] = args.mode
-    report["provider"] = args.provider
-    report["model"] = args.model
-    report["max_steps"] = args.max_steps
+    report = build_report(
+        args,
+        result_paths,
+        scores,
+        infra_errors,
+        len(examples),
+        started_at,
+        datetime.now(timezone.utc),
+        _source_commit(),
+    )
 
     summary_dir = os.path.join(args.result_dir, "summary")
     os.makedirs(summary_dir, exist_ok=True)

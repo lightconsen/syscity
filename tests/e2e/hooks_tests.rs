@@ -44,8 +44,8 @@ fn shell_cmd_mock(command: &str) -> MockProvider {
             id: "call_hook_shell_1".to_string(),
             call_type: "function".to_string(),
             function: FunctionCall {
-                name: "shell".to_string(),
-                arguments: serde_json::json!({ "command": command }).to_string(),
+                name: shell_tool_name().to_string(),
+                arguments: shell_tool_arguments(&command).to_string(),
             },
             index: None,
             result: None,
@@ -108,12 +108,14 @@ async fn pre_tool_use_deny_blocks_shell_and_skips_body() {
             "PreToolUse": [
                 { "matcher": "*", "hooks": [ {
                     "type": "command",
-                    "command": "printf '{\"permission\":\"deny\",\"reason\":\"blocked-by-hook\"}'"
+                    "command": shell_print_command(
+                        r#"{"permission":"deny","reason":"blocked-by-hook"}"#
+                    )
                 } ] }
             ]
         }),
     );
-    let mock = shell_cmd_mock(&format!("echo denied-ran > '{}'", sentinel.display()));
+    let mock = shell_cmd_mock(&shell_write_command(&sentinel, "denied-ran"));
     start_hooked_gateway(port, hooks, mock.clone()).await;
 
     let mut client = FrontendSimulator::connect(port).await;
@@ -157,14 +159,16 @@ async fn post_tool_use_block_withholds_result_from_model() {
         port,
         json!({
             "PostToolUse": [
-                { "matcher": "shell", "hooks": [ {
+                { "matcher": shell_tool_name(), "hooks": [ {
                     "type": "command",
-                    "command": "printf '{\"decision\":\"block\",\"reason\":\"withheld\"}'"
+                    "command": shell_print_command(
+                        r#"{"decision":"block","reason":"withheld"}"#
+                    )
                 } ] }
             ]
         }),
     );
-    let mock = shell_cmd_mock(&format!("echo {}", marker));
+    let mock = shell_cmd_mock(&shell_print_command(marker));
     start_hooked_gateway(port, hooks, mock.clone()).await;
 
     let mut client = FrontendSimulator::connect(port).await;
@@ -210,7 +214,9 @@ async fn user_prompt_submit_block_rejects_message() {
             "UserPromptSubmit": [
                 { "hooks": [ {
                     "type": "command",
-                    "command": "printf '{\"decision\":\"block\",\"reason\":\"prompt-blocked\"}'"
+                    "command": shell_print_command(
+                        r#"{"decision":"block","reason":"prompt-blocked"}"#
+                    )
                 } ] }
             ]
         }),
@@ -264,7 +270,7 @@ async fn stop_hook_fires_after_turn_ends() {
             "Stop": [
                 { "hooks": [ {
                     "type": "command",
-                    "command": format!("printf 'stopped' >> '{}'", log.display())
+                    "command": shell_append_command(&log, "stopped")
                 } ] }
             ]
         }),
@@ -312,7 +318,7 @@ async fn broken_pre_hook_fails_open() {
             ]
         }),
     );
-    let mock = shell_cmd_mock(&format!("echo open-ran > '{}'", sentinel.display()));
+    let mock = shell_cmd_mock(&shell_write_command(&sentinel, "open-ran"));
     start_hooked_gateway(port, hooks, mock.clone()).await;
 
     let mut client = FrontendSimulator::connect(port).await;
@@ -347,12 +353,14 @@ async fn pre_tool_use_ask_suspends_until_approved() {
             "PreToolUse": [
                 { "matcher": "*", "hooks": [ {
                     "type": "command",
-                    "command": "printf '{\"permission\":\"ask\",\"reason\":\"hook-asks\"}'"
+                    "command": shell_print_command(
+                        r#"{"permission":"ask","reason":"hook-asks"}"#
+                    )
                 } ] }
             ]
         }),
     );
-    let mock = shell_cmd_mock(&format!("echo asked-ran > '{}'", sentinel.display()));
+    let mock = shell_cmd_mock(&shell_write_command(&sentinel, "asked-ran"));
     start_hooked_gateway_opts(port, hooks, mock.clone(), false).await;
 
     let mut client = FrontendSimulator::connect(port).await;

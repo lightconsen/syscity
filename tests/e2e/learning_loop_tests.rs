@@ -258,7 +258,7 @@ fn loop_config(port: u16) -> (GatewayConfig, tempfile::TempDir, String) {
     config.eval.optimizer.guardrails.enabled = true;
 
     let db_path = std::env::temp_dir().join(format!("syscity_e2e_ws_test_{port}.db"));
-    let db_url = format!("sqlite:{}", db_path.display());
+    let db_url = test_sqlite_url(&db_path);
     (config, vision_dir, db_url)
 }
 
@@ -397,7 +397,7 @@ async fn a_failed_run_becomes_a_regression_case_and_a_regression_reverts_the_cha
             vec![GoalCondition::Pattern {
                 // The harness materialises the trial directory for us; the
                 // condition checks the effect the model was asked to produce.
-                command: "cat ${trial_dir}/response.txt".to_string(),
+                command: shell_read_command("${trial_dir}/response.txt"),
                 must_contain: "EXPORTED".to_string(),
             }],
             "the report is exported",

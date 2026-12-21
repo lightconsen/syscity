@@ -94,7 +94,7 @@ async fn start_gateway_with_mock_on_db(
     // Point at the caller's db file (test_config's default per-port file is
     // removed by it; we deliberately do NOT remove ours here so gateway B can
     // reuse it).
-    config.storage.database_url = Some(format!("sqlite:{}", db_path.display()));
+    config.storage.database_url = Some(test_sqlite_url(&db_path));
     config.model_provider = "mock".to_string();
     config.model = "mock-model".to_string();
 
@@ -176,7 +176,7 @@ async fn test_compaction_overflow_retry_persists_and_rehydrates() {
     );
 
     // 2) A durable record must exist in sqlite with a non-empty summary.
-    let pool = SqlitePool::connect(&format!("sqlite:{}", db_path.display()))
+    let pool = SqlitePool::connect(&test_sqlite_url(&db_path))
         .await
         .expect("open test db");
     let (boundary_role, boundary_content, summary): (String, String, String) = sqlx::query_as(
