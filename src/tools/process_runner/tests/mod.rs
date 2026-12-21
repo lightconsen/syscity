@@ -36,7 +36,8 @@ fn argv(parts: &[&str]) -> ProcessRequest {
 /// shell tool, so they only need a portable one-line command.
 fn shell_request(command: &str) -> ProcessRequest {
     let parts = if cfg!(windows) {
-        vec!["cmd".to_string(), "/C".to_string(), command.to_string()]
+        let shell = std::env::var("ComSpec").unwrap_or_else(|_| "cmd.exe".to_string());
+        vec![shell, "/C".to_string(), command.to_string()]
     } else {
         vec!["/bin/sh".to_string(), "-c".to_string(), command.to_string()]
     };

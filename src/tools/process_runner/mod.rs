@@ -558,10 +558,6 @@ fn build_command(req: &ProcessRequest) -> Result<Command, ProcessError> {
     }
     if req.env_clear {
         cmd.env_clear();
-        #[cfg(target_os = "windows")]
-        for (key, value) in windows_essential_env() {
-            cmd.env(key, value);
-        }
     }
     for (key, value) in &req.env {
         cmd.env(key, value);
