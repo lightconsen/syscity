@@ -103,11 +103,13 @@ use windows_sys::Win32::Security::Isolation::{
     CreateAppContainerProfile, DeriveAppContainerSidFromAppContainerName,
 };
 use windows_sys::Win32::Security::{
-    AddMandatoryAce, CopySid, GetLengthSid, InitializeAcl, ACL, ACL_REVISION,
-    CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, LABEL_SECURITY_INFORMATION, NO_INHERITANCE,
-    OBJECT_INHERIT_ACE, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
-    SECURITY_ATTRIBUTES, SECURITY_CAPABILITIES, SID_AND_ATTRIBUTES,
-    SUB_CONTAINERS_AND_OBJECTS_INHERIT, TOKEN_MANDATORY_POLICY_NO_WRITE_UP,
+    AclSizeInformation, AddAccessDeniedAceEx, AddAce, AddMandatoryAce, CopySid, EqualSid, GetAce,
+    GetAclInformation, GetLengthSid, InitializeAcl, ACE_HEADER, ACL, ACL_REVISION,
+    ACL_SIZE_INFORMATION, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION,
+    LABEL_SECURITY_INFORMATION, NO_INHERITANCE, OBJECT_INHERIT_ACE,
+    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
+    SECURITY_CAPABILITIES, SID_AND_ATTRIBUTES, SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+    TOKEN_MANDATORY_POLICY_NO_WRITE_UP,
 };
 #[cfg(test)]
 use windows_sys::Win32::Security::{GetAce, ACE_HEADER};
@@ -530,25 +532,7 @@ pub(crate) fn deny_write_acl(
     sid: &AppContainerSid,
     is_dir: bool,
 ) -> Result<(), WinFenceError> {
-    let revoke = EXPLICIT_ACCESS_W {
-        grfAccessPermissions: 0,
-        grfAccessMode: REVOKE_ACCESS,
-        grfInheritance: NO_INHERITANCE,
-        Trustee: sid_trustee(sid),
-    };
-    let deny = EXPLICIT_ACCESS_W {
-        grfAccessPermissions: PROTECTED_DENY_RIGHTS,
-        grfAccessMode: DENY_ACCESS,
-        grfInheritance: if is_dir {
-            SUB_CONTAINERS_AND_OBJECTS_INHERIT
-        } else {
-            NO_INHERITANCE
-        },
-        Trustee: sid_trustee(sid),
-    };
-    // Protect the deny from being displaced by a re-propagated inherited
-    // allow ACE from the workspace root.
-    apply_acl_entries(path, &[revoke, deny], false, true)?;
+    replace_dacl_with_deny(path, sid, is_dir)?;
     // Inheritable ACEs added to an existing directory are not retroactively
     // pushed into already-present descendants by SetNamedSecurityInfoW. Walk
     // the protected subtree once so existing files (.git/config, hooks, ...)
@@ -566,6 +550,107 @@ pub(crate) fn deny_write_acl(
                 continue;
             }
             deny_write_acl(&child, sid, meta.is_dir())?;
+        }
+    }
+    Ok(())
+}
+
+/// Rebuild `path`'s DACL with an explicit deny ACE for `sid` at the front,
+/// preserving every other existing ACE, and mark the DACL protected so a
+/// parent's inheritable allow cannot be re-applied ahead of the deny.
+fn replace_dacl_with_deny(
+    path: &Path,
+    sid: &AppContainerSid,
+    is_dir: bool,
+) -> Result<(), WinFenceError> {
+    let wide = to_wide_nul(&path.to_string_lossy());
+    unsafe {
+        let mut pp_dacl: *mut ACL = null_mut();
+        let mut pp_sd: PSECURITY_DESCRIPTOR = null_mut();
+        let status = GetNamedSecurityInfoW(
+            wide.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            null_mut(),
+            null_mut(),
+            &mut pp_dacl,
+            null_mut(),
+            &mut pp_sd,
+        );
+        if status != ERROR_SUCCESS {
+            return Err(WinFenceError::acl(path, format!("GetNamedSecurityInfoW: {status}")));
+        }
+        let old_acl: *const ACL = if pp_dacl.is_null() { null() } else { pp_dacl };
+        let old_size = if old_acl.is_null() {
+            0
+        } else {
+            (*old_acl).AclSize as usize
+        };
+        let sid_len = GetLengthSid(sid.as_ptr()) as usize;
+        let needed = old_size + 16 + sid_len + 16;
+        let mut words = vec![0u32; needed.div_ceil(4)];
+        let new_acl = words.as_mut_ptr() as *mut ACL;
+        let new_size = (words.len() * 4) as u32;
+        if InitializeAcl(new_acl, new_size, ACL_REVISION) == 0 {
+            let err = GetLastError();
+            LocalFree(pp_sd as HLOCAL);
+            return Err(WinFenceError::acl(path, format!("InitializeAcl: {err}")));
+        }
+        let flags = if is_dir {
+            CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE
+        } else {
+            0
+        };
+        if AddAccessDeniedAceEx(new_acl, ACL_REVISION, flags, PROTECTED_DENY_RIGHTS, sid.as_ptr())
+            == 0
+        {
+            let err = GetLastError();
+            LocalFree(pp_sd as HLOCAL);
+            return Err(WinFenceError::acl(path, format!("AddAccessDeniedAceEx: {err}")));
+        }
+        if !old_acl.is_null() {
+            let mut info: ACL_SIZE_INFORMATION = std::mem::zeroed();
+            if GetAclInformation(
+                old_acl,
+                &mut info as *mut ACL_SIZE_INFORMATION as *mut c_void,
+                size_of::<ACL_SIZE_INFORMATION>() as u32,
+                AclSizeInformation,
+            ) == 0
+            {
+                let err = GetLastError();
+                LocalFree(pp_sd as HLOCAL);
+                return Err(WinFenceError::acl(path, format!("GetAclInformation: {err}")));
+            }
+            for index in 0..info.AceCount {
+                let mut ace: *mut c_void = null_mut();
+                if GetAce(old_acl, index, &mut ace) == 0 {
+                    continue;
+                }
+                let header = &*(ace as *const ACE_HEADER);
+                // Skip simple allow/deny ACEs for our AppContainer SID.
+                let skip = if header.AceType == 0 || header.AceType == 1 {
+                    let ace_sid = (ace as *const u8).add(8) as PSID;
+                    EqualSid(ace_sid, sid.as_ptr()) != 0
+                } else {
+                    false
+                };
+                if !skip {
+                    let _ = AddAce(new_acl, ACL_REVISION, u32::MAX, ace, header.AceSize as u32);
+                }
+            }
+        }
+        let status = SetNamedSecurityInfoW(
+            wide.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            null_mut(),
+            null_mut(),
+            new_acl,
+            null_mut(),
+        );
+        LocalFree(pp_sd as HLOCAL);
+        if status != ERROR_SUCCESS {
+            return Err(WinFenceError::acl(path, format!("SetNamedSecurityInfoW: {status}")));
         }
     }
     Ok(())
