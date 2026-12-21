@@ -16,7 +16,7 @@
     "@assistant-ui/react-markdown": "0.14.27",
     "@tanstack/react-virtual": "^3.14.32",
     "@tauri-apps/api": "^2.13.0",
-    "i18next": "^27.2.11",
+    "i18next": "^27.2.15",
     "lucide-react": "^1.87.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
