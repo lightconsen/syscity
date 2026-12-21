@@ -830,6 +830,24 @@ fn build_env_block(req: &ProcessRequest) -> Vec<u16> {
 /// whitespace or quotes are wrapped in double quotes, inner quotes are escaped
 /// as `\"`, and trailing backslashes are doubled before a closing quote.
 fn quote_argv(argv: &[String]) -> String {
+    // cmd.exe parses the raw text after /C or /K itself; MSVC-style escaping
+    // of embedded quotes (`\"`) breaks redirections like `echo x > "path"`.
+    // Pass the command tail verbatim after quoting the program and /C.
+    if argv.len() >= 3 {
+        let program = argv[0].rsplit(['\\', '/']).next().unwrap_or(&argv[0]);
+        if program.eq_ignore_ascii_case("cmd") || program.eq_ignore_ascii_case("cmd.exe") {
+            if matches!(argv[1].as_str(), "/C" | "/c" | "/K" | "/k") {
+                let mut out = quote_arg(&argv[0]);
+                out.push(' ');
+                out.push_str(&argv[1]);
+                for arg in &argv[2..] {
+                    out.push(' ');
+                    out.push_str(arg);
+                }
+                return out;
+            }
+        }
+    }
     let mut out = String::new();
     for (i, arg) in argv.iter().enumerate() {
         if i > 0 {

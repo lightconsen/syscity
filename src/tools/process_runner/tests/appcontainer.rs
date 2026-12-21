@@ -182,7 +182,7 @@ mod appcontainer {
             argv: vec![
                 "cmd".to_string(),
                 "/C".to_string(),
-                "echo partial-out & timeout /t 5".to_string(),
+                "echo partial-out & choice /T 5 /D Y >NUL".to_string(),
             ],
             fence: Some(fence(ws.to_str().unwrap(), &[])),
             timeout: Some(Duration::from_secs(3)),
