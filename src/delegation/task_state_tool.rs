@@ -431,21 +431,21 @@ mod tests {
             .unwrap();
         assert!(status.success);
         // The agent can discover its file sandbox from the status output.
-        assert!(status.output.contains("delegations/root-1/tasks/run-1"));
+        let tree = std::path::Path::new("delegations").join("root-1");
+        let workspace = tree.join("tasks").join("run-1");
+        let shared = tree.join("shared");
+        assert!(
+            status
+                .output
+                .contains(&workspace.to_string_lossy().to_string()),
+            "workspace path missing from status: {}",
+            status.output
+        );
         let data = status.data.as_ref().unwrap();
-        assert!(data["workspace"]
-            .as_str()
-            .unwrap()
-            .ends_with("delegations/root-1/tasks/run-1"));
-        assert!(data["tree_workspace"]
-            .as_str()
-            .unwrap()
-            .ends_with("delegations/root-1"));
+        assert!(std::path::Path::new(data["workspace"].as_str().unwrap()).ends_with(&workspace));
+        assert!(std::path::Path::new(data["tree_workspace"].as_str().unwrap()).ends_with(&tree));
         // The tree-wide shared dir is where agents write files for siblings.
-        assert!(data["shared_workspace"]
-            .as_str()
-            .unwrap()
-            .ends_with("delegations/root-1/shared"));
+        assert!(std::path::Path::new(data["shared_workspace"].as_str().unwrap()).ends_with(&shared));
     }
 
     #[tokio::test]

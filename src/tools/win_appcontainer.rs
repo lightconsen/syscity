@@ -90,8 +90,9 @@ use async_trait::async_trait;
 use tokio::io::{AsyncRead, AsyncWrite};
 use windows_sys::core::{PCWSTR, PWSTR};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, LocalFree, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, GENERIC_READ,
-    GENERIC_WRITE, HANDLE, HLOCAL, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+    CloseHandle, GetLastError, LocalFree, SetHandleInformation, ERROR_INSUFFICIENT_BUFFER,
+    ERROR_SUCCESS, GENERIC_READ, GENERIC_WRITE, HANDLE, HANDLE_FLAG_INHERIT, HLOCAL,
+    INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSidToSidW, GetNamedSecurityInfoW, SetEntriesInAclW, SetNamedSecurityInfoW,
@@ -790,7 +791,7 @@ fn to_wide_nul(s: &str) -> Vec<u16> {
 /// otherwise the current process environment with `req.env` overlaid.
 fn build_env_block(req: &ProcessRequest) -> Vec<u16> {
     let mut vars: Vec<(String, String)> = if req.env_clear {
-        Vec::new()
+        crate::tools::process_runner::windows_essential_env()
     } else {
         std::env::vars().collect()
     };
@@ -829,6 +830,8 @@ fn quote_argv(argv: &[String]) -> String {
 
 fn quote_arg(arg: &str) -> String {
     if !arg.is_empty()
+        && !arg.ends_with('\\')
+        && !arg.contains("\\\\")
         && !arg
             .chars()
             .any(|c| matches!(c, ' ' | '\t' | '\n' | '\r' | '"'))
@@ -909,6 +912,15 @@ pub(crate) fn launch_fenced(
     let job = Job::new()?;
 
     unsafe {
+        // `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` requires every listed handle to
+        // carry HANDLE_FLAG_INHERIT; the pipes are created non-inheritable so
+        // only this explicit child set can cross the boundary.
+        for handle in dedup_handles(&pipes.child_handles()) {
+            if SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) == 0 {
+                return Err(last_error("SetHandleInformation"));
+            }
+        }
+
         // --- proc-thread attribute list (two-phase init) ---
         // Two attributes: the AppContainer security capabilities and the
         // explicit inheritable-handle whitelist.

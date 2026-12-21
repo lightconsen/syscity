@@ -1068,9 +1068,9 @@ mod tests {
         assert!(path_for(FileType::Config)
             .to_string_lossy()
             .contains("config.toml"));
-        assert!(path_for(FileType::MemoryDb)
-            .to_string_lossy()
-            .contains("data/syscity.db"));
+        assert!(
+            path_for(FileType::MemoryDb).ends_with(std::path::Path::new("data").join("syscity.db"))
+        );
         assert!(path_for(FileType::Log)
             .to_string_lossy()
             .contains("daemon.log"));
@@ -1110,7 +1110,7 @@ mod tests {
     #[test]
     fn test_default_memory_db() {
         let db = default_memory_db();
-        assert!(db.to_string_lossy().contains("data/syscity.db"));
+        assert!(db.ends_with(std::path::Path::new("data").join("syscity.db")));
     }
 
     #[test]
