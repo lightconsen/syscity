@@ -35,7 +35,7 @@
     "autoprefixer": "^10.7.1",
     "postcss": "^8.5.34",
     "tailwindcss": "^4.3.5",
-    "typescript": "^7.0.2",
+    "typescript": "^7.1.2",
     "vite": "^6.4.6",
     "vite-plugin-pwa": "^2.0.0"
   },
