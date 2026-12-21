@@ -45,7 +45,7 @@ flags); a silent skip is not evidence.
 | Isolated targets / approval | Isolated effectful work requires approval provenance; refusals do not advance epoch | `session::tests::safety::isolated_effectful_action_without_approval_is_refused_before_preflight`, `isolated_preflight_refusal_blocks_dispatch_without_advancing_epoch`, `local_adapter_does_not_require_isolation_approval`, `remote_ssh_contract::ssh_adapter_builds_commands_handles_stdin_failures_and_timeouts` | fake `ssh` executable verifies destination/port/display argv, clipboard stdin, nonzero exit and connect timeout | real SSH/OSWorld/headless target end to end (manual) |
 | Shared desktop authority / concurrency | Two owners cannot interleave input; refusal before dispatch | `authority::tests::two_mutating_owners_do_not_overlap`, `held_input_blocks_until_the_originating_owner_confirms_cleanup`, `session::tests::safety::a_second_session_is_refused_while_the_desktop_authority_is_held` | `isolation_tests` (principal isolation, not desktop authority) | two real agents driving one host concurrently (manual) |
 | Worker / generation restart | Restarted worker invalidates old references; fresh look needed | `platform_windows::uia` generation tests, `platform_linux::atspi` readiness/generation tests, `session::tests::native_preflight::observation_binding_is_recorded_and_epoch_advances_only_on_change` | Windows fixture test kills `syscity-uia-worker.exe` then reads/presses again; Linux fixture covers AT-SPI worker handshake | crash of a real accessibility daemon |
-| OSWorld official score + infra separation | Only official evaluator scores; infra failures excluded | `bench/osworld/test_sycity_agent.py` (replay/step joins, `summarize`, report metadata) | `bench/osworld/run.py` on a real OSWorld checkout (manual/self-hosted) | benchmark result itself |
+| OSWorld official score + infra separation | Only official evaluator scores; infra failures excluded | `bench/osworld/test_sycity_agent.py` (replay/step joins, `summarize`, report metadata, `run.main` fake-upstream orchestration and cleanup) | `bench/osworld/run.py` on a real OSWorld checkout (manual/self-hosted) | benchmark result itself |
 
 ## CI execution matrix
 
@@ -116,7 +116,8 @@ CI runs these with `SYSCITY_REQUIRE_LIVE_X11=1` and
   - WinForms fixture state is the oracle for capture/fresh capture, UIA Press,
     Toggle and SetValue, protected SetValue refusal (no `password_changed`),
     SendInput click/type/drag, native clipboard roundtrip, move/resize/geometry,
-    minimize/maximize/activate state, and worker kill/restart with a fresh Press.
+    minimize/maximize/activate state, secondary-window activate/close, and
+    worker kill/restart with a fresh Press.
 - `platform_windows::runtime::live_windows_desktop_qualification_probe` runs in
   the Windows Live Qualification job with `SYSCITY_REQUIRE_LIVE_WINDOWS=1`.
 

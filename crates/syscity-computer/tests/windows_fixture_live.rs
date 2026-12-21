@@ -97,6 +97,44 @@ fn parse_geometry(message: &str) -> (i32, i32, u32, u32) {
     (x, y, width, height)
 }
 
+async fn wait_window_title(
+    adapter: &WindowsComputerAdapter,
+    title_fragment: &str,
+    expected_present: bool,
+) {
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        let result = adapter
+            .execute(DesktopAction::ListWindows)
+            .await
+            .expect("native ListWindows for fixture title");
+        assert!(result.success, "ListWindows failed: {result:?}");
+        let titles: Vec<String> = result
+            .data
+            .as_ref()
+            .and_then(|data| data.get("windows"))
+            .and_then(|windows| windows.as_array())
+            .map(|windows| {
+                windows
+                    .iter()
+                    .filter_map(|window| window["title"].as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let present = titles.iter().any(|title| title.contains(title_fragment));
+        if present == expected_present {
+            return;
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "window {title_fragment:?} present={present}, expected {expected_present}; \
+                 titles={titles:?}"
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 async fn wait_window_flags(
     adapter: &WindowsComputerAdapter,
     expected_minimized: Option<bool>,
@@ -441,6 +479,29 @@ async fn live_windows_fixture_actions_uia_and_worker_restart() {
     let flags = wait_window_flags(&adapter, None, Some(false)).await;
     assert!(!flags.1, "window did not restore from maximized: {flags:?}");
     println!("[LIVE WIN] native minimize/maximize/activate ok");
+
+    wait_state(&state_path, "secondary_shown", Duration::from_secs(4));
+    wait_window_title(&adapter, "Syscity Win Fixture Secondary", true).await;
+    let activated_secondary = adapter
+        .execute(DesktopAction::ActivateWindow {
+            title_pattern: "Syscity Win Fixture Secondary".to_string(),
+        })
+        .await
+        .expect("native ActivateWindow secondary");
+    assert!(
+        activated_secondary.success,
+        "ActivateWindow secondary failed: {activated_secondary:?}"
+    );
+    let closed_secondary = adapter
+        .execute(DesktopAction::CloseWindow {
+            title_pattern: "Syscity Win Fixture Secondary".to_string(),
+        })
+        .await
+        .expect("native CloseWindow secondary");
+    assert!(closed_secondary.success, "CloseWindow secondary failed: {closed_secondary:?}");
+    wait_state(&state_path, "secondary_closed", Duration::from_secs(4));
+    wait_window_title(&adapter, "Syscity Win Fixture Secondary", false).await;
+    println!("[LIVE WIN] secondary window activate/close ok");
 
     drop(fixture);
 }
