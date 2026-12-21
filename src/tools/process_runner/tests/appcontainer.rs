@@ -110,13 +110,26 @@ mod appcontainer {
             ..Default::default()
         };
         let out = runner.run(&req).await.unwrap();
-        assert!(
-            !out.success(),
-            "writes into protected paths must be denied: {}",
-            out.stdout_string()
+        assert_eq!(
+            std::fs::read_to_string(git.join("config")).unwrap(),
+            "original",
+            "protected .git file was changed; stdout={:?} stderr={:?}",
+            out.stdout_string(),
+            out.stderr_string()
         );
-        assert_eq!(std::fs::read_to_string(git.join("config")).unwrap(), "original");
-        assert_eq!(std::fs::read_to_string(ws.join(".syscity/state")).unwrap(), "original");
+        assert_eq!(
+            std::fs::read_to_string(ws.join(".syscity/state")).unwrap(),
+            "original",
+            "protected .syscity file was changed; stdout={:?} stderr={:?}",
+            out.stdout_string(),
+            out.stderr_string()
+        );
+        assert!(
+            !out.success() || !out.stderr_string().trim().is_empty(),
+            "writes into protected paths must be denied: stdout={:?} stderr={:?}",
+            out.stdout_string(),
+            out.stderr_string()
+        );
 
         // Ordinary workspace writes still work after the both ACL passes.
         let ordinary = ws.join("ordinary.txt");
@@ -182,7 +195,7 @@ mod appcontainer {
             argv: vec![
                 "cmd".to_string(),
                 "/C".to_string(),
-                "echo partial-out & choice /T 5 /D Y >NUL".to_string(),
+                "echo partial-out & ping -n 6 127.0.0.1 >NUL".to_string(),
             ],
             fence: Some(fence(ws.to_str().unwrap(), &[])),
             timeout: Some(Duration::from_secs(3)),

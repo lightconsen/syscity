@@ -117,6 +117,23 @@ pub(crate) fn shell_argv(command: &str) -> Vec<String> {
     }
 }
 
+/// Shell wrapper for the user-facing `shell` tool.
+///
+/// Windows uses `cmd /C` here: PowerShell refuses to start in a workspace it
+/// cannot resolve as its current location under an AppContainer token. Hooks
+/// and goal conditions still use [`shell_argv`] (PowerShell) because their
+/// commands are declared with PowerShell syntax.
+pub(crate) fn shell_tool_argv(command: &str) -> Vec<String> {
+    #[cfg(windows)]
+    {
+        vec!["cmd".to_string(), "/C".to_string(), command.to_string()]
+    }
+    #[cfg(not(windows))]
+    {
+        shell_argv(command)
+    }
+}
+
 /// A `tokio::process::Command` configured with the platform shell wrapper.
 pub(crate) fn shell_command(command: &str) -> tokio::process::Command {
     let mut argv = shell_argv(command);
@@ -295,7 +312,7 @@ impl Tool for ShellTool {
         };
         // Build the request with resource limits if sandboxed
         let mut req = ProcessRequest {
-            argv: shell_argv(command_str),
+            argv: shell_tool_argv(command_str),
             cwd: Some(working_dir),
             env_clear: true,
             env: child_env,
@@ -704,9 +721,12 @@ mod tests {
             .with_workspace_root(dir.path().to_path_buf())
             .with_timeout(Duration::from_secs(1));
 
-        let args = serde_json::json!({
-            "command": "sleep 100"
-        });
+        let command = if cfg!(windows) {
+            "ping -n 100 127.0.0.1 >NUL"
+        } else {
+            "sleep 100"
+        };
+        let args = serde_json::json!({ "command": command });
 
         let start = Instant::now();
         let result = tool.execute(args, &context).await.unwrap();
@@ -733,9 +753,12 @@ mod tests {
             .with_workspace_root(dir.path().to_path_buf())
             .with_timeout(Duration::from_secs(1));
 
-        let args = serde_json::json!({
-            "command": "echo partial-out; sleep 100"
-        });
+        let command = if cfg!(windows) {
+            "echo partial-out & ping -n 100 127.0.0.1 >NUL"
+        } else {
+            "echo partial-out; sleep 100"
+        };
+        let args = serde_json::json!({ "command": command });
 
         let start = Instant::now();
         let result = tool.execute(args, &context).await.unwrap();

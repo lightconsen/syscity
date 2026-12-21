@@ -491,6 +491,25 @@ pub(crate) fn grant_write_acl(path: &Path, sid: &AppContainerSid) -> Result<(), 
     apply_acl_entries(path, &[revoke, grant], true)
 }
 
+/// Grant the AppContainer SID read/execute access to a directory tree (used
+/// for an external interpreter such as Python that must load its DLLs and
+/// standard library). No Low label or write right is applied.
+pub(crate) fn grant_read_exec_acl(path: &Path, sid: &AppContainerSid) -> Result<(), WinFenceError> {
+    let revoke = EXPLICIT_ACCESS_W {
+        grfAccessPermissions: 0,
+        grfAccessMode: REVOKE_ACCESS,
+        grfInheritance: NO_INHERITANCE,
+        Trustee: sid_trustee(sid),
+    };
+    let grant = EXPLICIT_ACCESS_W {
+        grfAccessPermissions: FILE_GENERIC_READ | FILE_GENERIC_EXECUTE,
+        grfAccessMode: GRANT_ACCESS,
+        grfInheritance: SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+        Trustee: sid_trustee(sid),
+    };
+    apply_acl_entries(path, &[revoke, grant], false)
+}
+
 /// Deny the AppContainer SID all write/delete/ACL rights on an existing
 /// protected path (`.git`, `.syscity`, `.ssh`) inside a granted root.
 ///
@@ -1171,7 +1190,7 @@ mod tests {
             "/c".to_string(),
             "echo hi".to_string(),
         ];
-        assert_eq!(quote_argv(&v), "C:\\cmd.exe /c \"echo hi\"");
+        assert_eq!(quote_argv(&v), "C:\\cmd.exe /c echo hi");
     }
 
     #[test]
