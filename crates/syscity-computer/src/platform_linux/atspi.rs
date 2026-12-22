@@ -20,8 +20,8 @@ use super::atspi_worker::{
     WorkerError, WorkerOp, WorkerResponse, WorkerTransport, BACKEND_ATSPI_NATIVE,
 };
 use crate::types::{
-    ActionEffect, ActionEvidence, AxAction, DeliveryDisposition, Rect, RetryDisposition, Rung, Tri,
-    UiElement,
+    ActionEffect, ActionEvidence, AxAction, DeliveryDisposition, Rect, RetryDisposition, Rung,
+    ScrollDirection, Tri, UiElement,
 };
 
 /// Maximum immutable looks kept at once.
@@ -251,6 +251,27 @@ pub fn classify_action_name(name: &str) -> Option<SemanticAction> {
         "scrollright" => Some(SemanticAction::ScrollRight),
         _ => None,
     }
+}
+
+fn semantic_look(
+    actions: &[RawAction],
+    semantic: SemanticAction,
+    token: &str,
+) -> Result<LookAction, AtspiError> {
+    let map = map_actions(actions);
+    if let Some(mapped) = map.get(semantic) {
+        return Ok(LookAction::Semantic { semantic: mapped.semantic });
+    }
+    if map.omitted_ambiguous > 0 {
+        return Err(AtspiError::AmbiguousAction(format!(
+            "element {token:?} publishes ambiguous actions for {}",
+            semantic.as_str()
+        )));
+    }
+    Err(AtspiError::UnsupportedAction(format!(
+        "element {token:?} publishes no {} action",
+        semantic.as_str()
+    )))
 }
 
 /// A mapped action with its immutable native action binding.
@@ -1471,6 +1492,57 @@ impl AtspiService {
                     )));
                 }
             }
+            AxAction::Invoke => {
+                let map = map_actions(&meta.node.actions);
+                if let Some(mapped) = map
+                    .get(SemanticAction::Invoke)
+                    .or_else(|| map.get(SemanticAction::Press))
+                {
+                    LookAction::Semantic { semantic: mapped.semantic }
+                } else {
+                    return Err(AtspiError::UnsupportedAction(format!(
+                        "element {token:?} publishes no invoke/press action"
+                    )));
+                }
+            }
+            AxAction::Toggle => {
+                let map = map_actions(&meta.node.actions);
+                if let Some(mapped) = map.get(SemanticAction::Press) {
+                    LookAction::Semantic { semantic: mapped.semantic }
+                } else {
+                    return Err(AtspiError::UnsupportedAction(format!(
+                        "element {token:?} publishes no toggle action"
+                    )));
+                }
+            }
+            AxAction::Select => semantic_look(&meta.node.actions, SemanticAction::Select, token)?,
+            AxAction::Expand => semantic_look(&meta.node.actions, SemanticAction::Expand, token)?,
+            AxAction::Collapse => {
+                semantic_look(&meta.node.actions, SemanticAction::Collapse, token)?
+            }
+            AxAction::Increment => {
+                semantic_look(&meta.node.actions, SemanticAction::Increment, token)?
+            }
+            AxAction::Decrement => {
+                semantic_look(&meta.node.actions, SemanticAction::Decrement, token)?
+            }
+            AxAction::ShowMenu => {
+                semantic_look(&meta.node.actions, SemanticAction::ShowMenu, token)?
+            }
+            AxAction::Scroll { direction } => {
+                let semantic = match direction {
+                    ScrollDirection::Up => SemanticAction::ScrollUp,
+                    ScrollDirection::Down => SemanticAction::ScrollDown,
+                    ScrollDirection::Left => SemanticAction::ScrollLeft,
+                    ScrollDirection::Right => SemanticAction::ScrollRight,
+                };
+                semantic_look(&meta.node.actions, semantic, token)?
+            }
+            AxAction::AddToSelection | AxAction::RemoveFromSelection => {
+                return Err(AtspiError::UnsupportedAction(format!(
+                    "AT-SPI has no distinct add/remove selection action for {token:?}"
+                )));
+            }
             AxAction::Focus => {
                 if meta.node.interfaces.component && meta.node.states.focusable == Some(true) {
                     LookAction::Focus
@@ -2600,6 +2672,121 @@ mod tests {
         assert_eq!(ready.generation, service.generation());
         assert_eq!(ready.worker_slot, service.worker_slot());
         assert_eq!(ready.registry_children, Some(2));
+    }
+
+    #[test]
+    fn semantic_looks_cover_extended_actions_and_refuse_unsupported_ones() {
+        let state = Arc::new(Mutex::new(FakeState::default()));
+        {
+            let mut s = state.lock().unwrap();
+            s.node("app", FakeNode::new("application").named("Demo").child("ctl"));
+            s.node(
+                "ctl",
+                FakeNode::new("split button")
+                    .named("Control")
+                    .action(0, "select")
+                    .action(1, "expand")
+                    .action(2, "collapse")
+                    .action(3, "increment")
+                    .action(4, "decrement")
+                    .action(5, "show-menu")
+                    .action(6, "scroll-up")
+                    .action(7, "scroll-down")
+                    .action(8, "scroll-left")
+                    .action(9, "scroll-right"),
+            );
+            s.app(FakeApp {
+                token: "app".to_string(),
+                app_pid: Some(4242),
+                name: Some("Demo".to_string()),
+                accessible_id: None,
+                process_generation: Some(1),
+            });
+        }
+        let mut service = service_with_state(state);
+        let tree = service
+            .read_tree(&RootSelector::by_pid(4242), &TreeLimits::default())
+            .unwrap();
+        let _ = tree;
+        let token = "ctl";
+        for action in [
+            AxAction::Select,
+            AxAction::Expand,
+            AxAction::Collapse,
+            AxAction::Increment,
+            AxAction::Decrement,
+            AxAction::ShowMenu,
+            AxAction::Scroll { direction: ScrollDirection::Up },
+            AxAction::Scroll {
+                direction: ScrollDirection::Down,
+            },
+            AxAction::Scroll {
+                direction: ScrollDirection::Left,
+            },
+            AxAction::Scroll {
+                direction: ScrollDirection::Right,
+            },
+        ] {
+            let look = service
+                .look_for_ax_action(&token, &action)
+                .unwrap_or_else(|e| panic!("{action:?}: {e:?}"));
+            assert_eq!(
+                look.action,
+                match action {
+                    AxAction::Select => LookAction::Semantic {
+                        semantic: SemanticAction::Select
+                    },
+                    AxAction::Expand => LookAction::Semantic {
+                        semantic: SemanticAction::Expand
+                    },
+                    AxAction::Collapse => LookAction::Semantic {
+                        semantic: SemanticAction::Collapse
+                    },
+                    AxAction::Increment => LookAction::Semantic {
+                        semantic: SemanticAction::Increment
+                    },
+                    AxAction::Decrement => LookAction::Semantic {
+                        semantic: SemanticAction::Decrement
+                    },
+                    AxAction::ShowMenu => LookAction::Semantic {
+                        semantic: SemanticAction::ShowMenu
+                    },
+                    AxAction::Scroll { direction: ScrollDirection::Up } => {
+                        LookAction::Semantic {
+                            semantic: SemanticAction::ScrollUp,
+                        }
+                    }
+                    AxAction::Scroll {
+                        direction: ScrollDirection::Down,
+                    } => {
+                        LookAction::Semantic {
+                            semantic: SemanticAction::ScrollDown,
+                        }
+                    }
+                    AxAction::Scroll {
+                        direction: ScrollDirection::Left,
+                    } => {
+                        LookAction::Semantic {
+                            semantic: SemanticAction::ScrollLeft,
+                        }
+                    }
+                    AxAction::Scroll {
+                        direction: ScrollDirection::Right,
+                    } => {
+                        LookAction::Semantic {
+                            semantic: SemanticAction::ScrollRight,
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+            );
+        }
+        for action in [AxAction::AddToSelection, AxAction::RemoveFromSelection] {
+            assert!(matches!(
+                service.look_for_ax_action(&token, &action),
+                Err(AtspiError::UnsupportedAction(_))
+            ));
+        }
     }
 
     #[test]

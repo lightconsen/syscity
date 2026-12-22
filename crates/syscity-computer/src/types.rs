@@ -913,6 +913,15 @@ pub enum DesktopAction {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         target: Option<ClickTarget>,
     },
+    /// Perform one explicit accessibility action on an element.
+    ///
+    /// Unlike a click or a typed value this does not walk a pixel/keyboard
+    /// fallback ladder: the caller asked for a semantic control action, so an
+    /// unsupported platform refuses instead of simulating something nearby.
+    Semantic {
+        target: ClickTarget,
+        action: AxAction,
+    },
     /// Press key combination (e.g. ["ctrl", "c"]).
     KeyPress { keys: Vec<String> },
     /// Scroll at a location.
@@ -1067,15 +1076,41 @@ impl Rung {
 
 /// A native accessibility action to perform on an element.
 ///
-/// These map onto the platform's own action vocabulary: `AXPress` /
-/// UIA `Invoke` / AT-SPI `doAction("click")`, and the value-setting action
-/// that lets a text field be filled without keystrokes.
+/// These map onto the platform's own action vocabulary rather than guessed
+/// pointer gestures. A provider advertises the actions it can actually carry;
+/// an unsupported action is refused, never simulated with a nearby click.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AxAction {
     /// Press the element as its control type understands it.
     Press,
-    /// Set the element's value (text fields, editable combos).
+    /// Invoke the element's primary action where the platform distinguishes it.
+    Invoke,
+    /// Toggle a checkable/openable control.
+    Toggle,
+    /// Select an item.
+    Select,
+    /// Add an item to a multi-selection.
+    AddToSelection,
+    /// Remove an item from a multi-selection.
+    RemoveFromSelection,
+    /// Expand an expandable control.
+    Expand,
+    /// Collapse a collapsible control.
+    Collapse,
+    /// Increment a range or spin control.
+    Increment,
+    /// Decrement a range or spin control.
+    Decrement,
+    /// Open a control's context/menu action.
+    ShowMenu,
+    /// Scroll the element through its native scroll action.
+    ///
+    /// Direction-specific provider actions map to `scroll_up`, `scroll_down`,
+    /// `scroll_left` and `scroll_right`; a platform that exposes no semantic
+    /// scroll action refuses instead of injecting wheel input.
+    Scroll { direction: ScrollDirection },
+    /// Set the element's value (text fields, editable combos, range values).
     SetValue { value: String },
     /// Give the element keyboard focus.
     Focus,
@@ -1086,8 +1121,73 @@ impl AxAction {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Press => "press",
+            Self::Invoke => "invoke",
+            Self::Toggle => "toggle",
+            Self::Select => "select",
+            Self::AddToSelection => "add_to_selection",
+            Self::RemoveFromSelection => "remove_from_selection",
+            Self::Expand => "expand",
+            Self::Collapse => "collapse",
+            Self::Increment => "increment",
+            Self::Decrement => "decrement",
+            Self::ShowMenu => "show_menu",
+            Self::Scroll { direction: ScrollDirection::Up } => "scroll_up",
+            Self::Scroll {
+                direction: ScrollDirection::Down,
+            } => "scroll_down",
+            Self::Scroll {
+                direction: ScrollDirection::Left,
+            } => "scroll_left",
+            Self::Scroll {
+                direction: ScrollDirection::Right,
+            } => "scroll_right",
             Self::SetValue { .. } => "set_value",
             Self::Focus => "focus",
+        }
+    }
+
+    /// Parse a wire action name plus optional value.
+    pub fn from_name(name: &str, value: Option<String>) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+            "press" => Some(Self::Press),
+            "invoke" => Some(Self::Invoke),
+            "toggle" => Some(Self::Toggle),
+            "select" => Some(Self::Select),
+            "add_to_selection" | "add_selection" => Some(Self::AddToSelection),
+            "remove_from_selection" | "remove_selection" => Some(Self::RemoveFromSelection),
+            "expand" => Some(Self::Expand),
+            "collapse" => Some(Self::Collapse),
+            "increment" => Some(Self::Increment),
+            "decrement" => Some(Self::Decrement),
+            "show_menu" | "showmenu" | "menu" => Some(Self::ShowMenu),
+            "scroll_up" | "scrollup" => Some(Self::Scroll { direction: ScrollDirection::Up }),
+            "scroll_down" | "scrolldown" => Some(Self::Scroll {
+                direction: ScrollDirection::Down,
+            }),
+            "scroll_left" | "scrollleft" => Some(Self::Scroll {
+                direction: ScrollDirection::Left,
+            }),
+            "scroll_right" | "scrollright" => Some(Self::Scroll {
+                direction: ScrollDirection::Right,
+            }),
+            "scroll" => {
+                value.and_then(|direction| match direction.trim().to_ascii_lowercase().as_str() {
+                    "up" => Some(Self::Scroll { direction: ScrollDirection::Up }),
+                    "down" => Some(Self::Scroll {
+                        direction: ScrollDirection::Down,
+                    }),
+                    "left" => Some(Self::Scroll {
+                        direction: ScrollDirection::Left,
+                    }),
+                    "right" => Some(Self::Scroll {
+                        direction: ScrollDirection::Right,
+                    }),
+                    _ => None,
+                })
+            }
+            "set_value" | "set_text" => value.map(|value| Self::SetValue { value }),
+            "focus" => Some(Self::Focus),
+            _ => None,
         }
     }
 
@@ -1114,12 +1214,36 @@ impl AxAction {
                 "activate",
                 "toggle",
             ],
+            Self::Invoke => &["AXPress", "Invoke", "activate", "invoke"],
+            Self::Toggle => &["AXPress", "Toggle", "check", "toggle"],
+            Self::Select => &["SelectionItem", "select"],
+            Self::AddToSelection => &["SelectionItem", "add_to_selection", "add-selection"],
+            Self::RemoveFromSelection => {
+                &["SelectionItem", "remove_from_selection", "remove-selection"]
+            }
+            Self::Expand => &["ExpandCollapse", "expand"],
+            Self::Collapse => &["ExpandCollapse", "collapse"],
+            Self::Increment => &["AXIncrement", "increment"],
+            Self::Decrement => &["AXDecrement", "decrement"],
+            Self::ShowMenu => &["AXShowMenu", "show-menu", "show_menu", "showmenu"],
+            Self::Scroll { .. } => &[
+                "Scroll",
+                "scroll_up",
+                "scroll-up",
+                "scroll_down",
+                "scroll-down",
+                "scroll_left",
+                "scroll-left",
+                "scroll_right",
+                "scroll-right",
+            ],
             Self::SetValue { .. } => &[
                 // macOS
                 "AXValueChanged",
                 "AXConfirm",
                 // UIA patterns
                 "Value",
+                "RangeValue",
                 "ExpandCollapse",
                 "Text",
                 // AT-SPI
@@ -3018,6 +3142,29 @@ mod tests {
         ] {
             assert!(!action.needs_input_lock(), "{action:?} must not serialise the batch");
         }
+    }
+
+    #[test]
+    fn semantic_scroll_parses_all_direction_spellings() {
+        for (name, value, expected) in [
+            ("scroll_up", None, ScrollDirection::Up),
+            ("scroll-down", None, ScrollDirection::Down),
+            ("scroll_left", None, ScrollDirection::Left),
+            ("scroll_right", None, ScrollDirection::Right),
+            ("scroll", Some("up".to_string()), ScrollDirection::Up),
+            ("scroll", Some("DOWN".to_string()), ScrollDirection::Down),
+            ("scroll", Some("left".to_string()), ScrollDirection::Left),
+            ("scroll", Some("right".to_string()), ScrollDirection::Right),
+        ] {
+            assert_eq!(
+                AxAction::from_name(name, value),
+                Some(AxAction::Scroll { direction: expected }),
+                "{name}"
+            );
+        }
+        assert_eq!(AxAction::from_name("scroll", None), None);
+        assert_eq!(AxAction::from_name("scroll", Some("sideways".to_string())), None);
+        assert_eq!(AxAction::Scroll { direction: ScrollDirection::Up }.as_str(), "scroll_up");
     }
 
     #[test]

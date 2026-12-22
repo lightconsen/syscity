@@ -372,6 +372,7 @@ pub fn is_replayable(action: &DesktopAction) -> bool {
             | DesktopAction::KillProcess { .. }
             | DesktopAction::RestartProcess { .. }
             | DesktopAction::SetProcessPriority { .. }
+            | DesktopAction::Semantic { .. }
     )
 }
 
@@ -439,7 +440,8 @@ pub fn stable_target(action: &DesktopAction, resolved: Option<&ResolvedElement>)
         DesktopAction::Click { target, .. }
         | DesktopAction::DoubleClick { target, .. }
         | DesktopAction::Hover { target }
-        | DesktopAction::Scroll { target, .. } => rewrite(target),
+        | DesktopAction::Scroll { target, .. }
+        | DesktopAction::Semantic { target, .. } => rewrite(target),
         DesktopAction::Drag { from, to } => {
             rewrite(from);
             rewrite(to);
@@ -463,7 +465,8 @@ pub async fn stabilize(action: &DesktopAction, adapter: &dyn ComputerAdapter) ->
         DesktopAction::Click { target, .. }
         | DesktopAction::DoubleClick { target, .. }
         | DesktopAction::Hover { target }
-        | DesktopAction::Scroll { target, .. } => targets.push(target.clone()),
+        | DesktopAction::Scroll { target, .. }
+        | DesktopAction::Semantic { target, .. } => targets.push(target.clone()),
         DesktopAction::Drag { from, to } => {
             targets.push(from.clone());
             targets.push(to.clone());
@@ -512,7 +515,8 @@ pub async fn stabilize(action: &DesktopAction, adapter: &dyn ComputerAdapter) ->
         DesktopAction::Click { target, .. }
         | DesktopAction::DoubleClick { target, .. }
         | DesktopAction::Hover { target }
-        | DesktopAction::Scroll { target, .. } => rewrite(target),
+        | DesktopAction::Scroll { target, .. }
+        | DesktopAction::Semantic { target, .. } => rewrite(target),
         DesktopAction::Drag { from, to } => {
             rewrite(from);
             rewrite(to);

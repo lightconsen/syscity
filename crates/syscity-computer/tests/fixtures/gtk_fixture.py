@@ -38,8 +38,8 @@ def main():
 
     if args.cover:
         cover = Gtk.Window(title="Syscity Gtk Fixture Cover")
-        cover.set_default_size(460, 260)
-        cover.move(120, 120)
+        cover.set_default_size(560, 400)
+        cover.move(100, 100)
         cover.set_accept_focus(False)
         cover.set_focus_on_map(False)
         cover.set_keep_above(True)
@@ -54,7 +54,7 @@ def main():
     count = {"value": 0}
 
     window = Gtk.Window(title="Syscity Gtk Fixture Target")
-    window.set_default_size(460, 260)
+    window.set_default_size(520, 360)
     window.move(120, 120)
     window.connect("destroy", Gtk.main_quit)
 
@@ -83,6 +83,14 @@ def main():
     press_button.connect("clicked", press)
     rename_button.connect("clicked", rename)
 
+    toggle = Gtk.CheckButton(label="Toggle Option")
+    toggle.get_accessible().set_name("Toggle Option")
+    toggle.connect(
+        "toggled",
+        lambda widget: log(f"toggle active={'true' if widget.get_active() else 'false'}"),
+    )
+    box.pack_start(toggle, False, False, 0)
+
     entry = Gtk.Entry()
     entry.set_text("seed")
     entry.get_accessible().set_name("Input Field")
@@ -100,14 +108,57 @@ def main():
     drag.get_accessible().set_name("Drag Area")
     drag.add(Gtk.Label(label="Drag Area"))
     drag.set_size_request(340, 44)
+    drag.set_can_focus(True)
     drag.add_events(
         Gdk.EventMask.BUTTON_PRESS_MASK
         | Gdk.EventMask.BUTTON_RELEASE_MASK
         | Gdk.EventMask.POINTER_MOTION_MASK
+        | Gdk.EventMask.SCROLL_MASK
+        | Gdk.EventMask.KEY_PRESS_MASK
+        | Gdk.EventMask.KEY_RELEASE_MASK
+        | Gdk.EventMask.FOCUS_CHANGE_MASK
     )
-    drag.connect("button-press-event", lambda *_args: (log("mouse_down"), False)[1])
-    drag.connect("motion-notify-event", lambda *_args: (log("mouse_dragged"), False)[1])
-    drag.connect("button-release-event", lambda *_args: (log("mouse_up"), False)[1])
+    interaction = {"button_down": False}
+
+    def on_button_press(widget, event):
+        if event.button == 1:
+            interaction["button_down"] = True
+            widget.grab_focus()
+        log(f"mouse_down button={event.button}")
+        return False
+
+    def on_button_release(_widget, event):
+        if event.button == 1:
+            interaction["button_down"] = False
+        log(f"mouse_up button={event.button}")
+        return False
+
+    def on_motion(_widget, _event):
+        if interaction["button_down"]:
+            log("mouse_dragged")
+        return False
+
+    def on_scroll(_widget, event):
+        direction = {
+            Gdk.ScrollDirection.UP: "up",
+            Gdk.ScrollDirection.DOWN: "down",
+            Gdk.ScrollDirection.LEFT: "left",
+            Gdk.ScrollDirection.RIGHT: "right",
+        }.get(event.direction, "smooth")
+        log(f"scroll direction={direction}")
+        return False
+
+    def on_key(_widget, event):
+        name = Gdk.keyval_name(event.keyval) or "unknown"
+        ctrl = bool(event.state & Gdk.ModifierType.CONTROL_MASK)
+        log(f"key name={name.lower()} ctrl={'true' if ctrl else 'false'}")
+        return False
+
+    drag.connect("button-press-event", on_button_press)
+    drag.connect("motion-notify-event", on_motion)
+    drag.connect("button-release-event", on_button_release)
+    drag.connect("scroll-event", on_scroll)
+    drag.connect("key-press-event", on_key)
     box.pack_start(drag, False, False, 0)
 
     window.show_all()

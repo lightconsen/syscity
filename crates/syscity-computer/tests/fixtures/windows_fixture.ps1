@@ -18,6 +18,7 @@ public static class SyscityFixtureWin32 {
 $script:StatePath = $StatePath
 [System.IO.File]::WriteAllText($script:StatePath, "")
 $script:PressCount = 0
+$script:SecondaryCount = 0
 $script:DragDown = $false
 
 function Write-FixtureState([string]$Line) {
@@ -29,7 +30,7 @@ $form = $script:form
 $form.Text = "Syscity Win Fixture Target"
 $form.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual
 $form.Location = New-Object System.Drawing.Point(180, 180)
-$form.Size = New-Object System.Drawing.Size(520, 340)
+$form.Size = New-Object System.Drawing.Size(520, 400)
 $form.BackColor = [System.Drawing.Color]::WhiteSmoke
 
 $pressButton = New-Object System.Windows.Forms.Button
@@ -103,15 +104,48 @@ $dragPanel.Add_MouseUp({
     }
 })
 
+$toggleOption = New-Object System.Windows.Forms.CheckBox
+$toggleOption.Text = "Toggle Option"
+$toggleOption.AccessibleName = "Toggle Option"
+$toggleOption.Location = New-Object System.Drawing.Point(20, 252)
+$toggleOption.Size = New-Object System.Drawing.Size(200, 24)
+$script:toggleOption = $toggleOption
+$toggleOption.Add_CheckedChanged({
+    $state = if ($script:toggleOption.Checked) { "true" } else { "false" }
+    Write-FixtureState "toggle checked=$state"
+})
+
 $form.Controls.AddRange(@(
-    $pressButton, $renameButton, $countLabel, $inputField, $passwordField, $dragPanel
+    $pressButton, $renameButton, $countLabel, $inputField, $passwordField, $dragPanel,
+    $toggleOption
 ))
+
+$secondary = New-Object System.Windows.Forms.Form
+$secondary.Text = "Syscity Win Fixture Secondary"
+$secondary.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual
+$secondary.Location = New-Object System.Drawing.Point(700, 40)
+$secondary.Size = New-Object System.Drawing.Size(260, 160)
+$secondary.BackColor = [System.Drawing.Color]::WhiteSmoke
+$secondaryButton = New-Object System.Windows.Forms.Button
+$secondaryButton.Text = "Secondary Button"
+$secondaryButton.AccessibleName = "Secondary Button"
+$secondaryButton.Location = New-Object System.Drawing.Point(20, 20)
+$secondaryButton.Size = New-Object System.Drawing.Size(160, 34)
+$secondaryButton.Add_Click({
+    $script:SecondaryCount += 1
+    Write-FixtureState "secondary count=$($script:SecondaryCount)"
+})
+$secondary.Controls.Add($secondaryButton)
+$secondary.Add_Shown({ Write-FixtureState "secondary_shown" })
+$secondary.Add_FormClosed({ Write-FixtureState "secondary_closed" })
+$script:secondary = $secondary
 
 $form.Add_Shown({
     $script:form.Activate()
     [SyscityFixtureWin32]::SetForegroundWindow($script:form.Handle) | Out-Null
     [SyscityFixtureWin32]::BringWindowToTop($script:form.Handle) | Out-Null
     Write-FixtureState "ready pid=$PID"
+    $script:secondary.Show()
 })
 
 [System.Windows.Forms.Application]::Run($script:form)

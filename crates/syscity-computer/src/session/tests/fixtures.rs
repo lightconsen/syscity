@@ -178,6 +178,10 @@ impl ComputerAdapter for LadderAdapter {
                 self.record("focus").await;
                 Ok(ActionResult::success("focused").with_evidence(confirmed()))
             }
+            other => {
+                self.record(format!("semantic:{}", other.as_str())).await;
+                Ok(ActionResult::success(other.as_str()).with_evidence(confirmed()))
+            }
         }
     }
 

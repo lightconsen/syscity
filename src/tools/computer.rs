@@ -12,8 +12,8 @@ use tracing::info;
 
 use crate::computer::session::{render_notes, ComputerSession, ReadBack, StepOutcome};
 use crate::computer::{
-    ActionResult, ClickTarget, ComputerAdapter, ComputerError, CoordinateSpace, DesktopAction,
-    MouseButton, Point, Rect, ScrollDirection,
+    ActionResult, AxAction, ClickTarget, ComputerAdapter, ComputerError, CoordinateSpace,
+    DesktopAction, MouseButton, Point, Rect, ScrollDirection,
 };
 use crate::tools::{
     approval::RiskLevel, create_schema, sdk::ToolCapabilities, Tool, ToolContext,
@@ -239,7 +239,7 @@ Coordinates: x/y are screen points by default. When you read a position off a sc
                     "enum": [
                         "screenshot", "click", "double_click", "hover", "pointer_move",
                         "type", "key_press",
-                        "scroll", "drag", "read_ui_tree", "launch_app",
+                        "scroll", "semantic", "drag", "read_ui_tree", "launch_app",
                         "activate_window", "close_window", "wait",
                         "clipboard_get", "clipboard_set", "get_system_status",
                         "list_processes", "kill_process",
@@ -292,6 +292,14 @@ Coordinates: x/y are screen points by default. When you read a position off a sc
                     "description": "Scroll direction"
                 },
                 "amount": { "type": "integer", "description": "Scroll amount (clicks or pixels)" },
+                "semantic_action": {
+                    "type": "string",
+                    "description": "Accessibility action for action=semantic: press, invoke, toggle, select, add_to_selection, remove_from_selection, expand, collapse, increment, decrement, show_menu, scroll_up, scroll_down, scroll_left, scroll_right, set_value, or focus. Unlike click, this runs only the element's native accessibility action and is refused when unsupported; it never falls back to pixels or keys."
+                },
+                "value": {
+                    "type": "string",
+                    "description": "Value for action=semantic with semantic_action=set_value"
+                },
                 // ── Window / app ──────────────────────────────────────────
                 "title_pattern": { "type": "string", "description": "Window title pattern to match (activate_window, close_window)" },
                 "app_name": { "type": "string", "description": "Application name to launch" },
@@ -596,6 +604,40 @@ fn action_to_desktop_action(action: &str, args: &Value) -> crate::Result<Desktop
         "key_press" => {
             let keys = parse_string_array(args, "keys");
             Ok(DesktopAction::KeyPress { keys })
+        }
+        "semantic" => {
+            let element_id = args["element_id"]
+                .as_str()
+                .filter(|id| !id.trim().is_empty())
+                .ok_or_else(|| {
+                    crate::error::SyscityError::Validation(
+                        "semantic requires an element_id from read_ui_tree".to_string(),
+                    )
+                })?;
+            let name = args["semantic_action"]
+                .as_str()
+                .filter(|name| !name.trim().is_empty())
+                .ok_or_else(|| {
+                    crate::error::SyscityError::Validation(
+                        "Missing 'semantic_action' for semantic action".to_string(),
+                    )
+                })?;
+            let value = match args.get("value") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(value)) => Some(value.clone()),
+                Some(_) => {
+                    return Err(crate::error::SyscityError::Validation(
+                        "'value' for semantic action must be a string".to_string(),
+                    ))
+                }
+            };
+            let action = AxAction::from_name(name, value).ok_or_else(|| {
+                crate::error::SyscityError::Validation(format!("Unknown semantic_action: {name}"))
+            })?;
+            Ok(DesktopAction::Semantic {
+                target: ClickTarget::ElementId(element_id.trim().to_string()),
+                action,
+            })
         }
         "scroll" => {
             let target = parse_click_target(args)?;
@@ -1597,6 +1639,90 @@ mod tests {
         assert_eq!(data["from_screenshot"], json!(true));
         assert_eq!(data["coordinate_space"]["image_width"], json!(100));
         assert_eq!(data["coordinate_space"]["screen_width"], json!(50));
+    }
+
+    #[test]
+    fn semantic_actions_follow_the_shared_accessibility_vocabulary() {
+        let args = json!({
+            "action": "semantic",
+            "element_id": "s1:0.2",
+            "semantic_action": "toggle",
+        });
+        assert_eq!(
+            action_to_desktop_action("semantic", &args).unwrap(),
+            DesktopAction::Semantic {
+                target: ClickTarget::ElementId("s1:0.2".to_string()),
+                action: AxAction::Toggle,
+            }
+        );
+
+        let args = json!({
+            "action": "semantic",
+            "element_id": "s1:0.2",
+            "semantic_action": "scroll_down",
+        });
+        assert_eq!(
+            action_to_desktop_action("semantic", &args).unwrap(),
+            DesktopAction::Semantic {
+                target: ClickTarget::ElementId("s1:0.2".to_string()),
+                action: AxAction::Scroll {
+                    direction: ScrollDirection::Down,
+                },
+            }
+        );
+
+        let args = json!({
+            "action": "semantic",
+            "element_id": "s1:0.3",
+            "semantic_action": "set_value",
+            "value": "42",
+        });
+        assert_eq!(
+            action_to_desktop_action("semantic", &args).unwrap(),
+            DesktopAction::Semantic {
+                target: ClickTarget::ElementId("s1:0.3".to_string()),
+                action: AxAction::SetValue { value: "42".to_string() },
+            }
+        );
+    }
+
+    #[test]
+    fn semantic_actions_require_an_element_and_known_verb() {
+        for (args, expected) in [
+            (json!({"action": "semantic", "semantic_action": "toggle"}), "element_id"),
+            (json!({"action": "semantic", "element_id": "s1:0.2"}), "semantic_action"),
+            (
+                json!({
+                    "action": "semantic",
+                    "element_id": "s1:0.2",
+                    "semantic_action": "launch_rocket"
+                }),
+                "Unknown semantic_action",
+            ),
+            (
+                json!({
+                    "action": "semantic",
+                    "element_id": "s1:0.2",
+                    "semantic_action": "set_value"
+                }),
+                "Unknown semantic_action",
+            ),
+            (
+                json!({
+                    "action": "semantic",
+                    "element_id": "s1:0.2",
+                    "semantic_action": "set_value",
+                    "value": 42
+                }),
+                "must be a string",
+            ),
+        ] {
+            let error = action_to_desktop_action("semantic", &args).unwrap_err();
+            assert!(
+                error.to_string().contains(expected),
+                "{args}: expected {expected:?} in {error}"
+            );
+        }
     }
 
     #[test]

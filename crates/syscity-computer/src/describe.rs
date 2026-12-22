@@ -39,6 +39,9 @@ pub fn describe_action(action: &DesktopAction) -> String {
         DesktopAction::Drag { from, to } => {
             format!("drag {} to {}", describe_target(from), describe_target(to))
         }
+        DesktopAction::Semantic { target, action } => {
+            format!("{} {}", action.as_str(), describe_target(target))
+        }
         DesktopAction::ReadUiTree { app } => match app {
             Some(app) => format!("read the UI tree of {app}"),
             None => "read the UI tree".to_string(),

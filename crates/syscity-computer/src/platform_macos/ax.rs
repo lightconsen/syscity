@@ -1201,9 +1201,21 @@ pub fn perform_action_from_source(
 ) -> Result<(String, ResolvedAxApp), AxError> {
     let (app, element, _) = resolve_and_validate(source, app_name, app_pid, path, expected)?;
     let message = match action {
-        AxAction::Press => {
+        AxAction::Press | AxAction::Invoke | AxAction::Toggle => {
             source.perform_action(element, "AXPress")?;
             "pressed the accessibility element".to_string()
+        }
+        AxAction::Increment => {
+            source.perform_action(element, "AXIncrement")?;
+            "incremented the accessibility element".to_string()
+        }
+        AxAction::Decrement => {
+            source.perform_action(element, "AXDecrement")?;
+            "decremented the accessibility element".to_string()
+        }
+        AxAction::ShowMenu => {
+            source.perform_action(element, "AXShowMenu")?;
+            "opened the accessibility element's menu".to_string()
         }
         AxAction::SetValue { value } => {
             let settable = source.is_settable(element, "AXValue")?;
@@ -1216,6 +1228,14 @@ pub fn perform_action_from_source(
         AxAction::Focus => {
             source.set_focused(element)?;
             "focused the accessibility element".to_string()
+        }
+        AxAction::Select
+        | AxAction::AddToSelection
+        | AxAction::RemoveFromSelection
+        | AxAction::Expand
+        | AxAction::Collapse
+        | AxAction::Scroll { .. } => {
+            return Err(AxError::Api(AX_ERROR_ACTION_UNSUPPORTED));
         }
     };
     Ok((message, app))
@@ -1804,6 +1824,37 @@ mod tests {
             perform_action_from_source(&mut fake, None, None, &[0, 0, 0], None, &AxAction::Focus)
                 .unwrap();
         assert_eq!(fake.focused_set, vec![12]);
+    }
+
+    #[test]
+    fn native_extended_semantic_actions_map_or_refuse() {
+        let mut fake = sample_app();
+        let path = [0usize, 0, 0];
+        for (action, expected) in [
+            (AxAction::Increment, "AXIncrement"),
+            (AxAction::Decrement, "AXDecrement"),
+            (AxAction::ShowMenu, "AXShowMenu"),
+        ] {
+            let (_, _) =
+                perform_action_from_source(&mut fake, None, None, &path, None, &action).unwrap();
+            assert_eq!(fake.performed.last(), Some(&(12, expected.to_string())));
+        }
+        let before = fake.performed.len();
+        for action in [
+            AxAction::Select,
+            AxAction::AddToSelection,
+            AxAction::RemoveFromSelection,
+            AxAction::Expand,
+            AxAction::Collapse,
+            AxAction::Scroll {
+                direction: crate::types::ScrollDirection::Down,
+            },
+        ] {
+            let err = perform_action_from_source(&mut fake, None, None, &path, None, &action)
+                .unwrap_err();
+            assert_eq!(err, AxError::Api(AX_ERROR_ACTION_UNSUPPORTED), "{action:?}");
+        }
+        assert_eq!(fake.performed.len(), before);
     }
 
     #[test]
