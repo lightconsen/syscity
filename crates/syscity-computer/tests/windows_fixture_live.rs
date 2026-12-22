@@ -595,29 +595,6 @@ async fn live_windows_fixture_actions_uia_and_worker_restart() {
     assert!(!flags.1, "window did not restore from maximized: {flags:?}");
     println!("[LIVE WIN] native minimize/maximize/activate ok");
 
-    wait_state(&state_path, "secondary_shown", Duration::from_secs(4));
-    wait_window_title(&adapter, "Syscity Win Fixture Secondary", true).await;
-    let activated_secondary = adapter
-        .execute(DesktopAction::ActivateWindow {
-            title_pattern: "Syscity Win Fixture Secondary".to_string(),
-        })
-        .await
-        .expect("native ActivateWindow secondary");
-    assert!(
-        activated_secondary.success,
-        "ActivateWindow secondary failed: {activated_secondary:?}"
-    );
-    let closed_secondary = adapter
-        .execute(DesktopAction::CloseWindow {
-            title_pattern: "Syscity Win Fixture Secondary".to_string(),
-        })
-        .await
-        .expect("native CloseWindow secondary");
-    assert!(closed_secondary.success, "CloseWindow secondary failed: {closed_secondary:?}");
-    wait_state(&state_path, "secondary_closed", Duration::from_secs(4));
-    wait_window_title(&adapter, "Syscity Win Fixture Secondary", false).await;
-    println!("[LIVE WIN] secondary window activate/close ok");
-
     // A topmost cover process must make the target's pixel rung refuse as
     // occluded, with the occluder named and no input dispatched.
     let cover_state = dir.path().join("cover-state.log");
@@ -697,6 +674,29 @@ async fn live_windows_fixture_actions_uia_and_worker_restart() {
         "allow_apps refusal must not dispatch input"
     );
     println!("[LIVE WIN] session allow_apps refusal ok");
+
+    wait_state(&state_path, "secondary_shown", Duration::from_secs(4));
+    wait_window_title(&adapter, "Syscity Win Fixture Secondary", true).await;
+    let activated_secondary = adapter
+        .execute(DesktopAction::ActivateWindow {
+            title_pattern: "Syscity Win Fixture Secondary".to_string(),
+        })
+        .await
+        .expect("native ActivateWindow secondary");
+    assert!(
+        activated_secondary.success,
+        "ActivateWindow secondary failed: {activated_secondary:?}"
+    );
+    let closed_secondary = adapter
+        .execute(DesktopAction::CloseWindow {
+            title_pattern: "Syscity Win Fixture Secondary".to_string(),
+        })
+        .await
+        .expect("native CloseWindow secondary");
+    assert!(closed_secondary.success, "CloseWindow secondary failed: {closed_secondary:?}");
+    wait_state(&state_path, "secondary_closed", Duration::from_secs(4));
+    wait_window_title(&adapter, "Syscity Win Fixture Secondary", false).await;
+    println!("[LIVE WIN] secondary window activate/close ok");
 
     drop(fixture);
 }
