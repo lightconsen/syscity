@@ -144,11 +144,19 @@ $selectionList.Size = New-Object System.Drawing.Size(180, 90)
 $selectionList.SelectionMode = [System.Windows.Forms.SelectionMode]::MultiExtended
 [void]$selectionList.Items.Add("Item One")
 [void]$selectionList.Items.Add("Item Two")
-$selectionList.Add_SelectedIndexChanged({
-    $selected = ($script:selectionList.SelectedIndices | ForEach-Object { $_ }) -join ","
-    Write-FixtureState "selection indexes=$selected"
-})
 $script:selectionList = $selectionList
+$script:selectionSnapshot = ""
+$selectionTimer = New-Object System.Windows.Forms.Timer
+$selectionTimer.Interval = 100
+$selectionTimer.Add_Tick({
+    $selected = ($script:selectionList.SelectedIndices | ForEach-Object { $_ }) -join ","
+    if ($selected -ne $script:selectionSnapshot) {
+        $script:selectionSnapshot = $selected
+        Write-FixtureState "selection indexes=$selected"
+    }
+})
+$selectionTimer.Start()
+$script:selectionTimer = $selectionTimer
 
 $expandCombo = New-Object System.Windows.Forms.ComboBox
 $expandCombo.AccessibleName = "Expand Combo"

@@ -8,7 +8,7 @@ import sys
 os.environ.setdefault("QT_LINUX_ACCESSIBILITY_ALWAYS_ON", "1")
 os.environ.setdefault("QT_ACCESSIBILITY", "1")
 
-from PyQt5 import QtCore, QtWidgets  # noqa: E402
+from PyQt5 import QtCore, QtGui, QtWidgets  # noqa: E402
 
 
 def parse_args():
@@ -19,10 +19,6 @@ def parse_args():
 
 def main():
     args = parse_args()
-    app = QtWidgets.QApplication(sys.argv)
-    app.setApplicationName("SyscityQtFixture")
-    app.setApplicationDisplayName("SyscityQtFixture")
-
     with open(args.state, "w", encoding="utf-8"):
         pass
 
@@ -30,6 +26,20 @@ def main():
         with open(args.state, "a", encoding="utf-8") as handle:
             handle.write(line + "\n")
             handle.flush()
+
+    app = QtWidgets.QApplication(sys.argv)
+    app.setApplicationName("SyscityQtFixture")
+    app.setApplicationDisplayName("SyscityQtFixture")
+    log(
+        "qt_env always_on="
+        + str(os.environ.get("QT_LINUX_ACCESSIBILITY_ALWAYS_ON"))
+        + " access="
+        + str(os.environ.get("QT_ACCESSIBILITY"))
+    )
+    try:
+        log(f"qt_accessibility_active={QtGui.QAccessible.isActive()}")
+    except Exception as exc:
+        log(f"qt_accessibility_probe_failed={exc}")
 
     window = QtWidgets.QWidget()
     window.setWindowTitle("Syscity Qt Fixture Target")
