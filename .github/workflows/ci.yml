@@ -403,7 +403,14 @@ jobs:
       - name: Run Windows fixture qualification
         shell: pwsh
         run: |
-          cargo test -p syscity-computer --all-features --test windows_fixture_live -- --ignored --nocapture --test-threads=1
+          cargo test -p syscity-computer --all-features --test windows_fixture_live `
+            live_windows_fixture_actions_uia_and_worker_restart -- --ignored --nocapture --test-threads=1
+
+      - name: Run Windows WPF semantic action qualification
+        shell: pwsh
+        run: |
+          cargo test -p syscity-computer --all-features --test windows_fixture_live `
+            live_windows_wpf_fixture_semantic_actions -- --ignored --nocapture --test-threads=1
 
       - name: Run Windows forced capture backend qualification
         shell: pwsh
