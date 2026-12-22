@@ -382,27 +382,27 @@ async fn live_windows_fixture_actions_uia_and_worker_restart() {
     );
     println!("[LIVE WIN] native UIA selection actions ok");
 
-    let roots = wait_tree(&adapter, "Tree Root", &state_path).await;
-    let tree_root = find_label(&roots, "Tree Root").expect("Tree Root");
-    let tree_target = adapter
-        .resolve_target(&ClickTarget::ElementId(tree_root.id.clone()))
+    let roots = wait_tree(&adapter, "Menu Root", &state_path).await;
+    let menu_root = find_label(&roots, "Menu Root").expect("Menu Root");
+    let menu_target = adapter
+        .resolve_target(&ClickTarget::ElementId(menu_root.id.clone()))
         .await
-        .expect("resolve Tree Root");
+        .expect("resolve Menu Root");
     let expanded = adapter
-        .perform_ax_action(&tree_target, AxAction::Expand)
+        .perform_ax_action(&menu_target, AxAction::Expand)
         .await
         .expect("native UIA Expand result");
     assert!(expanded.success, "native UIA Expand failed: {expanded:?}");
     wait_state(&state_path, "expand opened", Duration::from_secs(3));
 
-    let roots = wait_tree(&adapter, "Tree Root", &state_path).await;
-    let tree_root = find_label(&roots, "Tree Root").expect("Tree Root for collapse");
-    let tree_target = adapter
-        .resolve_target(&ClickTarget::ElementId(tree_root.id.clone()))
+    let roots = wait_tree(&adapter, "Menu Root", &state_path).await;
+    let menu_root = find_label(&roots, "Menu Root").expect("Menu Root for collapse");
+    let menu_target = adapter
+        .resolve_target(&ClickTarget::ElementId(menu_root.id.clone()))
         .await
-        .expect("resolve Tree Root for collapse");
+        .expect("resolve Menu Root for collapse");
     let collapsed = adapter
-        .perform_ax_action(&tree_target, AxAction::Collapse)
+        .perform_ax_action(&menu_target, AxAction::Collapse)
         .await
         .expect("native UIA Collapse result");
     assert!(collapsed.success, "native UIA Collapse failed: {collapsed:?}");

@@ -146,20 +146,25 @@ $selectionList.SelectionMode = [System.Windows.Forms.SelectionMode]::MultiExtend
 [void]$selectionList.Items.Add("Item Two")
 $script:selectionList = $selectionList
 
-$expandTree = New-Object System.Windows.Forms.TreeView
-$expandTree.AccessibleName = "Expand Tree"
-$expandTree.Location = New-Object System.Drawing.Point(220, 300)
-$expandTree.Size = New-Object System.Drawing.Size(180, 90)
-$rootNode = New-Object System.Windows.Forms.TreeNode("Tree Root")
-[void]$rootNode.Nodes.Add("Tree Child")
-[void]$expandTree.Nodes.Add($rootNode)
-$expandTree.Add_AfterExpand({
+$expandMenu = New-Object System.Windows.Forms.MenuStrip
+$expandMenu.AccessibleName = "Expand Menu"
+$expandMenu.Location = New-Object System.Drawing.Point(220, 300)
+$expandMenu.Size = New-Object System.Drawing.Size(180, 32)
+$menuRoot = New-Object System.Windows.Forms.ToolStripMenuItem
+$menuRoot.Text = "Menu Root"
+$menuRoot.AccessibleName = "Menu Root"
+$menuChild = New-Object System.Windows.Forms.ToolStripMenuItem
+$menuChild.Text = "Menu Child"
+[void]$menuRoot.DropDownItems.Add($menuChild)
+[void]$expandMenu.Items.Add($menuRoot)
+$menuRoot.Add_DropDownOpened({
     Write-FixtureState "expand opened"
 })
-$expandTree.Add_AfterCollapse({
+$menuRoot.Add_DropDownClosed({
     Write-FixtureState "expand collapsed"
 })
-$script:expandTree = $expandTree
+$script:expandMenu = $expandMenu
+$script:menuRoot = $menuRoot
 
 $rangeSlider = New-Object System.Windows.Forms.TrackBar
 $rangeSlider.AccessibleName = "Range Slider"
@@ -190,7 +195,7 @@ $script:scrollList = $scrollList
 
 $form.Controls.AddRange(@(
     $pressButton, $renameButton, $countLabel, $inputField, $passwordField, $dragPanel,
-    $toggleOption, $selectionList, $expandTree, $rangeSlider, $scrollList
+    $toggleOption, $selectionList, $expandMenu, $rangeSlider, $scrollList
 ))
 
 $secondary = New-Object System.Windows.Forms.Form
