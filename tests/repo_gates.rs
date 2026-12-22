@@ -29,11 +29,43 @@ fn script(name: &str) -> PathBuf {
     repo_root().join("scripts").join(name)
 }
 
+/// On Windows, bare `bash` is usually the WSL launcher, which has no
+/// distribution installed on CI runners. Gate scripts are POSIX shell, so
+/// prefer the Git Bash that ships with the runner.
+#[cfg(windows)]
+fn bash_program() -> PathBuf {
+    let mut candidates = Vec::new();
+    for key in ["ProgramFiles", "ProgramFiles(x86)"] {
+        if let Some(root) = std::env::var_os(key) {
+            candidates.push(
+                PathBuf::from(&root)
+                    .join("Git")
+                    .join("bin")
+                    .join("bash.exe"),
+            );
+            candidates.push(
+                PathBuf::from(&root)
+                    .join("Git")
+                    .join("usr")
+                    .join("bin")
+                    .join("bash.exe"),
+            );
+        }
+    }
+    candidates
+        .into_iter()
+        .find(|candidate| candidate.is_file())
+        .unwrap_or_else(|| PathBuf::from("bash"))
+}
+
 /// Run a gate script and return (success, combined output).
 fn run(name: &str, args: &[&str]) -> (bool, String) {
     let path = script(name);
     assert!(path.is_file(), "{name} is missing — the gate itself was deleted");
     let mut command = if cfg!(windows) {
+        #[cfg(windows)]
+        let mut cmd = Command::new(bash_program());
+        #[cfg(not(windows))]
         let mut cmd = Command::new("bash");
         // Git Bash wants forward slashes when handed a Windows path.
         cmd.arg(path.to_string_lossy().replace('\\', "/"));
