@@ -500,6 +500,11 @@ async fn cjk_text_is_written_without_padding() {
     // exact path a "sparse Chinese" complaint would come from.
     tui.feed("你好小王很稀疏吗\r");
     tui.expect_output("稀疏", "the user echo").await;
+    // Wait for the turn to finish before asking the TUI to quit. While the
+    // response is in flight the event loop is not reading commands, so a
+    // `/quit` written immediately can be lost and the wait below times out.
+    tui.expect_output("response failed", "the turn to settle")
+        .await;
 
     let raw = tui.snapshot();
     // The composer repaints on every keystroke, so hanzi appear in the stream

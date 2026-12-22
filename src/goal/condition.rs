@@ -405,10 +405,13 @@ mod tests {
 
     #[tokio::test]
     async fn test_check_file_exists_found() {
-        let result = GoalCondition::FileExists { path: "/tmp".to_string() }
-            .check()
-            .await;
-        assert!(result.passed, "expected /tmp to exist");
+        let path = std::env::temp_dir();
+        let result = GoalCondition::FileExists {
+            path: path.to_string_lossy().to_string(),
+        }
+        .check()
+        .await;
+        assert!(result.passed, "expected {} to exist", path.display());
         assert_eq!(result.actual, "found");
     }
 
@@ -426,7 +429,7 @@ mod tests {
     #[tokio::test]
     async fn test_check_exit_code_zero() {
         let result = GoalCondition::ExitCode {
-            command: "true".to_string(),
+            command: "exit 0".to_string(),
             expected: None,
         }
         .check()
@@ -437,7 +440,7 @@ mod tests {
     #[tokio::test]
     async fn test_check_exit_code_nonzero() {
         let result = GoalCondition::ExitCode {
-            command: "false".to_string(),
+            command: "exit 1".to_string(),
             expected: None,
         }
         .check()

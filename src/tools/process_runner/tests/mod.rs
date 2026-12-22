@@ -31,6 +31,23 @@ fn argv(parts: &[&str]) -> ProcessRequest {
     }
 }
 
+/// A shell request whose command is valid on the host: `/bin/sh -c` on Unix,
+/// `cmd /C` on Windows. The tests below exercise the process runner, not the
+/// shell tool, so they only need a portable one-line command.
+fn shell_request(command: &str) -> ProcessRequest {
+    let parts = if cfg!(windows) {
+        let shell = std::env::var("ComSpec").unwrap_or_else(|_| "cmd.exe".to_string());
+        vec![shell, "/C".to_string(), command.to_string()]
+    } else {
+        vec!["/bin/sh".to_string(), "-c".to_string(), command.to_string()]
+    };
+    ProcessRequest {
+        argv: parts,
+        timeout: Some(Duration::from_secs(10)),
+        ..Default::default()
+    }
+}
+
 /// The fence descriptor is platform-neutral (`WriteFence::new` computes
 /// the protected carve-outs for every runner), so its shape is asserted
 /// here rather than only in the per-platform fence modules.
@@ -80,7 +97,7 @@ fn write_fence_new_computes_protected_paths() {
 #[tokio::test]
 async fn test_run_captures_stdout() {
     let out = StdProcessRunner
-        .run(&argv(&["/bin/echo", "hello"]))
+        .run(&shell_request("echo hello"))
         .await
         .unwrap();
     assert!(out.success());
@@ -89,10 +106,12 @@ async fn test_run_captures_stdout() {
 
 #[tokio::test]
 async fn test_run_captures_stderr_and_exit_code() {
-    let out = StdProcessRunner
-        .run(&argv(&["/bin/sh", "-c", "echo err 1>&2; exit 3"]))
-        .await
-        .unwrap();
+    let command = if cfg!(windows) {
+        "echo err 1>&2 & exit 3"
+    } else {
+        "echo err 1>&2; exit 3"
+    };
+    let out = StdProcessRunner.run(&shell_request(command)).await.unwrap();
     assert!(!out.success());
     assert_eq!(out.exit_code(), Some(3));
     // Normal exit: no terminating signal, not a timeout.
@@ -117,6 +136,7 @@ async fn run_reports_signal_when_child_is_killed() {
     assert!(!out.timed_out);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn run_collect_timeout_kills_backgrounded_descendants() {
     // Unfenced spawn: `sleep 30` is backgrounded by sh. Without the
@@ -156,9 +176,10 @@ async fn run_collect_timeout_kills_backgrounded_descendants() {
 #[tokio::test]
 async fn test_run_cwd() {
     let tmp = tempfile::tempdir().unwrap();
+    let command = if cfg!(windows) { "cd" } else { "pwd" };
     let req = ProcessRequest {
         cwd: Some(tmp.path().to_path_buf()),
-        ..argv(&["/bin/pwd"])
+        ..shell_request(command)
     };
     let out = StdProcessRunner.run(&req).await.unwrap();
     assert_eq!(
@@ -169,10 +190,11 @@ async fn test_run_cwd() {
 
 #[tokio::test]
 async fn test_run_env_clear_and_env() {
+    let command = if cfg!(windows) { "set" } else { "env" };
     let req = ProcessRequest {
         env_clear: true,
         env: HashMap::from([("FOO".to_string(), "bar".to_string())]),
-        ..argv(&["/usr/bin/env"])
+        ..shell_request(command)
     };
     let out = StdProcessRunner.run(&req).await.unwrap();
     assert!(out.stdout_string().contains("FOO=bar"));
@@ -182,9 +204,10 @@ async fn test_run_env_clear_and_env() {
 
 #[tokio::test]
 async fn test_run_stdin_piped() {
+    let command = if cfg!(windows) { "sort" } else { "cat" };
     let req = ProcessRequest {
         stdin: Some(b"ping\n".to_vec()),
-        ..argv(&["/bin/cat"])
+        ..shell_request(command)
     };
     let out = StdProcessRunner.run(&req).await.unwrap();
     assert!(out.success());
@@ -193,9 +216,14 @@ async fn test_run_stdin_piped() {
 
 #[tokio::test]
 async fn test_run_timeout() {
+    let command = if cfg!(windows) {
+        "ping -n 6 127.0.0.1 >NUL 2>NUL"
+    } else {
+        "sleep 5"
+    };
     let req = ProcessRequest {
-        timeout: Some(Duration::from_millis(100)),
-        ..argv(&["/bin/sleep", "5"])
+        timeout: Some(Duration::from_millis(500)),
+        ..shell_request(command)
     };
     let err = StdProcessRunner.run(&req).await.unwrap_err();
     assert!(matches!(err, ProcessError::Timeout { .. }));
@@ -211,7 +239,7 @@ async fn test_run_empty_argv() {
 #[tokio::test]
 async fn test_spawn_and_wait() {
     let mut child = StdProcessRunner
-        .spawn(&argv(&["/bin/echo", "hi"]))
+        .spawn(&shell_request("echo hi"))
         .await
         .unwrap();
     assert!(child.id().is_some());
@@ -223,7 +251,7 @@ async fn test_spawn_and_wait() {
 async fn test_pre_exec_does_not_break_basic_run() {
     let req = ProcessRequest {
         pre_exec: Some(Arc::new(|| Ok(()))),
-        ..argv(&["/bin/echo", "ok"])
+        ..shell_request("echo ok")
     };
     let out = StdProcessRunner.run(&req).await.unwrap();
     assert!(out.success());

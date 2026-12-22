@@ -85,11 +85,16 @@ async fn test_oversized_tool_output_spills_to_workspace_file() {
         .collect();
     assert_eq!(files.len(), 1);
     let on_disk = std::fs::read_to_string(files[0].path()).unwrap();
-    assert_eq!(
-        on_disk.trim_end_matches(['\r', '\n']).len(),
-        40_000,
-        "the spill file keeps all 40 KB of output"
+    let payload = on_disk.trim_end_matches(['\r', '\n']);
+    // The Windows PowerShell tool prefixes its result with an exit-code
+    // header and trims stdout; the Unix shell tool returns raw stdout.
+    let body = payload.strip_prefix("Exit code: 0\n\n").unwrap_or(payload);
+    assert_eq!(body.len(), 40_000, "the spill file keeps all 40 KB of output");
+    assert!(
+        body.bytes().all(|b| b == b'x'),
+        "the spill file keeps the full payload, not a preview"
     );
+    #[cfg(not(windows))]
     assert!(
         on_disk.ends_with('\n'),
         "the command output ends with a newline: {:?}",

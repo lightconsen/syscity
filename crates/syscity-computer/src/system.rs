@@ -389,7 +389,12 @@ impl SystemMonitor {
                 ComputerError::ProcessNotFound(format!("Process {} not found", target_pid))
             })?;
 
-        let signal = if force { Signal::Kill } else { Signal::Term };
+        // sysinfo exposes only `Kill` on Windows; `Term` reports unsupported.
+        let signal = if force || cfg!(windows) {
+            Signal::Kill
+        } else {
+            Signal::Term
+        };
 
         match process.kill_with(signal) {
             Some(true) => Ok(target_pid),
@@ -476,11 +481,18 @@ mod tests {
 
     #[tokio::test]
     async fn test_kill_process_spawn_and_kill() {
-        // Spawn a sleep process
-        let mut child = tokio::process::Command::new("sleep")
-            .arg("30")
-            .spawn()
-            .expect("failed to spawn sleep");
+        // Spawn a long-running process using a platform-native command.
+        let mut child = if cfg!(windows) {
+            tokio::process::Command::new("powershell.exe")
+                .args(["-NoProfile", "-Command", "Start-Sleep -Seconds 30"])
+                .spawn()
+                .expect("failed to spawn powershell sleep")
+        } else {
+            tokio::process::Command::new("sleep")
+                .arg("30")
+                .spawn()
+                .expect("failed to spawn sleep")
+        };
 
         let pid = child.id().unwrap();
 

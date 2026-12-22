@@ -96,6 +96,8 @@ jobs:
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          cache-on-failure: true
 
       - name: Check formatting
         run: cargo fmt -- --check
@@ -190,7 +192,6 @@ jobs:
   windows-cross-check:
     name: Windows Cross Check
     runs-on: ubuntu-latest
-    needs: check
     # Drafts skip the expensive half; the cheap jobs below still run.
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     timeout-minutes: 30
@@ -217,6 +218,8 @@ jobs:
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          cache-on-failure: true
 
       # Until `windows` below was added, this was the only job that compiled
       # the `cfg(target_os = "windows")` modules under the `gnu` target. The
@@ -241,14 +244,22 @@ jobs:
     # target) and never runs a Windows toolchain. This job is the real MSVC
     # target, on a Windows host — the same target the release pipeline ships.
     #
-    # `--all-features` to match the Linux `Check` job. That pulls llama-cpp-2,
-    # which is the slow part; if this job's wall clock ever needs cutting,
-    # drop `local-embeddings` first — it has nothing to do with Windows.
+    # Tests run with every feature except `local-embeddings`: llama-cpp-2 is
+    # the slowest dependency to build on Windows and has nothing to do with
+    # Windows-specific behavior; the Linux `Check` job still covers
+    # `--all-features`.
     runs-on: windows-latest
-    needs: check
     # Drafts skip the expensive half; the cheap jobs below still run.
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     timeout-minutes: 180
+    env:
+      # Keep these profile settings at job level so every test step shares the
+      # same build artifacts. Debuginfo is off to shrink PDBs and link
+      # time/memory; 3 parallel jobs is safe with debug=0.
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_BUILD_JOBS: "3"
+      WINDOWS_TEST_FEATURES: "all-channels,mobile,web,cloud,browser,plugins,hot-reload,vision,pgvector,sqlite-vec,embedded-assets,keyring"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
@@ -288,6 +299,8 @@ jobs:
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          cache-on-failure: true
 
       - name: Ensure ffmpeg is available
         shell: pwsh
@@ -296,12 +309,9 @@ jobs:
             choco install ffmpeg -y --no-progress
           }
 
-      - name: Check
-        run: cargo check --all-features
-
       - name: Run unit and integration tests
         shell: bash
-        run: "cargo test --all-features -- --skip e2e:: --nocapture"
+        run: "cargo test --no-default-features --features \"$WINDOWS_TEST_FEATURES\" -- --skip e2e:: --nocapture"
 
       - name: Run syscity-computer crate tests
         shell: bash
@@ -309,7 +319,7 @@ jobs:
 
       - name: Run doc tests
         shell: bash
-        run: cargo test --doc --all-features
+        run: "cargo test --doc --no-default-features --features \"$WINDOWS_TEST_FEATURES\""
 
       - name: Run portable E2E tests (mock + no-provider)
         shell: bash
@@ -318,7 +328,7 @@ jobs:
         # required steps below. Hooks/goals run through the platform shell
         # (PowerShell on Windows); all tool/file/MCP/spill fixtures are portable.
         run: |
-          cargo test --all-features --test e2e_test -- \
+          cargo test --no-default-features --features "$WINDOWS_TEST_FEATURES" --test e2e_test -- \
             --skip browser_chat_tests \
             --skip computer_calculator_tests \
             --skip computer_tests \
@@ -329,18 +339,17 @@ jobs:
         shell: bash
         env:
           SYSCITY_REQUIRE_CHROME: "1"
-        run: "cargo test --all-features --test e2e_test -- e2e::browser_chat_tests:: --test-threads=1"
+        run: "cargo test --no-default-features --features \"$WINDOWS_TEST_FEATURES\" --test e2e_test -- e2e::browser_chat_tests:: --test-threads=1"
 
       - name: Run screen recorder tests (ffmpeg required)
         shell: bash
-        run: "cargo test --all-features --test e2e_test -- e2e::screen_recorder_tests:: --ignored --test-threads=1"
+        run: "cargo test --no-default-features --features \"$WINDOWS_TEST_FEATURES\" --test e2e_test -- e2e::screen_recorder_tests:: --ignored --test-threads=1"
 
   windows-qualification:
     name: Windows Live Qualification
     # Native Win32/UIA/SendInput checks stay separate from the portable test
     # matrix above: they need the worker binary and an interactive desktop.
     runs-on: windows-latest
-    needs: check
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     timeout-minutes: 90
     steps:
@@ -356,6 +365,8 @@ jobs:
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          cache-on-failure: true
 
       - name: Verify Windows UIA worker sidecar config
         shell: pwsh
@@ -417,6 +428,8 @@ jobs:
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          cache-on-failure: true
 
       - name: Run Linux native live qualification (Xvfb + AT-SPI + GTK fixture)
         # Real gate: missing Xvfb/RandR/AT-SPI/GTK prerequisites fail instead
@@ -473,6 +486,8 @@ jobs:
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          cache-on-failure: true
 
       - name: Link the release binary
         run: |
@@ -531,6 +546,8 @@ jobs:
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          cache-on-failure: true
 
       - name: Verify python3 (for MCP E2E tests)
         run: python3 --version
@@ -632,6 +649,8 @@ jobs:
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          cache-on-failure: true
 
       - name: Run tests
         run: "cargo test --all-features -- --skip e2e:: --nocapture"
@@ -665,8 +684,9 @@ jobs:
   build:
     name: Build
     # The one combination nothing else covers: **default** features on Linux.
-    # `check` compiles all-features on Ubuntu, `windows` does the same on
-    # Windows, and `test-macos` does it on macOS after a merge.
+    # `check` compiles all-features on Ubuntu, `windows` does all features
+    # except `local-embeddings` on Windows, and `test-macos` does all-features
+    # on macOS after a merge.
     #
     # The macOS arm was dropped here rather than kept as a default-features
     # compile check: it would re-verify a feature set `test-macos` already
@@ -720,6 +740,8 @@ jobs:
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          cache-on-failure: true
 
       - name: Check
         run: cargo check
@@ -799,6 +821,8 @@ jobs:
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          cache-on-failure: true
 
       # Both the wrapper warm-up below and `cargo tauri android build` start
       # Gradle from `JAVA_HOME`/`PATH`, so this must come first.
@@ -944,6 +968,8 @@ jobs:
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          cache-on-failure: true
 
       - name: Install Tauri CLI
         # See the android job's note: `--locked` pins minisign 0.10.0.
@@ -1029,6 +1055,8 @@ jobs:
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          cache-on-failure: true
 
       - name: Run cargo audit
         uses: actions-rust-lang/audit@72c09e02f132669d52284a3323acdb503cfc1a24 # v1
