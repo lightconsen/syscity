@@ -33,7 +33,15 @@ fn script(name: &str) -> PathBuf {
 fn run(name: &str, args: &[&str]) -> (bool, String) {
     let path = script(name);
     assert!(path.is_file(), "{name} is missing — the gate itself was deleted");
-    let out = Command::new(&path)
+    let mut command = if cfg!(windows) {
+        let mut cmd = Command::new("bash");
+        // Git Bash wants forward slashes when handed a Windows path.
+        cmd.arg(path.to_string_lossy().replace('\\', "/"));
+        cmd
+    } else {
+        Command::new(&path)
+    };
+    let out = command
         .args(args)
         .current_dir(repo_root())
         .output()
