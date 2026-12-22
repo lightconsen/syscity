@@ -27,19 +27,19 @@ function Write-FixtureState([string]$Line) {
 }
 
 if ($Cover) {
-    $cover = New-Object System.Windows.Forms.Form
-    $cover.Text = "Syscity Win Fixture Cover"
-    $cover.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual
-    $cover.Location = New-Object System.Drawing.Point(20, 20)
-    $cover.Size = New-Object System.Drawing.Size(720, 680)
-    $cover.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::None
-    $cover.ShowInTaskbar = $false
-    $cover.TopMost = $true
-    $cover.BackColor = [System.Drawing.Color]::White
-    $cover.Add_Shown({
+    $coverForm = New-Object System.Windows.Forms.Form
+    $coverForm.Text = "Syscity Win Fixture Cover"
+    $coverForm.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual
+    $coverForm.Location = New-Object System.Drawing.Point(20, 20)
+    $coverForm.Size = New-Object System.Drawing.Size(720, 680)
+    $coverForm.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::None
+    $coverForm.ShowInTaskbar = $false
+    $coverForm.TopMost = $true
+    $coverForm.BackColor = [System.Drawing.Color]::White
+    $coverForm.Add_Shown({
         Write-FixtureState "cover_ready pid=$PID"
     })
-    [System.Windows.Forms.Application]::Run($cover)
+    [System.Windows.Forms.Application]::Run($coverForm)
     exit 0
 }
 
