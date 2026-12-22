@@ -373,6 +373,7 @@ fn live_atspi_worker_handshakes_or_reports_skip_reason() {
 }
 
 const GTK_FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/gtk_fixture.py");
+const QT_FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/qt_fixture.py");
 
 struct FixtureProcess(Child);
 
@@ -398,6 +399,32 @@ fn python_has_gtk() -> bool {
         .stderr(Stdio::null())
         .status()
         .is_ok_and(|status| status.success())
+}
+
+fn python_has_qt() -> bool {
+    Command::new("python3")
+        .args(["-c", "from PyQt5 import QtWidgets"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+fn spawn_qt_fixture(state: &Path) -> FixtureProcess {
+    let mut command = Command::new("python3");
+    command
+        .arg(QT_FIXTURE)
+        .arg("--state")
+        .arg(state)
+        .env_remove("NO_AT_BRIDGE")
+        .env("QT_LINUX_ACCESSIBILITY_ALWAYS_ON", "1")
+        .env("QT_ACCESSIBILITY", "1")
+        .env("GNOME_ACCESSIBILITY", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit());
+    FixtureProcess(command.spawn().expect("spawn Qt fixture"))
 }
 
 fn spawn_gtk_fixture(state: &Path, cover: bool) -> FixtureProcess {
@@ -621,6 +648,34 @@ async fn live_gtk_fixture_actions_atspi_and_occlusion() {
     assert!(pressed.success, "AT-SPI Press failed: {pressed:?}");
     wait_state(&state_path, "press count=1", Duration::from_secs(2));
     println!("[LIVE GTK] AT-SPI Press ok");
+
+    let roots = wait_fixture_label(&adapter, &target_pid, "Input Field", &state_path).await;
+    let input_field = find_label(&roots, "Input Field").expect("Input Field for focus");
+    let focus_target = adapter
+        .resolve_target(&ClickTarget::ElementId(input_field.id.clone()))
+        .await
+        .expect("resolve AT-SPI focus target");
+    let focused = adapter
+        .perform_ax_action(&focus_target, AxAction::Focus)
+        .await
+        .expect("AT-SPI Focus result");
+    assert!(focused.success, "AT-SPI Focus failed: {focused:?}");
+    wait_state(&state_path, "focus input", Duration::from_secs(2));
+    println!("[LIVE GTK] AT-SPI Focus ok");
+
+    let roots = wait_fixture_label(&adapter, &target_pid, "Deep Press", &state_path).await;
+    let deep_button = find_label(&roots, "Deep Press").expect("Deep Press button");
+    let deep_target = adapter
+        .resolve_target(&ClickTarget::ElementId(deep_button.id.clone()))
+        .await
+        .expect("resolve deep AT-SPI button");
+    let deep_pressed = adapter
+        .perform_ax_action(&deep_target, AxAction::Press)
+        .await
+        .expect("AT-SPI deep Press result");
+    assert!(deep_pressed.success, "AT-SPI deep Press failed: {deep_pressed:?}");
+    wait_state(&state_path, "deep press", Duration::from_secs(2));
+    println!("[LIVE GTK] deep tree readback/Press ok");
 
     let password = find_protected(&roots).expect("protected password entry in AT-SPI tree");
     let password_target = adapter
@@ -889,4 +944,80 @@ async fn live_gtk_fixture_actions_atspi_and_occlusion() {
         "preflight refusal must not dispatch input"
     );
     println!("[LIVE GTK] separate-process occlusion refused");
+}
+
+/// Live Qt5 AT-SPI qualification: a non-GTK toolkit's accessible tree and
+/// semantic Press action must work through the same adapter path.
+#[tokio::test]
+async fn live_qt_fixture_atspi_tree_and_press() {
+    if !cfg!(target_os = "linux") {
+        skip_live(
+            "SYSCITY_REQUIRE_LIVE_X11",
+            format!("Qt fixture live test needs Linux, host is {}", std::env::consts::OS),
+        );
+        return;
+    }
+    if std::env::var("DISPLAY")
+        .ok()
+        .filter(|d| !d.trim().is_empty())
+        .is_none()
+    {
+        skip_live("SYSCITY_REQUIRE_LIVE_X11", "Qt fixture test: DISPLAY is not set".to_string());
+        return;
+    }
+    let atspi_env = AtspiEnvironment::from_env();
+    let atspi_problems = atspi_env.problems();
+    if !atspi_problems.is_empty() {
+        skip_live(
+            "SYSCITY_REQUIRE_LIVE_ATSPI",
+            format!("Qt fixture test: AT-SPI prerequisites missing: {}", atspi_problems.join("; ")),
+        );
+        return;
+    }
+    if !command_on_path("python3") || !python_has_qt() {
+        skip_live(
+            "SYSCITY_REQUIRE_LIVE_QT",
+            "Qt fixture test: python3 cannot import PyQt5".to_string(),
+        );
+        return;
+    }
+    let native = LinuxNativeBackend::connect();
+    if !native.is_available() {
+        skip_live(
+            "SYSCITY_REQUIRE_LIVE_X11",
+            format!(
+                "Qt fixture test: native X11 backend unavailable: {}",
+                native
+                    .diagnostics()
+                    .error
+                    .as_deref()
+                    .unwrap_or("no reason reported")
+            ),
+        );
+        return;
+    }
+    let workspace = tempfile::tempdir().expect("Qt fixture adapter workspace");
+    let adapter = X11ComputerAdapter::with_native(
+        Arc::new(NativePlatformBackend::new(workspace.path())),
+        Arc::new(native),
+        Arc::new(ObservationTracker::new()),
+    );
+    let state_dir = tempfile::tempdir().expect("Qt fixture state dir");
+    let state_path = state_dir.path().join("qt.log");
+    let fixture = spawn_qt_fixture(&state_path);
+    let fixture_pid = fixture.0.id().to_string();
+    wait_state(&state_path, "ready pid=", Duration::from_secs(10));
+    let roots = wait_fixture_label(&adapter, &fixture_pid, "Qt Press Me", &state_path).await;
+    let button = find_label(&roots, "Qt Press Me").expect("Qt Press Me button");
+    let target = adapter
+        .resolve_target(&ClickTarget::ElementId(button.id.clone()))
+        .await
+        .expect("resolve Qt AT-SPI button");
+    let pressed = adapter
+        .perform_ax_action(&target, AxAction::Press)
+        .await
+        .expect("Qt AT-SPI Press result");
+    assert!(pressed.success, "Qt AT-SPI Press failed: {pressed:?}");
+    wait_state(&state_path, "qt_press count=1", Duration::from_secs(3));
+    println!("[LIVE QT] AT-SPI tree readback and Press ok");
 }

@@ -10,11 +10,13 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use syscity_computer::app_scope::AppAllowlist;
 use syscity_computer::backend::NativePlatformBackend;
 use syscity_computer::platform_windows::WindowsComputerAdapter;
+use syscity_computer::session::{ComputerSession, SessionConfig};
 use syscity_computer::{
-    ActionEffect, AxAction, ClickTarget, ComputerAdapter, DesktopAction, MouseButton, Point,
-    UiElement,
+    ActionEffect, AxAction, ClickTarget, ComputerAdapter, DeliveryMode, DesktopAction, MouseButton,
+    Point, PreflightRequest, PreflightVerdict, Rung, ScrollDirection, UiElement,
 };
 
 const APP_TITLE: &str = "Syscity Win Fixture Target";
@@ -46,6 +48,21 @@ fn spawn_fixture(state: &Path) -> FixtureProcess {
         .stderr(Stdio::inherit())
         .spawn()
         .expect("spawn WinForms fixture");
+    FixtureProcess(child)
+}
+
+fn spawn_cover_fixture(state: &Path) -> FixtureProcess {
+    let child = Command::new("powershell.exe")
+        .args(["-NoProfile", "-STA", "-ExecutionPolicy", "Bypass", "-File"])
+        .arg(fixture_script())
+        .arg("-StatePath")
+        .arg(state)
+        .arg("-Cover")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn WinForms cover fixture");
     FixtureProcess(child)
 }
 
@@ -217,7 +234,8 @@ async fn live_windows_fixture_actions_uia_and_worker_restart() {
     wait_state(&state_path, "ready pid=", Duration::from_secs(30));
     tokio::time::sleep(Duration::from_millis(500)).await;
 
-    let adapter = WindowsComputerAdapter::new(Arc::new(NativePlatformBackend::new(dir.path())));
+    let adapter =
+        Arc::new(WindowsComputerAdapter::new(Arc::new(NativePlatformBackend::new(dir.path()))));
 
     let shot = adapter
         .screenshot(None)
@@ -297,6 +315,118 @@ async fn live_windows_fixture_actions_uia_and_worker_restart() {
     assert!(set_value.success, "native UIA SetValue failed: {set_value:?}");
     wait_state(&state_path, "text=semantic", Duration::from_secs(3));
     println!("[LIVE WIN] native UIA SetValue ok");
+
+    let roots = wait_tree(&adapter, "Input Field", &state_path).await;
+    let input_field = find_label(&roots, "Input Field").expect("Input Field for focus");
+    let focus_target = adapter
+        .resolve_target(&ClickTarget::ElementId(input_field.id.clone()))
+        .await
+        .expect("resolve focus target");
+    let focused = adapter
+        .perform_ax_action(&focus_target, AxAction::Focus)
+        .await
+        .expect("native UIA Focus result");
+    assert!(focused.success, "native UIA Focus failed: {focused:?}");
+    wait_state(&state_path, "focus input", Duration::from_secs(3));
+    println!("[LIVE WIN] native UIA Focus ok");
+
+    let roots = wait_tree(&adapter, "Item One", &state_path).await;
+    let item_one = find_label(&roots, "Item One").expect("Item One list item");
+    let item_one_target = adapter
+        .resolve_target(&ClickTarget::ElementId(item_one.id.clone()))
+        .await
+        .expect("resolve Item One");
+    let selected = adapter
+        .perform_ax_action(&item_one_target, AxAction::Select)
+        .await
+        .expect("native UIA Select result");
+    assert!(selected.success, "native UIA Select failed: {selected:?}");
+    wait_state(&state_path, "selection indexes=0", Duration::from_secs(3));
+
+    let roots = wait_tree(&adapter, "Item Two", &state_path).await;
+    let item_two = find_label(&roots, "Item Two").expect("Item Two list item");
+    let item_two_target = adapter
+        .resolve_target(&ClickTarget::ElementId(item_two.id.clone()))
+        .await
+        .expect("resolve Item Two");
+    let added = adapter
+        .perform_ax_action(&item_two_target, AxAction::AddToSelection)
+        .await
+        .expect("native UIA AddToSelection result");
+    assert!(added.success, "native UIA AddToSelection failed: {added:?}");
+    wait_state(&state_path, "selection indexes=0,1", Duration::from_secs(3));
+
+    let roots = wait_tree(&adapter, "Item One", &state_path).await;
+    let item_one = find_label(&roots, "Item One").expect("Item One for remove");
+    let item_one_target = adapter
+        .resolve_target(&ClickTarget::ElementId(item_one.id.clone()))
+        .await
+        .expect("resolve Item One for remove");
+    let removed = adapter
+        .perform_ax_action(&item_one_target, AxAction::RemoveFromSelection)
+        .await
+        .expect("native UIA RemoveFromSelection result");
+    assert!(removed.success, "native UIA RemoveFromSelection failed: {removed:?}");
+    wait_state(&state_path, "selection indexes=1", Duration::from_secs(3));
+    println!("[LIVE WIN] native UIA selection actions ok");
+
+    let roots = wait_tree(&adapter, "Expand Combo", &state_path).await;
+    let combo = find_label(&roots, "Expand Combo").expect("Expand Combo");
+    let combo_target = adapter
+        .resolve_target(&ClickTarget::ElementId(combo.id.clone()))
+        .await
+        .expect("resolve Expand Combo");
+    let expanded = adapter
+        .perform_ax_action(&combo_target, AxAction::Expand)
+        .await
+        .expect("native UIA Expand result");
+    assert!(expanded.success, "native UIA Expand failed: {expanded:?}");
+    wait_state(&state_path, "expand opened", Duration::from_secs(3));
+
+    let roots = wait_tree(&adapter, "Expand Combo", &state_path).await;
+    let combo = find_label(&roots, "Expand Combo").expect("Expand Combo for collapse");
+    let combo_target = adapter
+        .resolve_target(&ClickTarget::ElementId(combo.id.clone()))
+        .await
+        .expect("resolve Expand Combo for collapse");
+    let collapsed = adapter
+        .perform_ax_action(&combo_target, AxAction::Collapse)
+        .await
+        .expect("native UIA Collapse result");
+    assert!(collapsed.success, "native UIA Collapse failed: {collapsed:?}");
+    println!("[LIVE WIN] native UIA Expand/Collapse ok");
+
+    let roots = wait_tree(&adapter, "Range Slider", &state_path).await;
+    let slider = find_label(&roots, "Range Slider").expect("Range Slider");
+    let slider_target = adapter
+        .resolve_target(&ClickTarget::ElementId(slider.id.clone()))
+        .await
+        .expect("resolve Range Slider");
+    let range_set = adapter
+        .perform_ax_action(&slider_target, AxAction::SetValue { value: "60".to_string() })
+        .await
+        .expect("native UIA RangeValue SetValue result");
+    assert!(range_set.success, "native UIA RangeValue SetValue failed: {range_set:?}");
+    wait_state(&state_path, "range value=60", Duration::from_secs(3));
+    println!("[LIVE WIN] native UIA RangeValue SetValue ok");
+
+    let roots = wait_tree(&adapter, "Scroll List", &state_path).await;
+    let scroll_list = find_label(&roots, "Scroll List").expect("Scroll List");
+    let scroll_target = adapter
+        .resolve_target(&ClickTarget::ElementId(scroll_list.id.clone()))
+        .await
+        .expect("resolve Scroll List");
+    let scrolled = adapter
+        .perform_ax_action(
+            &scroll_target,
+            AxAction::Scroll {
+                direction: ScrollDirection::Down,
+            },
+        )
+        .await
+        .expect("native UIA Scroll result");
+    assert!(scrolled.success, "native UIA Scroll failed: {scrolled:?}");
+    println!("[LIVE WIN] native UIA Scroll ok");
 
     let rename = find_label(&roots, "Rename Target").expect("Rename Target button");
     let rename_center = rename.center().expect("rename center");
@@ -503,5 +633,149 @@ async fn live_windows_fixture_actions_uia_and_worker_restart() {
     wait_window_title(&adapter, "Syscity Win Fixture Secondary", false).await;
     println!("[LIVE WIN] secondary window activate/close ok");
 
+    // A topmost cover process must make the target's pixel rung refuse as
+    // occluded, with the occluder named and no input dispatched.
+    let cover_state = dir.path().join("cover-state.log");
+    let cover = spawn_cover_fixture(&cover_state);
+    wait_state(&cover_state, "cover_ready", Duration::from_secs(30));
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let roots = wait_tree(&adapter, "Press Me Changed", &state_path).await;
+    let covered = find_label(&roots, "Press Me Changed").expect("covered button");
+    let covered_center = covered.center().expect("covered button center");
+    let covered_target = adapter
+        .resolve_target(&ClickTarget::ElementId(covered.id.clone()))
+        .await
+        .expect("resolve covered target");
+    let binding = adapter
+        .observation_binding()
+        .expect("Windows observation binding");
+    let request = PreflightRequest {
+        action: DesktopAction::Click {
+            target: ClickTarget::Coordinate(covered_center),
+            button: MouseButton::Left,
+        },
+        target: Some(covered_target),
+        binding: Some(binding),
+        expected_epoch: adapter.mutation_epoch(),
+        current_epoch: Some(adapter.mutation_epoch()),
+        delivery: DeliveryMode::Foreground,
+        rung: Some(Rung::Pixel),
+        session_id: None,
+        sensitive: false,
+    };
+    let verdict = adapter
+        .preflight(&request)
+        .await
+        .expect("Windows preflight");
+    match &verdict {
+        PreflightVerdict::Refused(refusal) => {
+            assert_eq!(refusal.code, "occluded", "unexpected refusal: {refusal:?}");
+            assert!(
+                refusal.occluder.is_some(),
+                "occluded refusal must name the occluder: {refusal:?}"
+            );
+        }
+        PreflightVerdict::Proceed => panic!("covered Windows target was not refused"),
+    }
+    drop(cover);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    println!("[LIVE WIN] live preflight occlusion refused");
+
+    // The session-level app allowlist must refuse the fixture before any
+    // input is dispatched.
+    let session = ComputerSession::new(adapter.clone() as Arc<dyn ComputerAdapter>).with_config(
+        SessionConfig {
+            allow_apps: AppAllowlist::new(vec!["definitely-not-the-windows-fixture".to_string()]),
+            verify: false,
+            ..Default::default()
+        },
+    );
+    let roots = wait_tree(&adapter, "Press Me Changed", &state_path).await;
+    let button = find_label(&roots, "Press Me Changed").expect("button for allow_apps");
+    let outcome = session
+        .execute(DesktopAction::Click {
+            target: ClickTarget::ElementId(button.id.clone()),
+            button: MouseButton::Left,
+        })
+        .await
+        .expect("allow_apps refusal outcome");
+    assert!(!outcome.result.success, "allow_apps refusal unexpectedly succeeded");
+    assert!(
+        outcome.result.message.contains("allow_apps"),
+        "refusal should explain allow_apps: {}",
+        outcome.result.message
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        read_state(&state_path).matches("press count=").count(),
+        3,
+        "allow_apps refusal must not dispatch input"
+    );
+    println!("[LIVE WIN] session allow_apps refusal ok");
+
     drop(fixture);
+}
+
+#[tokio::test]
+#[ignore = "CI/manual live Windows qualification: needs interactive desktop"]
+async fn live_windows_forced_capture_backend_selection() {
+    let forced = std::env::var("SYSCITY_WINDOWS_CAPTURE")
+        .ok()
+        .map(|value| value.trim().to_ascii_lowercase())
+        .filter(|value| !value.is_empty());
+    let dir = tempfile::tempdir().expect("capture temp dir");
+    let adapter = WindowsComputerAdapter::new(Arc::new(NativePlatformBackend::new(dir.path())));
+    let result = adapter
+        .execute(DesktopAction::Screenshot { region: None })
+        .await;
+
+    let backend_of = |result: &syscity_computer::ActionResult| {
+        result
+            .data
+            .as_ref()
+            .and_then(|data| data.get("capture_backend"))
+            .and_then(|value| value.as_str())
+            .map(str::to_string)
+    };
+
+    match forced.as_deref() {
+        Some("gdi") => {
+            let result = result.expect("forced gdi capture must succeed");
+            assert!(result.success, "forced gdi capture failed: {result:?}");
+            assert_eq!(backend_of(&result).as_deref(), Some("gdi"));
+            println!("[LIVE WIN] forced capture backend gdi ok");
+        }
+        Some(expected @ ("dxgi" | "wgc")) => {
+            match result {
+                Ok(result) => {
+                    assert!(result.success, "forced {expected} capture failed: {result:?}");
+                    assert_eq!(
+                        backend_of(&result).as_deref(),
+                        Some(expected),
+                        "forced {expected} silently used another backend"
+                    );
+                    println!("[LIVE WIN] forced capture backend {expected} ok");
+                }
+                Err(error) => {
+                    let message = error.to_string().to_lowercase();
+                    assert!(
+                        message.contains("capture") || message.contains(expected),
+                        "forced {expected} failed with an unexpected error: {message}"
+                    );
+                    println!("[LIVE WIN] forced capture backend {expected} refused explicitly: {message}");
+                }
+            }
+        }
+        None => {
+            let result = result.expect("default capture must succeed");
+            assert!(result.success, "default capture failed: {result:?}");
+            let backend = backend_of(&result).expect("capture_backend metadata");
+            assert!(
+                matches!(backend.as_str(), "wgc" | "dxgi" | "gdi"),
+                "unexpected default capture backend: {backend}"
+            );
+            println!("[LIVE WIN] default capture backend {backend} ok");
+        }
+        Some(other) => panic!("unexpected SYSCITY_WINDOWS_CAPTURE value: {other}"),
+    }
 }

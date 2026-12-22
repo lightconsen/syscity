@@ -1,5 +1,6 @@
 param(
-    [Parameter(Mandatory = $true)][string]$StatePath
+    [Parameter(Mandatory = $true)][string]$StatePath,
+    [switch]$Cover
 )
 
 $ErrorActionPreference = "Stop"
@@ -25,12 +26,29 @@ function Write-FixtureState([string]$Line) {
     [System.IO.File]::AppendAllText($script:StatePath, "$Line`r`n")
 }
 
+if ($Cover) {
+    $cover = New-Object System.Windows.Forms.Form
+    $cover.Text = "Syscity Win Fixture Cover"
+    $cover.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual
+    $cover.Location = New-Object System.Drawing.Point(20, 20)
+    $cover.Size = New-Object System.Drawing.Size(720, 680)
+    $cover.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::None
+    $cover.ShowInTaskbar = $false
+    $cover.TopMost = $true
+    $cover.BackColor = [System.Drawing.Color]::White
+    $cover.Add_Shown({
+        Write-FixtureState "cover_ready pid=$PID"
+    })
+    [System.Windows.Forms.Application]::Run($cover)
+    exit 0
+}
+
 $script:form = New-Object System.Windows.Forms.Form
 $form = $script:form
 $form.Text = "Syscity Win Fixture Target"
 $form.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual
-$form.Location = New-Object System.Drawing.Point(180, 180)
-$form.Size = New-Object System.Drawing.Size(520, 400)
+$form.Location = New-Object System.Drawing.Point(40, 40)
+$form.Size = New-Object System.Drawing.Size(640, 600)
 $form.BackColor = [System.Drawing.Color]::WhiteSmoke
 
 $pressButton = New-Object System.Windows.Forms.Button
@@ -71,6 +89,9 @@ $inputField.Size = New-Object System.Drawing.Size(320, 26)
 $script:inputField = $inputField
 $inputField.Add_TextChanged({
     Write-FixtureState "text=$($script:inputField.Text)"
+})
+$inputField.Add_GotFocus({
+    Write-FixtureState "focus input"
 })
 
 $passwordField = New-Object System.Windows.Forms.TextBox
@@ -115,9 +136,66 @@ $toggleOption.Add_CheckedChanged({
     Write-FixtureState "toggle checked=$state"
 })
 
+
+$selectionList = New-Object System.Windows.Forms.ListBox
+$selectionList.AccessibleName = "Selection List"
+$selectionList.Location = New-Object System.Drawing.Point(20, 300)
+$selectionList.Size = New-Object System.Drawing.Size(180, 90)
+$selectionList.SelectionMode = [System.Windows.Forms.SelectionMode]::MultiExtended
+[void]$selectionList.Items.Add("Item One")
+[void]$selectionList.Items.Add("Item Two")
+$selectionList.Add_SelectedIndexChanged({
+    $selected = ($selectionList.SelectedIndices | ForEach-Object { $_ }) -join ","
+    Write-FixtureState "selection indexes=$selected"
+})
+$script:selectionList = $selectionList
+
+$expandCombo = New-Object System.Windows.Forms.ComboBox
+$expandCombo.AccessibleName = "Expand Combo"
+$expandCombo.Location = New-Object System.Drawing.Point(220, 300)
+$expandCombo.Size = New-Object System.Drawing.Size(180, 28)
+$expandCombo.DropDownStyle = [System.Windows.Forms.ComboBoxStyle]::DropDownList
+[void]$expandCombo.Items.Add("Closed")
+[void]$expandCombo.Items.Add("Open")
+$expandCombo.SelectedIndex = 0
+$expandCombo.Add_DropDown({
+    Write-FixtureState "expand opened"
+})
+$expandCombo.Add_SelectedIndexChanged({
+    Write-FixtureState "expand index=$($expandCombo.SelectedIndex)"
+})
+$script:expandCombo = $expandCombo
+
+$rangeSlider = New-Object System.Windows.Forms.TrackBar
+$rangeSlider.AccessibleName = "Range Slider"
+$rangeSlider.Location = New-Object System.Drawing.Point(20, 405)
+$rangeSlider.Size = New-Object System.Drawing.Size(300, 45)
+$rangeSlider.Minimum = 0
+$rangeSlider.Maximum = 100
+$rangeSlider.SmallChange = 5
+$rangeSlider.LargeChange = 20
+$rangeSlider.TickFrequency = 5
+$rangeSlider.Value = 25
+$rangeSlider.Add_ValueChanged({
+    Write-FixtureState "range value=$($rangeSlider.Value)"
+})
+$script:rangeSlider = $rangeSlider
+
+$scrollList = New-Object System.Windows.Forms.ListBox
+$scrollList.AccessibleName = "Scroll List"
+$scrollList.Location = New-Object System.Drawing.Point(340, 300)
+$scrollList.Size = New-Object System.Drawing.Size(260, 90)
+for ($i = 0; $i -lt 40; $i++) {
+    [void]$scrollList.Items.Add("Row $i")
+}
+$scrollList.Add_SelectedIndexChanged({
+    Write-FixtureState "scroll selection index=$($scrollList.SelectedIndex)"
+})
+$script:scrollList = $scrollList
+
 $form.Controls.AddRange(@(
     $pressButton, $renameButton, $countLabel, $inputField, $passwordField, $dragPanel,
-    $toggleOption
+    $toggleOption, $selectionList, $expandCombo, $rangeSlider, $scrollList
 ))
 
 $secondary = New-Object System.Windows.Forms.Form
