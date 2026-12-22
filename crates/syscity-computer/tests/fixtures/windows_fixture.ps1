@@ -13,6 +13,7 @@ using System.Runtime.InteropServices;
 public static class SyscityFixtureWin32 {
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
     [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
 }
 "@
 
@@ -36,10 +37,11 @@ if ($Cover) {
     $coverForm.ShowInTaskbar = $false
     $coverForm.TopMost = $true
     $coverForm.BackColor = [System.Drawing.Color]::White
-    $coverForm.Add_Shown({
-        Write-FixtureState "cover_ready pid=$PID"
-    })
-    [System.Windows.Forms.Application]::Run($coverForm)
+    $handle = $coverForm.Handle
+    # SW_SHOWNOACTIVATE: cover the target without stealing foreground focus.
+    [void][SyscityFixtureWin32]::ShowWindow($handle, 4)
+    Write-FixtureState "cover_ready pid=$PID"
+    [System.Windows.Forms.Application]::Run()
     exit 0
 }
 
