@@ -20,6 +20,7 @@ use syscity_computer::{
 };
 
 const APP_TITLE: &str = "Syscity Win Fixture Target";
+const WPF_TITLE: &str = "Syscity WPF Fixture Target";
 
 struct FixtureProcess(Child);
 
@@ -48,6 +49,27 @@ fn spawn_fixture(state: &Path) -> FixtureProcess {
         .stderr(Stdio::inherit())
         .spawn()
         .expect("spawn WinForms fixture");
+    FixtureProcess(child)
+}
+
+fn wpf_fixture_script() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join("windows_wpf_fixture.ps1")
+}
+
+fn spawn_wpf_fixture(state: &Path) -> FixtureProcess {
+    let child = Command::new("powershell.exe")
+        .args(["-NoProfile", "-STA", "-ExecutionPolicy", "Bypass", "-File"])
+        .arg(wpf_fixture_script())
+        .arg("-StatePath")
+        .arg(state)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn WPF fixture");
     FixtureProcess(child)
 }
 
@@ -198,15 +220,16 @@ async fn wait_window_flags(
     }
 }
 
-async fn wait_tree(
+async fn wait_tree_for(
     adapter: &WindowsComputerAdapter,
+    title: &str,
     label: &str,
     state_path: &Path,
 ) -> Vec<UiElement> {
     let deadline = Instant::now() + Duration::from_secs(12);
     let mut errors: Vec<String> = Vec::new();
     loop {
-        match adapter.read_ui_tree(Some(APP_TITLE)).await {
+        match adapter.read_ui_tree(Some(title)).await {
             Ok(roots) if find_label(&roots, label).is_some() => return roots,
             Ok(_) => errors.push(format!("label {label:?} not present yet")),
             Err(error) => errors.push(error.to_string()),
@@ -223,6 +246,14 @@ async fn wait_tree(
         }
         tokio::time::sleep(Duration::from_millis(150)).await;
     }
+}
+
+async fn wait_tree(
+    adapter: &WindowsComputerAdapter,
+    label: &str,
+    state_path: &Path,
+) -> Vec<UiElement> {
+    wait_tree_for(adapter, APP_TITLE, label, state_path).await
 }
 
 #[tokio::test]
@@ -381,65 +412,6 @@ async fn live_windows_fixture_actions_uia_and_worker_restart() {
         "RemoveFromSelection should be confirmed by UIA readback: {removed:?}"
     );
     println!("[LIVE WIN] native UIA selection actions ok");
-
-    let roots = wait_tree(&adapter, "Menu Root", &state_path).await;
-    let menu_root = find_label(&roots, "Menu Root").expect("Menu Root");
-    let menu_target = adapter
-        .resolve_target(&ClickTarget::ElementId(menu_root.id.clone()))
-        .await
-        .expect("resolve Menu Root");
-    let expanded = adapter
-        .perform_ax_action(&menu_target, AxAction::Expand)
-        .await
-        .expect("native UIA Expand result");
-    assert!(expanded.success, "native UIA Expand failed: {expanded:?}");
-    wait_state(&state_path, "expand opened", Duration::from_secs(3));
-
-    let roots = wait_tree(&adapter, "Menu Root", &state_path).await;
-    let menu_root = find_label(&roots, "Menu Root").expect("Menu Root for collapse");
-    let menu_target = adapter
-        .resolve_target(&ClickTarget::ElementId(menu_root.id.clone()))
-        .await
-        .expect("resolve Menu Root for collapse");
-    let collapsed = adapter
-        .perform_ax_action(&menu_target, AxAction::Collapse)
-        .await
-        .expect("native UIA Collapse result");
-    assert!(collapsed.success, "native UIA Collapse failed: {collapsed:?}");
-    wait_state(&state_path, "expand collapsed", Duration::from_secs(3));
-    println!("[LIVE WIN] native UIA Expand/Collapse ok");
-
-    let roots = wait_tree(&adapter, "Range Slider", &state_path).await;
-    let slider = find_label(&roots, "Range Slider").expect("Range Slider");
-    let slider_target = adapter
-        .resolve_target(&ClickTarget::ElementId(slider.id.clone()))
-        .await
-        .expect("resolve Range Slider");
-    let range_set = adapter
-        .perform_ax_action(&slider_target, AxAction::SetValue { value: "60".to_string() })
-        .await
-        .expect("native UIA RangeValue SetValue result");
-    assert!(range_set.success, "native UIA RangeValue SetValue failed: {range_set:?}");
-    wait_state(&state_path, "range value=60", Duration::from_secs(3));
-    println!("[LIVE WIN] native UIA RangeValue SetValue ok");
-
-    let roots = wait_tree(&adapter, "Scroll List", &state_path).await;
-    let scroll_list = find_label(&roots, "Scroll List").expect("Scroll List");
-    let scroll_target = adapter
-        .resolve_target(&ClickTarget::ElementId(scroll_list.id.clone()))
-        .await
-        .expect("resolve Scroll List");
-    let scrolled = adapter
-        .perform_ax_action(
-            &scroll_target,
-            AxAction::Scroll {
-                direction: ScrollDirection::Down,
-            },
-        )
-        .await
-        .expect("native UIA Scroll result");
-    assert!(scrolled.success, "native UIA Scroll failed: {scrolled:?}");
-    println!("[LIVE WIN] native UIA Scroll ok");
 
     let rename = find_label(&roots, "Rename Target").expect("Rename Target button");
     let rename_center = rename.center().expect("rename center");
@@ -725,6 +697,150 @@ async fn live_windows_fixture_actions_uia_and_worker_restart() {
         "allow_apps refusal must not dispatch input"
     );
     println!("[LIVE WIN] session allow_apps refusal ok");
+
+    drop(fixture);
+}
+
+#[tokio::test]
+#[ignore = "CI/manual live Windows qualification: needs interactive desktop and built syscity-uia-worker"]
+async fn live_windows_wpf_fixture_semantic_actions() {
+    let dir = tempfile::tempdir().expect("WPF fixture temp dir");
+    let state_path = dir.path().join("wpf-state.log");
+    let fixture = spawn_wpf_fixture(&state_path);
+    wait_state(&state_path, "wpf_ready pid=", Duration::from_secs(30));
+    tokio::time::sleep(Duration::from_millis(400)).await;
+
+    let adapter =
+        Arc::new(WindowsComputerAdapter::new(Arc::new(NativePlatformBackend::new(dir.path()))));
+
+    let roots = wait_tree_for(&adapter, WPF_TITLE, "WPF Press Me", &state_path).await;
+    let button = find_label(&roots, "WPF Press Me").expect("WPF Press Me button");
+    let button_target = adapter
+        .resolve_target(&ClickTarget::ElementId(button.id.clone()))
+        .await
+        .expect("resolve WPF button");
+    let pressed = adapter
+        .perform_ax_action(&button_target, AxAction::Press)
+        .await
+        .expect("WPF UIA Press result");
+    assert!(pressed.success, "WPF UIA Press failed: {pressed:?}");
+    wait_state(&state_path, "wpf_press count=1", Duration::from_secs(3));
+    println!("[LIVE WPF] UIA Press ok");
+
+    let roots = wait_tree_for(&adapter, WPF_TITLE, "WPF Input Field", &state_path).await;
+    let input = find_label(&roots, "WPF Input Field").expect("WPF Input Field");
+    let input_target = adapter
+        .resolve_target(&ClickTarget::ElementId(input.id.clone()))
+        .await
+        .expect("resolve WPF input");
+    let focused = adapter
+        .perform_ax_action(&input_target, AxAction::Focus)
+        .await
+        .expect("WPF UIA Focus result");
+    assert!(focused.success, "WPF UIA Focus failed: {focused:?}");
+    wait_state(&state_path, "wpf_focus input", Duration::from_secs(3));
+    println!("[LIVE WPF] UIA Focus ok");
+
+    let roots = wait_tree_for(&adapter, WPF_TITLE, "WPF Item One", &state_path).await;
+    let item_one = find_label(&roots, "WPF Item One").expect("WPF Item One");
+    let item_one_target = adapter
+        .resolve_target(&ClickTarget::ElementId(item_one.id.clone()))
+        .await
+        .expect("resolve WPF Item One");
+    let selected = adapter
+        .perform_ax_action(&item_one_target, AxAction::Select)
+        .await
+        .expect("WPF UIA Select result");
+    assert!(selected.success, "WPF UIA Select failed: {selected:?}");
+    assert_eq!(
+        selected.evidence.as_ref().map(|e| e.effect),
+        Some(ActionEffect::Confirmed),
+        "WPF Select should be confirmed: {selected:?}"
+    );
+
+    let roots = wait_tree_for(&adapter, WPF_TITLE, "WPF Item Two", &state_path).await;
+    let item_two = find_label(&roots, "WPF Item Two").expect("WPF Item Two");
+    let item_two_target = adapter
+        .resolve_target(&ClickTarget::ElementId(item_two.id.clone()))
+        .await
+        .expect("resolve WPF Item Two");
+    let added = adapter
+        .perform_ax_action(&item_two_target, AxAction::AddToSelection)
+        .await
+        .expect("WPF UIA AddToSelection result");
+    assert!(added.success, "WPF UIA AddToSelection failed: {added:?}");
+
+    let roots = wait_tree_for(&adapter, WPF_TITLE, "WPF Item One", &state_path).await;
+    let item_one = find_label(&roots, "WPF Item One").expect("WPF Item One for remove");
+    let item_one_target = adapter
+        .resolve_target(&ClickTarget::ElementId(item_one.id.clone()))
+        .await
+        .expect("resolve WPF Item One for remove");
+    let removed = adapter
+        .perform_ax_action(&item_one_target, AxAction::RemoveFromSelection)
+        .await
+        .expect("WPF UIA RemoveFromSelection result");
+    assert!(removed.success, "WPF UIA RemoveFromSelection failed: {removed:?}");
+    println!("[LIVE WPF] UIA selection actions ok");
+
+    let roots = wait_tree_for(&adapter, WPF_TITLE, "WPF Expand Combo", &state_path).await;
+    let combo = find_label(&roots, "WPF Expand Combo").expect("WPF Expand Combo");
+    let combo_target = adapter
+        .resolve_target(&ClickTarget::ElementId(combo.id.clone()))
+        .await
+        .expect("resolve WPF Expand Combo");
+    let expanded = adapter
+        .perform_ax_action(&combo_target, AxAction::Expand)
+        .await
+        .expect("WPF UIA Expand result");
+    assert!(expanded.success, "WPF UIA Expand failed: {expanded:?}");
+    wait_state(&state_path, "wpf_expand opened", Duration::from_secs(3));
+
+    let roots = wait_tree_for(&adapter, WPF_TITLE, "WPF Expand Combo", &state_path).await;
+    let combo = find_label(&roots, "WPF Expand Combo").expect("WPF Expand Combo for collapse");
+    let combo_target = adapter
+        .resolve_target(&ClickTarget::ElementId(combo.id.clone()))
+        .await
+        .expect("resolve WPF Expand Combo for collapse");
+    let collapsed = adapter
+        .perform_ax_action(&combo_target, AxAction::Collapse)
+        .await
+        .expect("WPF UIA Collapse result");
+    assert!(collapsed.success, "WPF UIA Collapse failed: {collapsed:?}");
+    wait_state(&state_path, "wpf_expand collapsed", Duration::from_secs(3));
+    println!("[LIVE WPF] UIA Expand/Collapse ok");
+
+    let roots = wait_tree_for(&adapter, WPF_TITLE, "WPF Range Slider", &state_path).await;
+    let slider = find_label(&roots, "WPF Range Slider").expect("WPF Range Slider");
+    let slider_target = adapter
+        .resolve_target(&ClickTarget::ElementId(slider.id.clone()))
+        .await
+        .expect("resolve WPF Range Slider");
+    let range_set = adapter
+        .perform_ax_action(&slider_target, AxAction::SetValue { value: "60".to_string() })
+        .await
+        .expect("WPF UIA RangeValue SetValue result");
+    assert!(range_set.success, "WPF UIA RangeValue SetValue failed: {range_set:?}");
+    wait_state(&state_path, "wpf_range value=60", Duration::from_secs(3));
+    println!("[LIVE WPF] UIA RangeValue SetValue ok");
+
+    let roots = wait_tree_for(&adapter, WPF_TITLE, "WPF Scroll List", &state_path).await;
+    let scroll_list = find_label(&roots, "WPF Scroll List").expect("WPF Scroll List");
+    let scroll_target = adapter
+        .resolve_target(&ClickTarget::ElementId(scroll_list.id.clone()))
+        .await
+        .expect("resolve WPF Scroll List");
+    let scrolled = adapter
+        .perform_ax_action(
+            &scroll_target,
+            AxAction::Scroll {
+                direction: ScrollDirection::Down,
+            },
+        )
+        .await
+        .expect("WPF UIA Scroll result");
+    assert!(scrolled.success, "WPF UIA Scroll failed: {scrolled:?}");
+    println!("[LIVE WPF] UIA Scroll ok");
 
     drop(fixture);
 }
