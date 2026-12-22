@@ -34,7 +34,6 @@ if ($Cover) {
     $coverForm.Location = New-Object System.Drawing.Point(20, 20)
     $coverForm.Size = New-Object System.Drawing.Size(720, 680)
     $coverForm.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::None
-    $coverForm.ShowInTaskbar = $false
     $coverForm.TopMost = $true
     $coverForm.BackColor = [System.Drawing.Color]::White
     $handle = $coverForm.Handle
