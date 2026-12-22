@@ -72,18 +72,14 @@ fn provider_running(command: &str) -> MockProvider {
 async fn harness_runs_every_trial_and_reports_a_bracketing_interval() {
     common::install_test_root();
 
-    let dir = std::env::temp_dir().join("syscity_eval_harness_pass");
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("trial dir");
-    let marker = dir.join("work-done.txt");
+    // The shell tool runs inside the workspace root (and the Windows fence
+    // only grants writes there), so the marker lives in that directory.
+    let dir = syscity::dirs::workspace_data_dir();
+    std::fs::create_dir_all(&dir).expect("workspace root");
+    let marker = dir.join("eval-harness-work-done.txt");
+    let _ = std::fs::remove_file(&marker);
 
-    let marker_path = marker.display();
-    let command = if cfg!(windows) {
-        format!("echo ok>\"{marker_path}\"")
-    } else {
-        format!("echo ok > '{marker_path}'")
-    };
-    let provider = Arc::new(provider_running(&command));
+    let provider = Arc::new(provider_running("echo ok>eval-harness-work-done.txt"));
     let agent = Arc::new(Agent::new(AgentConfig::default(), provider, registry_with_shell()));
 
     // The condition verifies the effect the agent was asked to produce.
