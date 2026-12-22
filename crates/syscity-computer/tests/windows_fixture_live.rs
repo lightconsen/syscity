@@ -601,6 +601,19 @@ async fn live_windows_fixture_actions_uia_and_worker_restart() {
     let cover = spawn_cover_fixture(&cover_state);
     wait_state(&cover_state, "cover_ready", Duration::from_secs(30));
     tokio::time::sleep(Duration::from_millis(400)).await;
+    // The cover is topmost but non-activating; keep the target as the
+    // foreground window so preflight reaches the hit-test (occlusion) check.
+    let activated_target = adapter
+        .execute(DesktopAction::ActivateWindow {
+            title_pattern: APP_TITLE.to_string(),
+        })
+        .await
+        .expect("ActivateWindow target behind cover");
+    assert!(
+        activated_target.success,
+        "ActivateWindow target behind cover failed: {activated_target:?}"
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
     let roots = wait_tree(&adapter, "Press Me Changed", &state_path).await;
     let covered = find_label(&roots, "Press Me Changed").expect("covered button");
     let covered_center = covered.center().expect("covered button center");
