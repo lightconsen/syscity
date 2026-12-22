@@ -146,21 +146,20 @@ $selectionList.SelectionMode = [System.Windows.Forms.SelectionMode]::MultiExtend
 [void]$selectionList.Items.Add("Item Two")
 $script:selectionList = $selectionList
 
-$expandCombo = New-Object System.Windows.Forms.ComboBox
-$expandCombo.AccessibleName = "Expand Combo"
-$expandCombo.Location = New-Object System.Drawing.Point(220, 300)
-$expandCombo.Size = New-Object System.Drawing.Size(180, 28)
-$expandCombo.DropDownStyle = [System.Windows.Forms.ComboBoxStyle]::DropDownList
-[void]$expandCombo.Items.Add("Closed")
-[void]$expandCombo.Items.Add("Open")
-$expandCombo.SelectedIndex = 0
-$expandCombo.Add_DropDown({
+$expandTree = New-Object System.Windows.Forms.TreeView
+$expandTree.AccessibleName = "Expand Tree"
+$expandTree.Location = New-Object System.Drawing.Point(220, 300)
+$expandTree.Size = New-Object System.Drawing.Size(180, 90)
+$rootNode = New-Object System.Windows.Forms.TreeNode("Tree Root")
+[void]$rootNode.Nodes.Add("Tree Child")
+[void]$expandTree.Nodes.Add($rootNode)
+$expandTree.Add_AfterExpand({
     Write-FixtureState "expand opened"
 })
-$expandCombo.Add_SelectedIndexChanged({
-    Write-FixtureState "expand index=$($script:expandCombo.SelectedIndex)"
+$expandTree.Add_AfterCollapse({
+    Write-FixtureState "expand collapsed"
 })
-$script:expandCombo = $expandCombo
+$script:expandTree = $expandTree
 
 $rangeSlider = New-Object System.Windows.Forms.TrackBar
 $rangeSlider.AccessibleName = "Range Slider"
@@ -191,7 +190,7 @@ $script:scrollList = $scrollList
 
 $form.Controls.AddRange(@(
     $pressButton, $renameButton, $countLabel, $inputField, $passwordField, $dragPanel,
-    $toggleOption, $selectionList, $expandCombo, $rangeSlider, $scrollList
+    $toggleOption, $selectionList, $expandTree, $rangeSlider, $scrollList
 ))
 
 $secondary = New-Object System.Windows.Forms.Form

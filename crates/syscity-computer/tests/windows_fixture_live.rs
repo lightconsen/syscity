@@ -382,30 +382,31 @@ async fn live_windows_fixture_actions_uia_and_worker_restart() {
     );
     println!("[LIVE WIN] native UIA selection actions ok");
 
-    let roots = wait_tree(&adapter, "Expand Combo", &state_path).await;
-    let combo = find_label(&roots, "Expand Combo").expect("Expand Combo");
-    let combo_target = adapter
-        .resolve_target(&ClickTarget::ElementId(combo.id.clone()))
+    let roots = wait_tree(&adapter, "Tree Root", &state_path).await;
+    let tree_root = find_label(&roots, "Tree Root").expect("Tree Root");
+    let tree_target = adapter
+        .resolve_target(&ClickTarget::ElementId(tree_root.id.clone()))
         .await
-        .expect("resolve Expand Combo");
+        .expect("resolve Tree Root");
     let expanded = adapter
-        .perform_ax_action(&combo_target, AxAction::Expand)
+        .perform_ax_action(&tree_target, AxAction::Expand)
         .await
         .expect("native UIA Expand result");
     assert!(expanded.success, "native UIA Expand failed: {expanded:?}");
     wait_state(&state_path, "expand opened", Duration::from_secs(3));
 
-    let roots = wait_tree(&adapter, "Expand Combo", &state_path).await;
-    let combo = find_label(&roots, "Expand Combo").expect("Expand Combo for collapse");
-    let combo_target = adapter
-        .resolve_target(&ClickTarget::ElementId(combo.id.clone()))
+    let roots = wait_tree(&adapter, "Tree Root", &state_path).await;
+    let tree_root = find_label(&roots, "Tree Root").expect("Tree Root for collapse");
+    let tree_target = adapter
+        .resolve_target(&ClickTarget::ElementId(tree_root.id.clone()))
         .await
-        .expect("resolve Expand Combo for collapse");
+        .expect("resolve Tree Root for collapse");
     let collapsed = adapter
-        .perform_ax_action(&combo_target, AxAction::Collapse)
+        .perform_ax_action(&tree_target, AxAction::Collapse)
         .await
         .expect("native UIA Collapse result");
     assert!(collapsed.success, "native UIA Collapse failed: {collapsed:?}");
+    wait_state(&state_path, "expand collapsed", Duration::from_secs(3));
     println!("[LIVE WIN] native UIA Expand/Collapse ok");
 
     let roots = wait_tree(&adapter, "Range Slider", &state_path).await;
