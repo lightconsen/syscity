@@ -2575,6 +2575,16 @@ fn probe_patterns(element: &IUIAutomationElement, sensitive: bool) -> Vec<UiaPat
     } {
         patterns.push(UiaPatternKind::Scroll);
     }
+    // UIA has no FocusPattern id: SetFocus is a method on the element itself,
+    // gated on IsKeyboardFocusable. Advertise the canonical Focus capability
+    // only for elements the provider says can take focus.
+    // SAFETY: reads one current property of a live element.
+    if unsafe { element.CurrentIsKeyboardFocusable() }
+        .map(|value| value.as_bool())
+        .unwrap_or(false)
+    {
+        patterns.push(UiaPatternKind::Focus);
+    }
     patterns
 }
 

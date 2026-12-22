@@ -1006,6 +1006,22 @@ impl NativeRuntime {
         let input_ready = self.input.is_owner_ready(&owner);
         let session_id = self.current_session();
 
+        let hit_occluder = hit.as_ref().and_then(|hit| {
+            let identity = hit.root.or(hit.hit)?;
+            let window = windows
+                .iter()
+                .find(|window| window.identity.is_same_lifetime(&identity));
+            let mut occluder = Occluder::new(
+                "window",
+                window
+                    .map(|window| window.title.clone())
+                    .filter(|title| !title.is_empty()),
+            );
+            if let Some(window) = window {
+                occluder = occluder.with_bounds(window.bounds);
+            }
+            Some(occluder)
+        });
         let live = LiveDesktop {
             session_id,
             connected: self.probe.connected(),
@@ -1022,6 +1038,7 @@ impl NativeRuntime {
             foreground,
             focused,
             hit_test: hit,
+            hit_occluder,
             target_element,
             sensitive_screen: false,
         };

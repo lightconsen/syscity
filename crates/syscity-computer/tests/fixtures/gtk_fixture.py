@@ -95,6 +95,7 @@ def main():
     entry.set_text("seed")
     entry.get_accessible().set_name("Input Field")
     entry.connect("changed", lambda widget: log(f"text={widget.get_text()}"))
+    entry.connect("focus-in-event", lambda *_: (log("focus input"), False)[1])
     box.pack_start(entry, False, False, 0)
 
     password = Gtk.Entry()
@@ -160,6 +161,12 @@ def main():
     drag.connect("scroll-event", on_scroll)
     drag.connect("key-press-event", on_key)
     box.pack_start(drag, False, False, 0)
+
+    deep_label = Gtk.Label(label="Deep Label")
+    box.pack_start(deep_label, False, False, 0)
+    deep_button = Gtk.Button(label="Deep Press")
+    deep_button.connect("clicked", lambda _widget: log("deep press"))
+    box.pack_start(deep_button, False, False, 0)
 
     window.show_all()
     window.present()

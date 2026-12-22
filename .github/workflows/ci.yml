@@ -403,7 +403,29 @@ jobs:
       - name: Run Windows fixture qualification
         shell: pwsh
         run: |
-          cargo test -p syscity-computer --all-features --test windows_fixture_live -- --ignored --nocapture --test-threads=1
+          cargo test -p syscity-computer --all-features --test windows_fixture_live `
+            live_windows_fixture_actions_uia_and_worker_restart -- --ignored --nocapture --test-threads=1
+
+      - name: Run Windows WPF semantic action qualification
+        shell: pwsh
+        run: |
+          cargo test -p syscity-computer --all-features --test windows_fixture_live `
+            live_windows_wpf_fixture_semantic_actions -- --ignored --nocapture --test-threads=1
+
+      - name: Run Windows forced capture backend qualification
+        shell: pwsh
+        run: |
+          foreach ($backend in @("gdi", "dxgi", "wgc")) {
+            $env:SYSCITY_WINDOWS_CAPTURE = $backend
+            Write-Host "Qualifying forced capture backend: $backend"
+            cargo test -p syscity-computer --all-features --test windows_fixture_live `
+              live_windows_forced_capture_backend_selection -- --ignored --nocapture --test-threads=1
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          Remove-Item Env:SYSCITY_WINDOWS_CAPTURE -ErrorAction SilentlyContinue
+          Write-Host "Qualifying default capture backend ladder"
+          cargo test -p syscity-computer --all-features --test windows_fixture_live `
+            live_windows_forced_capture_backend_selection -- --ignored --nocapture --test-threads=1
 
   linux-qualification:
     name: Linux Live Qualification
@@ -419,7 +441,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y protobuf-compiler pkg-config libasound2-dev libdbus-1-dev \
             xvfb dbus-x11 at-spi2-core python3-gi gir1.2-atspi-2.0 \
-            openbox gir1.2-gtk-3.0
+            openbox gir1.2-gtk-3.0 python3-pyqt5 weston
+          sudo apt-get install -y python3-pyqt6 || true
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
@@ -449,8 +472,33 @@ jobs:
             sleep 1
             SYSCITY_REQUIRE_LIVE_X11=1 \
             SYSCITY_REQUIRE_LIVE_ATSPI=1 \
+            SYSCITY_REQUIRE_LIVE_QT=1 \
               cargo test -p syscity-computer --all-features --test linux_live -- --nocapture --test-threads=1
           '
+
+      - name: Run Linux Wayland capability probe (headless Weston)
+        run: |
+          set -euo pipefail
+          runtime_dir="$(mktemp -d)"
+          chmod 700 "$runtime_dir"
+          XDG_RUNTIME_DIR="$runtime_dir" weston --backend=headless-backend.so \
+            --socket=wayland-test --no-config --idle-time=0 \
+            >"$runtime_dir/weston.log" 2>&1 &
+          weston_pid=$!
+          trap 'kill "$weston_pid" 2>/dev/null || true; wait "$weston_pid" 2>/dev/null || true; rm -rf "$runtime_dir"' EXIT
+          for _ in $(seq 1 50); do
+            [ -S "$runtime_dir/wayland-test" ] && break
+            if ! kill -0 "$weston_pid" 2>/dev/null; then
+              cat "$runtime_dir/weston.log" >&2
+              exit 1
+            fi
+            sleep 0.2
+          done
+          test -S "$runtime_dir/wayland-test"
+          XDG_RUNTIME_DIR="$runtime_dir" WAYLAND_DISPLAY=wayland-test \
+            SYSCITY_REQUIRE_LIVE_WAYLAND=1 \
+            cargo test -p syscity-computer --all-features --test linux_live \
+              live_wayland_probe_reports_honest_capabilities_when_available -- --nocapture
 
   release-link:
     name: Release Link (macOS)
