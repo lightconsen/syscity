@@ -279,8 +279,7 @@ mod tests {
     /// private key committed to the repository would trip the commit gate's
     /// secret scan, and a real one would be worse.
     fn test_key() -> (String, String) {
-        let private =
-            rsa::RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048).expect("generate a test key");
+        let private = rsa::PrivateKey::new(&mut rand::rng(), 2048).expect("generate a test key");
 
         let private_pem = private
             .to_pkcs8_pem(rsa::pkcs8::LineEnding::LF)
@@ -297,7 +296,7 @@ mod tests {
     }
 
     /// DER for an RSAPublicKey, via the `pkcs8`/`spki` traits.
-    fn public_der(public: &rsa::RsaPublicKey) -> Vec<u8> {
+    fn public_der(public: &rsa::PublicKey) -> Vec<u8> {
         use rsa::pkcs8::EncodePublicKey as _;
         public
             .to_public_key_der()
