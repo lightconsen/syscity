@@ -1009,7 +1009,30 @@ async fn live_qt_fixture_atspi_tree_and_press() {
     wait_state(&state_path, "ready pid=", Duration::from_secs(10));
     let (_, _, worker_ready) = restart_shared_atspi_worker();
     assert!(worker_ready, "replacement AT-SPI worker did not become ready");
-    let roots = wait_fixture_label(&adapter, &fixture_pid, "Qt Press Me", &state_path).await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut errors: Vec<String> = Vec::new();
+    let roots = 'roots: loop {
+        for selector in [fixture_pid.as_str(), "SyscityQtFixture", "python3"] {
+            match adapter.read_ui_tree(Some(selector)).await {
+                Ok(roots) if find_label(&roots, "Qt Press Me").is_some() => break 'roots roots,
+                Ok(roots) => {
+                    errors.push(format!("{selector}: label missing: {}", describe_tree(&roots, 0)))
+                }
+                Err(error) => errors.push(format!("{selector}: {error}")),
+            }
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "Qt fixture tree/label did not appear: {}; state={:?}",
+                errors
+                    .last()
+                    .map(String::as_str)
+                    .unwrap_or("no read attempt"),
+                read_state(&state_path)
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    };
     let button = find_label(&roots, "Qt Press Me").expect("Qt Press Me button");
     let target = adapter
         .resolve_target(&ClickTarget::ElementId(button.id.clone()))

@@ -21,6 +21,7 @@ def main():
     args = parse_args()
     app = QtWidgets.QApplication(sys.argv)
     app.setApplicationName("SyscityQtFixture")
+    app.setApplicationDisplayName("SyscityQtFixture")
 
     with open(args.state, "w", encoding="utf-8"):
         pass

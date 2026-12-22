@@ -145,7 +145,7 @@ $selectionList.SelectionMode = [System.Windows.Forms.SelectionMode]::MultiExtend
 [void]$selectionList.Items.Add("Item One")
 [void]$selectionList.Items.Add("Item Two")
 $selectionList.Add_SelectedIndexChanged({
-    $selected = ($selectionList.SelectedIndices | ForEach-Object { $_ }) -join ","
+    $selected = ($script:selectionList.SelectedIndices | ForEach-Object { $_ }) -join ","
     Write-FixtureState "selection indexes=$selected"
 })
 $script:selectionList = $selectionList
@@ -162,7 +162,7 @@ $expandCombo.Add_DropDown({
     Write-FixtureState "expand opened"
 })
 $expandCombo.Add_SelectedIndexChanged({
-    Write-FixtureState "expand index=$($expandCombo.SelectedIndex)"
+    Write-FixtureState "expand index=$($script:expandCombo.SelectedIndex)"
 })
 $script:expandCombo = $expandCombo
 
@@ -177,7 +177,7 @@ $rangeSlider.LargeChange = 20
 $rangeSlider.TickFrequency = 5
 $rangeSlider.Value = 25
 $rangeSlider.Add_ValueChanged({
-    Write-FixtureState "range value=$($rangeSlider.Value)"
+    Write-FixtureState "range value=$($script:rangeSlider.Value)"
 })
 $script:rangeSlider = $rangeSlider
 
@@ -189,7 +189,7 @@ for ($i = 0; $i -lt 40; $i++) {
     [void]$scrollList.Items.Add("Row $i")
 }
 $scrollList.Add_SelectedIndexChanged({
-    Write-FixtureState "scroll selection index=$($scrollList.SelectedIndex)"
+    Write-FixtureState "scroll selection index=$($script:scrollList.SelectedIndex)"
 })
 $script:scrollList = $scrollList
 
