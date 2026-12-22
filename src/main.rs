@@ -11,11 +11,17 @@ fn main() {
     // subcommand. In debug builds on Windows its future does not fit in the
     // 1 MiB default main-thread stack, so run the async entry point on a
     // thread with a normal desktop stack instead.
-    let handle = std::thread::Builder::new()
+    let handle = match std::thread::Builder::new()
         .name("syscity-main".to_string())
         .stack_size(16 * 1024 * 1024)
         .spawn(async_main)
-        .expect("spawn main thread");
+    {
+        Ok(handle) => handle,
+        Err(err) => {
+            eprintln!("Failed to start main thread: {err}");
+            std::process::exit(1);
+        }
+    };
     if let Err(payload) = handle.join() {
         std::panic::resume_unwind(payload);
     }
