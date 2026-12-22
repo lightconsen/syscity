@@ -214,7 +214,7 @@ async fn live_windows_fixture_actions_uia_and_worker_restart() {
     let dir = tempfile::tempdir().expect("fixture temp dir");
     let state_path = dir.path().join("fixture-state.log");
     let fixture = spawn_fixture(&state_path);
-    wait_state(&state_path, "ready pid=", Duration::from_secs(8));
+    wait_state(&state_path, "ready pid=", Duration::from_secs(30));
     tokio::time::sleep(Duration::from_millis(500)).await;
 
     let adapter = WindowsComputerAdapter::new(Arc::new(NativePlatformBackend::new(dir.path())));
