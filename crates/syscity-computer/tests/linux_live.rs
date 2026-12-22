@@ -403,7 +403,10 @@ fn python_has_gtk() -> bool {
 
 fn python_has_qt() -> bool {
     Command::new("python3")
-        .args(["-c", "from PyQt5 import QtWidgets"])
+        .args([
+            "-c",
+            "try:\n    from PyQt6 import QtWidgets\nexcept ImportError:\n    from PyQt5 import QtWidgets",
+        ])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -420,6 +423,7 @@ fn spawn_qt_fixture(state: &Path) -> FixtureProcess {
         .env_remove("NO_AT_BRIDGE")
         .env("QT_LINUX_ACCESSIBILITY_ALWAYS_ON", "1")
         .env("QT_ACCESSIBILITY", "1")
+        .env("QT_LOGGING_RULES", "qt.accessibility*=true")
         .env("GNOME_ACCESSIBILITY", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::null())

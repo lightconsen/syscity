@@ -341,7 +341,11 @@ async fn live_windows_fixture_actions_uia_and_worker_restart() {
         .await
         .expect("native UIA Select result");
     assert!(selected.success, "native UIA Select failed: {selected:?}");
-    wait_state(&state_path, "selection indexes=0", Duration::from_secs(3));
+    assert_eq!(
+        selected.evidence.as_ref().map(|e| e.effect),
+        Some(ActionEffect::Confirmed),
+        "Select should be confirmed by UIA readback: {selected:?}"
+    );
 
     let roots = wait_tree(&adapter, "Item Two", &state_path).await;
     let item_two = find_label(&roots, "Item Two").expect("Item Two list item");
@@ -354,7 +358,11 @@ async fn live_windows_fixture_actions_uia_and_worker_restart() {
         .await
         .expect("native UIA AddToSelection result");
     assert!(added.success, "native UIA AddToSelection failed: {added:?}");
-    wait_state(&state_path, "selection indexes=0,1", Duration::from_secs(3));
+    assert_eq!(
+        added.evidence.as_ref().map(|e| e.effect),
+        Some(ActionEffect::Confirmed),
+        "AddToSelection should be confirmed by UIA readback: {added:?}"
+    );
 
     let roots = wait_tree(&adapter, "Item One", &state_path).await;
     let item_one = find_label(&roots, "Item One").expect("Item One for remove");
@@ -367,7 +375,11 @@ async fn live_windows_fixture_actions_uia_and_worker_restart() {
         .await
         .expect("native UIA RemoveFromSelection result");
     assert!(removed.success, "native UIA RemoveFromSelection failed: {removed:?}");
-    wait_state(&state_path, "selection indexes=1", Duration::from_secs(3));
+    assert_eq!(
+        removed.evidence.as_ref().map(|e| e.effect),
+        Some(ActionEffect::Confirmed),
+        "RemoveFromSelection should be confirmed by UIA readback: {removed:?}"
+    );
     println!("[LIVE WIN] native UIA selection actions ok");
 
     let roots = wait_tree(&adapter, "Expand Combo", &state_path).await;

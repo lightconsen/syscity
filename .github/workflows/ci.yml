@@ -435,6 +435,7 @@ jobs:
           sudo apt-get install -y protobuf-compiler pkg-config libasound2-dev libdbus-1-dev \
             xvfb dbus-x11 at-spi2-core python3-gi gir1.2-atspi-2.0 \
             openbox gir1.2-gtk-3.0 python3-pyqt5 weston
+          sudo apt-get install -y python3-pyqt6 || true
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master

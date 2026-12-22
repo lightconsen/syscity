@@ -8,7 +8,14 @@ import sys
 os.environ.setdefault("QT_LINUX_ACCESSIBILITY_ALWAYS_ON", "1")
 os.environ.setdefault("QT_ACCESSIBILITY", "1")
 
-from PyQt5 import QtCore, QtGui, QtWidgets  # noqa: E402
+try:
+    from PyQt6 import QtCore, QtGui, QtWidgets  # noqa: E402
+
+    APP_EXEC = "exec"
+except ImportError:
+    from PyQt5 import QtCore, QtGui, QtWidgets  # noqa: E402
+
+    APP_EXEC = "exec_"
 
 
 def parse_args():
@@ -64,7 +71,7 @@ def main():
 
     window.show()
     QtCore.QTimer.singleShot(0, lambda: log(f"ready pid={os.getpid()}"))
-    sys.exit(app.exec_())
+    sys.exit(getattr(app, APP_EXEC)())
 
 
 if __name__ == "__main__":
