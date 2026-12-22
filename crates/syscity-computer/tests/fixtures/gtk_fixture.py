@@ -162,13 +162,11 @@ def main():
     drag.connect("key-press-event", on_key)
     box.pack_start(drag, False, False, 0)
 
-    deep_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
     deep_label = Gtk.Label(label="Deep Label")
-    deep_box.pack_start(deep_label, False, False, 0)
+    box.pack_start(deep_label, False, False, 0)
     deep_button = Gtk.Button(label="Deep Press")
     deep_button.connect("clicked", lambda _widget: log("deep press"))
-    deep_box.pack_start(deep_button, False, False, 0)
-    box.pack_start(deep_box, False, False, 0)
+    box.pack_start(deep_button, False, False, 0)
 
     window.show_all()
     window.present()

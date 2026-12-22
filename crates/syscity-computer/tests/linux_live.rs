@@ -1007,6 +1007,8 @@ async fn live_qt_fixture_atspi_tree_and_press() {
     let fixture = spawn_qt_fixture(&state_path);
     let fixture_pid = fixture.0.id().to_string();
     wait_state(&state_path, "ready pid=", Duration::from_secs(10));
+    let (_, _, worker_ready) = restart_shared_atspi_worker();
+    assert!(worker_ready, "replacement AT-SPI worker did not become ready");
     let roots = wait_fixture_label(&adapter, &fixture_pid, "Qt Press Me", &state_path).await;
     let button = find_label(&roots, "Qt Press Me").expect("Qt Press Me button");
     let target = adapter
