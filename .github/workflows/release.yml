@@ -819,7 +819,7 @@ jobs:
 
       - name: Create Release
         if: steps.notes.outputs.has_notes == 'true'
-        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+        uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
         with:
           files: artifacts/*
           body_path: release_notes.md
@@ -832,7 +832,7 @@ jobs:
 
       - name: Create Release (generated notes fallback)
         if: steps.notes.outputs.has_notes != 'true'
-        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+        uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
         with:
           files: artifacts/*
           generate_release_notes: true
