@@ -561,7 +561,7 @@ impl ComputerAdapter for SidecarComputerAdapter {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::{MouseButton, Tri};
@@ -615,12 +615,12 @@ mod tests {
         }
     }
 
-    fn fake_script(body: &str) -> (String, String) {
-        let dir = std::env::temp_dir();
-        let name = format!("syscity-sidecar-test-{}-{}.py", std::process::id(), body.len());
-        let path = dir.join(&name);
+    #[cfg(unix)]
+    fn fake_script(body: &str) -> (String, String, tempfile::TempDir) {
+        let dir = tempfile::tempdir().expect("temp sidecar dir");
+        let path = dir.path().join("sidecar.py");
         std::fs::write(&path, body).expect("write fake sidecar");
-        ("python3".to_string(), path.to_string_lossy().to_string())
+        ("python3".to_string(), path.to_string_lossy().to_string(), dir)
     }
 
     fn config(command: String, arg: String, mode: SidecarMode) -> SidecarConfig {
@@ -632,6 +632,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn sidecar_handles_screenshot_when_primary_fails() {
         let script = r#"
@@ -646,7 +647,7 @@ for line in sys.stdin:
     sys.stdout.write(json.dumps({"id": req["id"], "ok": ok, "result": result}) + "\n")
     sys.stdout.flush()
 "#;
-        let (cmd, arg) = fake_script(script);
+        let (cmd, arg, _dir) = fake_script(script);
         let primary = FailingPrimary { calls: AtomicUsize::new(0) };
         let adapter =
             SidecarComputerAdapter::new(Box::new(primary), config(cmd, arg, SidecarMode::Fallback));
@@ -655,10 +656,11 @@ for line in sys.stdin:
         assert_eq!(shot.height, 3);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn sidecar_fallback_keeps_primary_success() {
         let script = "import sys\nfor line in sys.stdin:\n    pass\n";
-        let (cmd, arg) = fake_script(script);
+        let (cmd, arg, _dir) = fake_script(script);
         let primary = Arc::new(FailingPrimary { calls: AtomicUsize::new(0) });
         let adapter = SidecarComputerAdapter::new(
             Box::new(ArcPrimary(primary.clone())),
@@ -694,6 +696,7 @@ for line in sys.stdin:
         }
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn sidecar_action_and_ax_fallback_decode_results() {
         let script = r#"
@@ -710,7 +713,7 @@ for line in sys.stdin:
     sys.stdout.write(json.dumps({"id": req["id"], "ok": ok, "result": result, "error": None if ok else "no"}) + "\n")
     sys.stdout.flush()
 "#;
-        let (cmd, arg) = fake_script(script);
+        let (cmd, arg, _dir) = fake_script(script);
         let primary = FailingPrimary { calls: AtomicUsize::new(0) };
         let adapter =
             SidecarComputerAdapter::new(Box::new(primary), config(cmd, arg, SidecarMode::Fallback));
