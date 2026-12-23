@@ -191,6 +191,13 @@ def main():
                 )
             except Exception as exc:
                 log(f"drag_origin_error {exc}")
+            try:
+                origin = window.get_position()
+                if origin is None:
+                    origin = (0, 0)
+                log(f"window_origin x={origin[0]} y={origin[1]}")
+            except Exception as exc:
+                log(f"window_origin_error {exc}")
 
         drag.connect("size-allocate", lambda *_args: log_drag_geometry())
         GLib.timeout_add(300, lambda: (log_drag_geometry(), False)[1])

@@ -435,7 +435,8 @@ async fn live_wayland_native_wlroots_capture_and_pointer() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     };
     assert!(width > 8 && height > 8, "unexpected drag area {width}x{height}");
-    let center = Point::new(x + (width / 2) as i32, y + (height / 2) as i32);
+    let (window_x, window_y) = last_window_origin(&read_state(&state_path)).unwrap_or((0, 0));
+    let center = Point::new(window_x + x + (width / 2) as i32, window_y + y + (height / 2) as i32);
 
     let observable_click = adapter
         .execute(DesktopAction::Click {
@@ -733,6 +734,23 @@ fn last_drag_origin(state: &str) -> Option<(i32, i32, u32, u32)> {
             }
         }
         Some((x?, y?, width?, height?))
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn last_window_origin(state: &str) -> Option<(i32, i32)> {
+    state.lines().rev().find_map(|line| {
+        let rest = line.strip_prefix("window_origin ")?;
+        let (mut x, mut y) = (None, None);
+        for token in rest.split_whitespace() {
+            let (key, value) = token.split_once('=')?;
+            match key {
+                "x" => x = value.parse::<i32>().ok(),
+                "y" => y = value.parse::<i32>().ok(),
+                _ => {}
+            }
+        }
+        Some((x?, y?))
     })
 }
 

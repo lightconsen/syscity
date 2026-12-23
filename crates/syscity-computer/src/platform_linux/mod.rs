@@ -16,6 +16,11 @@ pub mod x11_capture;
 pub mod x11_input;
 pub mod x11_native;
 
+/// Linux evdev button codes expected by `zwlr_virtual_pointer_v1.button`.
+const WAYLAND_BTN_LEFT: u32 = 0x110;
+const WAYLAND_BTN_MIDDLE: u32 = 0x112;
+const WAYLAND_BTN_RIGHT: u32 = 0x111;
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -2226,7 +2231,12 @@ impl ComputerAdapter for WaylandComputerAdapter {
                     MouseButton::Right => 3,
                 };
                 if Self::native_pointer_backend() {
-                    return self.native_pointer_click(x, y, btn_num, 1).await;
+                    let evdev = match button {
+                        MouseButton::Left => WAYLAND_BTN_LEFT,
+                        MouseButton::Middle => WAYLAND_BTN_MIDDLE,
+                        MouseButton::Right => WAYLAND_BTN_RIGHT,
+                    };
+                    return self.native_pointer_click(x, y, evdev, 1).await;
                 }
                 let args = serde_json::json!({
                     "action": "click", "x": x, "y": y, "button": btn_num,
@@ -2247,7 +2257,12 @@ impl ComputerAdapter for WaylandComputerAdapter {
                     MouseButton::Right => 3,
                 };
                 if Self::native_pointer_backend() {
-                    return self.native_pointer_click(x, y, btn_num, 2).await;
+                    let evdev = match button {
+                        MouseButton::Left => WAYLAND_BTN_LEFT,
+                        MouseButton::Middle => WAYLAND_BTN_MIDDLE,
+                        MouseButton::Right => WAYLAND_BTN_RIGHT,
+                    };
+                    return self.native_pointer_click(x, y, evdev, 2).await;
                 }
                 let args = serde_json::json!({
                     "action": "double_click", "x": x, "y": y, "button": btn_num,
@@ -2286,7 +2301,9 @@ impl ComputerAdapter for WaylandComputerAdapter {
                 let (from_x, from_y) = self.resolve_click_point(from).await?;
                 let (to_x, to_y) = self.resolve_click_point(to).await?;
                 if Self::native_pointer_backend() {
-                    return self.native_pointer_drag(from_x, from_y, to_x, to_y, 1).await;
+                    return self
+                        .native_pointer_drag(from_x, from_y, to_x, to_y, WAYLAND_BTN_LEFT)
+                        .await;
                 }
                 let args = serde_json::json!({
                     "action": "drag", "from_x": from_x, "from_y": from_y, "to_x": to_x, "to_y": to_y,
