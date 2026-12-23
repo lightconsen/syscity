@@ -493,6 +493,14 @@ impl VirtualPointer {
         let pointer = manager.create_virtual_pointer(seat.as_ref(), &qh, ());
         conn.flush()
             .map_err(|e| format!("Wayland flush failed: {e}"))?;
+        // Flush creation and let clients process the resulting
+        // wl_seat.capabilities pointer event and bind wl_pointer. Without this
+        // settle window the first absolute motion/button can be delivered
+        // before any client has a wl_pointer object and is silently dropped.
+        queue
+            .roundtrip(&mut state)
+            .map_err(|e| format!("Wayland virtual pointer create roundtrip failed: {e}"))?;
+        std::thread::sleep(Duration::from_millis(50));
         Ok(Self {
             conn,
             pointer,

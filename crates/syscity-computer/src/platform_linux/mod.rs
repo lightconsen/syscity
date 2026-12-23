@@ -1876,6 +1876,11 @@ pub struct WaylandComputerAdapter {
     /// Shared tracker for honest refusals; Wayland has no native desktop
     /// observation provider, so actions fail closed before dispatch.
     tracker: SharedObservationTracker,
+    /// Long-lived wlr virtual pointer: keeping it alive keeps pointer
+    /// capability advertised to clients instead of dropping/recreating it on
+    /// every action.
+    #[cfg(target_os = "linux")]
+    pointer: Arc<std::sync::Mutex<Option<wayland_native::VirtualPointer>>>,
 }
 
 impl WaylandComputerAdapter {
@@ -1891,6 +1896,8 @@ impl WaylandComputerAdapter {
             backend,
             snapshots: SnapshotCache::new(8),
             tracker,
+            #[cfg(target_os = "linux")]
+            pointer: Arc::new(std::sync::Mutex::new(None)),
         }
     }
 
@@ -1902,6 +1909,37 @@ impl WaylandComputerAdapter {
         wayland::probe().pointer.backend.as_deref() == Some("wlr-virtual-pointer")
     }
 
+    #[cfg(target_os = "linux")]
+    async fn native_pointer_call<T, F>(&self, action: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&wayland_native::VirtualPointer) -> std::result::Result<T, String>
+            + Send
+            + 'static,
+    {
+        let slot = self.pointer.clone();
+        tokio::task::spawn_blocking(move || -> Result<T> {
+            let mut guard = slot.lock().map_err(|_| {
+                ComputerError::ToolFailed("Wayland pointer lock poisoned".to_string())
+            })?;
+            if guard.is_none() {
+                *guard = Some(
+                    wayland_native::VirtualPointer::connect().map_err(ComputerError::ToolFailed)?,
+                );
+            }
+            let result = {
+                let pointer = guard.as_ref().expect("pointer initialized above");
+                action(pointer)
+            };
+            if result.is_err() {
+                *guard = None;
+            }
+            result.map_err(ComputerError::ToolFailed)
+        })
+        .await
+        .map_err(|e| ComputerError::ToolFailed(format!("Wayland pointer task failed: {e}")))?
+    }
+
     async fn native_pointer_click(
         &self,
         x: i32,
@@ -1911,21 +1949,14 @@ impl WaylandComputerAdapter {
     ) -> Result<ActionResult> {
         #[cfg(target_os = "linux")]
         {
-            tokio::task::spawn_blocking(move || -> Result<()> {
-                let pointer =
-                    wayland_native::VirtualPointer::connect().map_err(ComputerError::ToolFailed)?;
+            self.native_pointer_call(move |pointer| {
                 for _ in 0..count {
-                    pointer
-                        .click(x, y, button)
-                        .map_err(ComputerError::ToolFailed)?;
+                    pointer.click(x, y, button)?;
                     std::thread::sleep(Duration::from_millis(40));
                 }
                 Ok(())
             })
-            .await
-            .map_err(|e| {
-                ComputerError::ToolFailed(format!("Wayland pointer task failed: {e}"))
-            })??;
+            .await?;
             Ok(ActionResult::success("native Wayland pointer click delivered"))
         }
         #[cfg(not(target_os = "linux"))]
@@ -1940,17 +1971,8 @@ impl WaylandComputerAdapter {
     async fn native_pointer_move(&self, x: i32, y: i32, hovered: bool) -> Result<ActionResult> {
         #[cfg(target_os = "linux")]
         {
-            tokio::task::spawn_blocking(move || -> Result<()> {
-                let pointer =
-                    wayland_native::VirtualPointer::connect().map_err(ComputerError::ToolFailed)?;
-                pointer
-                    .motion_absolute(x, y)
-                    .map_err(ComputerError::ToolFailed)
-            })
-            .await
-            .map_err(|e| {
-                ComputerError::ToolFailed(format!("Wayland pointer task failed: {e}"))
-            })??;
+            self.native_pointer_call(move |pointer| pointer.motion_absolute(x, y))
+                .await?;
             Ok(ActionResult::success(if hovered {
                 "native Wayland pointer hovered"
             } else {
@@ -1986,17 +2008,8 @@ impl WaylandComputerAdapter {
                 crate::ScrollDirection::Up | crate::ScrollDirection::Left => -(amount.abs() as f64),
                 crate::ScrollDirection::Down | crate::ScrollDirection::Right => amount.abs() as f64,
             };
-            tokio::task::spawn_blocking(move || -> Result<()> {
-                let pointer =
-                    wayland_native::VirtualPointer::connect().map_err(ComputerError::ToolFailed)?;
-                pointer
-                    .scroll(x, y, axis, value)
-                    .map_err(ComputerError::ToolFailed)
-            })
-            .await
-            .map_err(|e| {
-                ComputerError::ToolFailed(format!("Wayland pointer task failed: {e}"))
-            })??;
+            self.native_pointer_call(move |pointer| pointer.scroll(x, y, axis, value))
+                .await?;
             Ok(ActionResult::success("native Wayland scroll delivered"))
         }
         #[cfg(not(target_os = "linux"))]
@@ -2018,17 +2031,10 @@ impl WaylandComputerAdapter {
     ) -> Result<ActionResult> {
         #[cfg(target_os = "linux")]
         {
-            tokio::task::spawn_blocking(move || -> Result<()> {
-                let pointer =
-                    wayland_native::VirtualPointer::connect().map_err(ComputerError::ToolFailed)?;
-                pointer
-                    .drag(from_x, from_y, to_x, to_y, button)
-                    .map_err(ComputerError::ToolFailed)
+            self.native_pointer_call(move |pointer| {
+                pointer.drag(from_x, from_y, to_x, to_y, button)
             })
-            .await
-            .map_err(|e| {
-                ComputerError::ToolFailed(format!("Wayland pointer task failed: {e}"))
-            })??;
+            .await?;
             Ok(ActionResult::success("native Wayland drag delivered"))
         }
         #[cfg(not(target_os = "linux"))]

@@ -584,11 +584,13 @@ jobs:
           Xvfb "$display" -screen 0 1024x768x24 +extension RANDR -ac -nolisten tcp \
             >"$ssh_dir/xvfb.log" 2>&1 &
           xvfb_pid=$!
+          DISPLAY="$display" openbox >"$ssh_dir/openbox.log" 2>&1 &
+          openbox_pid=$!
           DISPLAY="$display" python3 crates/syscity-computer/tests/fixtures/gtk_fixture.py \
             --state "$ssh_dir/gtk.log" --undecorated >"$ssh_dir/gtk.out" 2>&1 &
           gtk_pid=$!
           cleanup() {
-            kill "$gtk_pid" "$xvfb_pid" 2>/dev/null || true
+            kill "$gtk_pid" "$openbox_pid" "$xvfb_pid" 2>/dev/null || true
             if [ -f "$ssh_dir/sshd.pid" ]; then
               sudo kill "$(cat "$ssh_dir/sshd.pid")" 2>/dev/null || true
             fi
