@@ -259,10 +259,28 @@ fn map_uia_action(
                 Err(unsupported(UiaPatternKind::Scroll))
             }
         }
-        AxAction::Focus => Ok(UiaAction::Focus),
-        AxAction::Increment | AxAction::Decrement | AxAction::ShowMenu => {
-            Err(unsupported(UiaPatternKind::RangeValue))
+        AxAction::Increment => {
+            if supports(UiaPatternKind::RangeValue) {
+                Ok(UiaAction::Increment)
+            } else {
+                Err(unsupported(UiaPatternKind::RangeValue))
+            }
         }
+        AxAction::Decrement => {
+            if supports(UiaPatternKind::RangeValue) {
+                Ok(UiaAction::Decrement)
+            } else {
+                Err(unsupported(UiaPatternKind::RangeValue))
+            }
+        }
+        AxAction::ShowMenu => {
+            if supports(UiaPatternKind::ExpandCollapse) {
+                Ok(UiaAction::ShowMenu)
+            } else {
+                Err(unsupported(UiaPatternKind::ExpandCollapse))
+            }
+        }
+        AxAction::Focus => Ok(UiaAction::Focus),
     }
 }
 
@@ -2003,13 +2021,29 @@ mod semantic_mapping_tests {
                 ..
             })
         ));
-        for action in [AxAction::Increment, AxAction::Decrement, AxAction::ShowMenu] {
+        assert_eq!(
+            choose(&[UiaPatternKind::RangeValue], &AxAction::Increment, false),
+            Ok(UiaAction::Increment)
+        );
+        assert_eq!(
+            choose(&[UiaPatternKind::RangeValue], &AxAction::Decrement, false),
+            Ok(UiaAction::Decrement)
+        );
+        assert_eq!(
+            choose(&[UiaPatternKind::ExpandCollapse], &AxAction::ShowMenu, false),
+            Ok(UiaAction::ShowMenu)
+        );
+        for (patterns, action) in [
+            (vec![], AxAction::Increment),
+            (vec![], AxAction::Decrement),
+            (vec![UiaPatternKind::RangeValue], AxAction::ShowMenu),
+        ] {
             assert!(
                 matches!(
-                    choose(&[UiaPatternKind::RangeValue], &action, false),
+                    choose(&patterns, &action, false),
                     Err(UiaError::PatternUnsupported { .. })
                 ),
-                "{action:?} must refuse rather than guess a range step"
+                "{action:?} without its required pattern must refuse"
             );
         }
     }

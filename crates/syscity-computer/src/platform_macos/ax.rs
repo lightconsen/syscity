@@ -107,6 +107,7 @@ extern "C" {
     fn CFNumberGetValue(number: CFTypeRef, kind: i32, value: *mut c_void) -> u8;
     fn CFBooleanGetValue(boolean: CFTypeRef) -> u8;
     static kCFBooleanTrue: CFTypeRef;
+    static kCFBooleanFalse: CFTypeRef;
 }
 
 #[repr(C)]
@@ -462,6 +463,15 @@ pub trait AxSource {
     fn is_settable(&mut self, element: u64, attribute: &str) -> Result<bool, AxError>;
     fn set_value(&mut self, element: u64, value: &str) -> Result<(), AxError>;
     fn set_focused(&mut self, element: u64) -> Result<(), AxError>;
+    fn set_bool_attribute(
+        &mut self,
+        element: u64,
+        attribute: &str,
+        value: bool,
+    ) -> Result<(), AxError> {
+        let _ = (element, attribute, value);
+        Err(AxError::Unsupported)
+    }
 }
 
 const MAX_CHILDREN_COLLECTED: usize = 2048;
@@ -811,6 +821,28 @@ impl AxSource for NativeAxSource {
         unsafe {
             let attr = make_cfstring("AXFocused")?;
             let status = AXUIElementSetAttributeValue(ptr, attr, kCFBooleanTrue);
+            CFRelease(attr);
+            check_ax_status(status)
+        }
+    }
+
+    fn set_bool_attribute(
+        &mut self,
+        element: u64,
+        attribute: &str,
+        value: bool,
+    ) -> Result<(), AxError> {
+        let ptr = self.ptr(element)?;
+        // SAFETY: ptr, attribute and the constant CFBoolean are live; attr is
+        // released after the call and the boolean is not owned.
+        unsafe {
+            let attr = make_cfstring(attribute)?;
+            let cf_value = if value {
+                kCFBooleanTrue
+            } else {
+                kCFBooleanFalse
+            };
+            let status = AXUIElementSetAttributeValue(ptr, attr, cf_value);
             CFRelease(attr);
             check_ax_status(status)
         }
@@ -1229,13 +1261,43 @@ pub fn perform_action_from_source(
             source.set_focused(element)?;
             "focused the accessibility element".to_string()
         }
-        AxAction::Select
-        | AxAction::AddToSelection
-        | AxAction::RemoveFromSelection
-        | AxAction::Expand
-        | AxAction::Collapse
-        | AxAction::Scroll { .. } => {
-            return Err(AxError::Api(AX_ERROR_ACTION_UNSUPPORTED));
+        AxAction::Select | AxAction::AddToSelection => {
+            if !source.is_settable(element, "AXSelected")? {
+                return Err(AxError::Api(AX_ERROR_ACTION_UNSUPPORTED));
+            }
+            source.set_bool_attribute(element, "AXSelected", true)?;
+            "selected the accessibility element".to_string()
+        }
+        AxAction::RemoveFromSelection => {
+            if !source.is_settable(element, "AXSelected")? {
+                return Err(AxError::Api(AX_ERROR_ACTION_UNSUPPORTED));
+            }
+            source.set_bool_attribute(element, "AXSelected", false)?;
+            "removed the accessibility element from the selection".to_string()
+        }
+        AxAction::Expand => {
+            if !source.is_settable(element, "AXExpanded")? {
+                return Err(AxError::Api(AX_ERROR_ACTION_UNSUPPORTED));
+            }
+            source.set_bool_attribute(element, "AXExpanded", true)?;
+            "expanded the accessibility element".to_string()
+        }
+        AxAction::Collapse => {
+            if !source.is_settable(element, "AXExpanded")? {
+                return Err(AxError::Api(AX_ERROR_ACTION_UNSUPPORTED));
+            }
+            source.set_bool_attribute(element, "AXExpanded", false)?;
+            "collapsed the accessibility element".to_string()
+        }
+        AxAction::Scroll { direction } => {
+            let action_name = match direction {
+                crate::types::ScrollDirection::Up => "AXScrollUpByPage",
+                crate::types::ScrollDirection::Down => "AXScrollDownByPage",
+                crate::types::ScrollDirection::Left => "AXScrollLeftByPage",
+                crate::types::ScrollDirection::Right => "AXScrollRightByPage",
+            };
+            source.perform_action(element, action_name)?;
+            format!("scrolled the accessibility element {direction:?}")
         }
     };
     Ok((message, app))
@@ -1532,6 +1594,7 @@ mod tests {
         performed: Vec<(u64, String)>,
         set_values: Vec<(u64, String)>,
         focused_set: Vec<u64>,
+        bool_attributes: Vec<(u64, String, bool)>,
         fail_role_for: HashSet<u64>,
         timeout_on_children_for: HashSet<u64>,
     }
@@ -1656,6 +1719,16 @@ mod tests {
         }
         fn set_focused(&mut self, element: u64) -> Result<(), AxError> {
             self.focused_set.push(element);
+            Ok(())
+        }
+        fn set_bool_attribute(
+            &mut self,
+            element: u64,
+            attribute: &str,
+            value: bool,
+        ) -> Result<(), AxError> {
+            self.bool_attributes
+                .push((element, attribute.to_string(), value));
             Ok(())
         }
     }
@@ -1839,22 +1912,45 @@ mod tests {
                 perform_action_from_source(&mut fake, None, None, &path, None, &action).unwrap();
             assert_eq!(fake.performed.last(), Some(&(12, expected.to_string())));
         }
-        let before = fake.performed.len();
-        for action in [
-            AxAction::Select,
-            AxAction::AddToSelection,
-            AxAction::RemoveFromSelection,
-            AxAction::Expand,
-            AxAction::Collapse,
-            AxAction::Scroll {
-                direction: crate::types::ScrollDirection::Down,
-            },
+        fake.node(12, "AXButton", Some("Save")).settable = true;
+        for (action, attr, expected) in [
+            (AxAction::Select, "AXSelected", true),
+            (AxAction::AddToSelection, "AXSelected", true),
+            (AxAction::RemoveFromSelection, "AXSelected", false),
+            (AxAction::Expand, "AXExpanded", true),
+            (AxAction::Collapse, "AXExpanded", false),
         ] {
+            let (_, _) =
+                perform_action_from_source(&mut fake, None, None, &path, None, &action).unwrap();
+            assert_eq!(
+                fake.bool_attributes.last(),
+                Some(&(12, attr.to_string(), expected)),
+                "{action:?}"
+            );
+        }
+        for (direction, expected) in [
+            (crate::types::ScrollDirection::Up, "AXScrollUpByPage"),
+            (crate::types::ScrollDirection::Down, "AXScrollDownByPage"),
+            (crate::types::ScrollDirection::Left, "AXScrollLeftByPage"),
+            (crate::types::ScrollDirection::Right, "AXScrollRightByPage"),
+        ] {
+            let (_, _) = perform_action_from_source(
+                &mut fake,
+                None,
+                None,
+                &path,
+                None,
+                &AxAction::Scroll { direction },
+            )
+            .unwrap();
+            assert_eq!(fake.performed.last(), Some(&(12, expected.to_string())));
+        }
+        fake.node(12, "AXButton", Some("Save")).settable = false;
+        for action in [AxAction::Select, AxAction::Expand] {
             let err = perform_action_from_source(&mut fake, None, None, &path, None, &action)
                 .unwrap_err();
             assert_eq!(err, AxError::Api(AX_ERROR_ACTION_UNSUPPORTED), "{action:?}");
         }
-        assert_eq!(fake.performed.len(), before);
     }
 
     #[test]

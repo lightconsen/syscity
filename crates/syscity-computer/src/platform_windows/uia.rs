@@ -189,6 +189,8 @@ pub struct UiaRange {
     pub current: f64,
     pub min: f64,
     pub max: f64,
+    pub small_change: f64,
+    pub large_change: f64,
 }
 
 /// A raw node sent by the worker for a look.
@@ -1040,9 +1042,19 @@ impl UiaCallOp {
 #[serde(tag = "reply", rename_all = "snake_case")]
 pub enum UiaCallResponse {
     Ack,
-    Value { value: String },
-    Bool { value: bool },
-    Range { current: f64, min: f64, max: f64 },
+    Value {
+        value: String,
+    },
+    Bool {
+        value: bool,
+    },
+    Range {
+        current: f64,
+        min: f64,
+        max: f64,
+        small_change: f64,
+        large_change: f64,
+    },
 }
 
 /// Boundary the engine uses to talk to UIA (worker client in production, fake
@@ -1076,6 +1088,9 @@ pub enum UiaAction {
     SetRangeValue {
         value: f64,
     },
+    Increment,
+    Decrement,
+    ShowMenu,
     Focus,
     Scroll {
         direction: ScrollDirection,
@@ -1096,6 +1111,9 @@ impl UiaAction {
             Self::Collapse => "collapse",
             Self::SetValue { .. } => "set_value",
             Self::SetRangeValue { .. } => "set_range_value",
+            Self::Increment => "increment",
+            Self::Decrement => "decrement",
+            Self::ShowMenu => "show_menu",
             Self::Focus => "focus",
             Self::Scroll { .. } => "scroll",
         }
@@ -1110,7 +1128,10 @@ impl UiaAction {
             }
             Self::Expand | Self::Collapse => UiaPatternKind::ExpandCollapse,
             Self::SetValue { .. } => UiaPatternKind::Value,
-            Self::SetRangeValue { .. } => UiaPatternKind::RangeValue,
+            Self::SetRangeValue { .. } | Self::Increment | Self::Decrement => {
+                UiaPatternKind::RangeValue
+            }
+            Self::ShowMenu => UiaPatternKind::ExpandCollapse,
             Self::Focus => UiaPatternKind::Focus,
             Self::Scroll { .. } => UiaPatternKind::Scroll,
         }
@@ -1319,7 +1340,19 @@ impl UiaEngine {
 
     fn expect_range(&self, response: UiaCallResponse) -> Result<UiaRange, UiaError> {
         match response {
-            UiaCallResponse::Range { current, min, max } => Ok(UiaRange { current, min, max }),
+            UiaCallResponse::Range {
+                current,
+                min,
+                max,
+                small_change,
+                large_change,
+            } => Ok(UiaRange {
+                current,
+                min,
+                max,
+                small_change,
+                large_change,
+            }),
             other => Err(UiaError::UnexpectedResponse(format!("expected range, got {other:?}"))),
         }
     }
@@ -1444,10 +1477,11 @@ impl UiaEngine {
                 let readback = self.selected_readback(element, expected);
                 Ok(self.outcome(element, name, pattern, readback))
             }
-            UiaAction::Expand | UiaAction::Collapse => {
+            UiaAction::Expand | UiaAction::Collapse | UiaAction::ShowMenu => {
                 let (name, expected, op) = match action {
                     UiaAction::Expand => ("expand", true, UiaCallOp::Expand),
                     UiaAction::Collapse => ("collapse", false, UiaCallOp::Collapse),
+                    UiaAction::ShowMenu => ("show_menu", true, UiaCallOp::Expand),
                     _ => unreachable!("matched expand action"),
                 };
                 let response = self.backend_call(element, op)?;
@@ -1516,6 +1550,53 @@ impl UiaEngine {
                     Err(error) => UiaReadback::Failed(error.to_string()),
                 };
                 Ok(self.outcome(element, "set_range_value", pattern, readback))
+            }
+            UiaAction::Increment | UiaAction::Decrement => {
+                let Some(range) = element.node.range else {
+                    return Err(UiaError::InvalidArgument(
+                        "element has no range metadata".to_string(),
+                    ));
+                };
+                if range.read_only {
+                    return Err(UiaError::ReadOnly { element: element.token.clone() });
+                }
+                let fresh = match self.backend_call(element, UiaCallOp::GetRangeValue) {
+                    Ok(response) => self.expect_range(response)?,
+                    Err(error) => return Err(error),
+                };
+                let step = if fresh.small_change.is_finite() && fresh.small_change > 0.0 {
+                    fresh.small_change
+                } else if fresh.large_change.is_finite() && fresh.large_change > 0.0 {
+                    fresh.large_change
+                } else {
+                    1.0
+                };
+                let value = if matches!(action, UiaAction::Increment) {
+                    (fresh.current + step).min(fresh.max)
+                } else {
+                    (fresh.current - step).max(fresh.min)
+                };
+                let response = self.backend_call(element, UiaCallOp::SetRangeValue { value })?;
+                self.expect_ack(response)?;
+                let readback = match self.backend_call(element, UiaCallOp::GetRangeValue) {
+                    Ok(response) => match self.expect_range(response) {
+                        Ok(actual) if (actual.current - value).abs() <= 1e-6 => {
+                            UiaReadback::Verified
+                        }
+                        Ok(actual) => UiaReadback::Mismatch {
+                            expected: value.to_string(),
+                            actual: actual.current.to_string(),
+                        },
+                        Err(error) => UiaReadback::Failed(error.to_string()),
+                    },
+                    Err(error) => UiaReadback::Failed(error.to_string()),
+                };
+                let name = if matches!(action, UiaAction::Increment) {
+                    "increment"
+                } else {
+                    "decrement"
+                };
+                Ok(self.outcome(element, name, pattern, readback))
             }
             UiaAction::Focus => {
                 // Recheck the immutable observation: both properties must be
@@ -1765,6 +1846,8 @@ mod tests {
                     current: 10.0,
                     min: 0.0,
                     max: 100.0,
+                    small_change: 1.0,
+                    large_change: 10.0,
                 },
                 UiaCallOp::GetToggleState | UiaCallOp::GetExpandState => {
                     UiaCallResponse::Bool { value: true }
@@ -2090,6 +2173,8 @@ mod tests {
                 current: 6.0,
                 min: 0.0,
                 max: 10.0,
+                small_change: 1.0,
+                large_change: 5.0,
             },
         );
         let outcome = engine
@@ -2106,6 +2191,87 @@ mod tests {
             .expect("set range second");
         assert!(outcome.accepted);
         assert!(matches!(outcome.readback, UiaReadback::Failed(_)));
+    }
+
+    #[test]
+    fn range_increment_decrement_and_show_menu_verify_readback() {
+        let mut root = root_node();
+        let mut edit = button("Range");
+        edit.patterns = vec![UiaPatternKind::RangeValue];
+        edit.range = Some(RawRange {
+            current: 5.0,
+            min: 0.0,
+            max: 10.0,
+            read_only: false,
+        });
+        let mut combo = button("Menu");
+        combo.patterns = vec![UiaPatternKind::ExpandCollapse];
+        root.children = vec![edit, combo];
+        let (engine, backend, read) = read_one(root);
+        let range_token = read.roots[0].children[0].id.clone();
+        let menu_token = read.roots[0].children[1].id.clone();
+
+        backend.push_response(
+            "GetRangeValue",
+            UiaCallResponse::Range {
+                current: 5.0,
+                min: 0.0,
+                max: 10.0,
+                small_change: 1.0,
+                large_change: 5.0,
+            },
+        );
+        backend.push_response("SetRangeValue { value: 6.0 }", UiaCallResponse::Ack);
+        backend.push_response(
+            "GetRangeValue",
+            UiaCallResponse::Range {
+                current: 6.0,
+                min: 0.0,
+                max: 10.0,
+                small_change: 1.0,
+                large_change: 5.0,
+            },
+        );
+        let outcome = engine
+            .perform(&range_token, UiaAction::Increment)
+            .expect("increment");
+        assert!(outcome.accepted);
+        assert_eq!(outcome.readback, UiaReadback::Verified);
+
+        backend.push_response(
+            "GetRangeValue",
+            UiaCallResponse::Range {
+                current: 6.0,
+                min: 0.0,
+                max: 10.0,
+                small_change: 1.0,
+                large_change: 5.0,
+            },
+        );
+        backend.push_response("SetRangeValue { value: 5.0 }", UiaCallResponse::Ack);
+        backend.push_response(
+            "GetRangeValue",
+            UiaCallResponse::Range {
+                current: 5.0,
+                min: 0.0,
+                max: 10.0,
+                small_change: 1.0,
+                large_change: 5.0,
+            },
+        );
+        let outcome = engine
+            .perform(&range_token, UiaAction::Decrement)
+            .expect("decrement");
+        assert!(outcome.accepted);
+        assert_eq!(outcome.readback, UiaReadback::Verified);
+
+        backend.push_response("Expand", UiaCallResponse::Ack);
+        backend.push_response("GetExpandState", UiaCallResponse::Bool { value: true });
+        let outcome = engine
+            .perform(&menu_token, UiaAction::ShowMenu)
+            .expect("show menu");
+        assert!(outcome.accepted);
+        assert_eq!(outcome.readback, UiaReadback::Verified);
     }
 
     #[test]

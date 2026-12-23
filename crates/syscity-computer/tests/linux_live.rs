@@ -681,6 +681,43 @@ async fn live_gtk_fixture_actions_atspi_and_occlusion() {
     wait_state(&state_path, "deep press", Duration::from_secs(2));
     println!("[LIVE GTK] deep tree readback/Press ok");
 
+    let roots = wait_fixture_label(&adapter, &target_pid, "Select One", &state_path).await;
+    let select_one = find_label(&roots, "Select One").expect("Select One row");
+    let select_one_target = adapter
+        .resolve_target(&ClickTarget::ElementId(select_one.id.clone()))
+        .await
+        .expect("resolve Select One row");
+    let selected = adapter
+        .perform_ax_action(&select_one_target, AxAction::Select)
+        .await
+        .expect("AT-SPI Select result");
+    assert!(selected.success, "AT-SPI Select failed: {selected:?}");
+
+    let roots = wait_fixture_label(&adapter, &target_pid, "Select Two", &state_path).await;
+    let select_two = find_label(&roots, "Select Two").expect("Select Two row");
+    let select_two_target = adapter
+        .resolve_target(&ClickTarget::ElementId(select_two.id.clone()))
+        .await
+        .expect("resolve Select Two row");
+    let added = adapter
+        .perform_ax_action(&select_two_target, AxAction::AddToSelection)
+        .await
+        .expect("AT-SPI AddToSelection result");
+    assert!(added.success, "AT-SPI AddToSelection failed: {added:?}");
+
+    let roots = wait_fixture_label(&adapter, &target_pid, "Select One", &state_path).await;
+    let select_one = find_label(&roots, "Select One").expect("Select One row for remove");
+    let select_one_target = adapter
+        .resolve_target(&ClickTarget::ElementId(select_one.id.clone()))
+        .await
+        .expect("resolve Select One row for remove");
+    let removed = adapter
+        .perform_ax_action(&select_one_target, AxAction::RemoveFromSelection)
+        .await
+        .expect("AT-SPI RemoveFromSelection result");
+    assert!(removed.success, "AT-SPI RemoveFromSelection failed: {removed:?}");
+    println!("[LIVE GTK] AT-SPI selection actions ok");
+
     let password = find_protected(&roots).expect("protected password entry in AT-SPI tree");
     let password_target = adapter
         .resolve_target(&ClickTarget::ElementId(password.id.clone()))

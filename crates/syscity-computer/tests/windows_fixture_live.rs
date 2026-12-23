@@ -106,6 +106,20 @@ fn wait_state(path: &Path, needle: &str, timeout: Duration) -> String {
     }
 }
 
+fn wait_state_count(path: &Path, needle: &str, expected: usize, timeout: Duration) -> String {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let text = read_state(path);
+        if text.matches(needle).count() >= expected {
+            return text;
+        }
+        if Instant::now() >= deadline {
+            panic!("timed out waiting for {expected} occurrence(s) of {needle:?}; state={text:?}");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 fn find_label<'a>(roots: &'a [UiElement], label: &str) -> Option<&'a UiElement> {
     roots.iter().find_map(|element| {
         if element.label.as_deref() == Some(label) {
@@ -835,7 +849,47 @@ async fn live_windows_wpf_fixture_semantic_actions() {
         .expect("WPF UIA RangeValue SetValue result");
     assert!(range_set.success, "WPF UIA RangeValue SetValue failed: {range_set:?}");
     wait_state(&state_path, "wpf_range value=60", Duration::from_secs(3));
-    println!("[LIVE WPF] UIA RangeValue SetValue ok");
+
+    let roots = wait_tree_for(&adapter, WPF_TITLE, "WPF Range Slider", &state_path).await;
+    let slider = find_label(&roots, "WPF Range Slider").expect("WPF Range Slider for increment");
+    let slider_target = adapter
+        .resolve_target(&ClickTarget::ElementId(slider.id.clone()))
+        .await
+        .expect("resolve WPF Range Slider for increment");
+    let incremented = adapter
+        .perform_ax_action(&slider_target, AxAction::Increment)
+        .await
+        .expect("WPF UIA Increment result");
+    assert!(incremented.success, "WPF UIA Increment failed: {incremented:?}");
+    wait_state(&state_path, "wpf_range value=65", Duration::from_secs(3));
+
+    let roots = wait_tree_for(&adapter, WPF_TITLE, "WPF Range Slider", &state_path).await;
+    let slider = find_label(&roots, "WPF Range Slider").expect("WPF Range Slider for decrement");
+    let slider_target = adapter
+        .resolve_target(&ClickTarget::ElementId(slider.id.clone()))
+        .await
+        .expect("resolve WPF Range Slider for decrement");
+    let decremented = adapter
+        .perform_ax_action(&slider_target, AxAction::Decrement)
+        .await
+        .expect("WPF UIA Decrement result");
+    assert!(decremented.success, "WPF UIA Decrement failed: {decremented:?}");
+    wait_state_count(&state_path, "wpf_range value=60", 2, Duration::from_secs(3));
+    println!("[LIVE WPF] UIA RangeValue SetValue/Increment/Decrement ok");
+
+    let roots = wait_tree_for(&adapter, WPF_TITLE, "WPF Expand Combo", &state_path).await;
+    let combo = find_label(&roots, "WPF Expand Combo").expect("WPF Expand Combo for ShowMenu");
+    let combo_target = adapter
+        .resolve_target(&ClickTarget::ElementId(combo.id.clone()))
+        .await
+        .expect("resolve WPF Expand Combo for ShowMenu");
+    let shown = adapter
+        .perform_ax_action(&combo_target, AxAction::ShowMenu)
+        .await
+        .expect("WPF UIA ShowMenu result");
+    assert!(shown.success, "WPF UIA ShowMenu failed: {shown:?}");
+    wait_state_count(&state_path, "wpf_expand opened", 2, Duration::from_secs(3));
+    println!("[LIVE WPF] UIA ShowMenu ok");
 
     let roots = wait_tree_for(&adapter, WPF_TITLE, "WPF Scroll List", &state_path).await;
     let scroll_list = find_label(&roots, "WPF Scroll List").expect("WPF Scroll List");

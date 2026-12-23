@@ -3155,7 +3155,15 @@ impl ComWorkerState {
                     .map_err(|e| format!("GetRangeValue minimum failed: {e}"))?;
                 let max = unsafe { pattern.CurrentMaximum() }
                     .map_err(|e| format!("GetRangeValue maximum failed: {e}"))?;
-                Ok(UiaCallResponse::Range { current, min, max })
+                let small_change = unsafe { pattern.CurrentSmallChange() }.unwrap_or(0.0);
+                let large_change = unsafe { pattern.CurrentLargeChange() }.unwrap_or(0.0);
+                Ok(UiaCallResponse::Range {
+                    current,
+                    min,
+                    max,
+                    small_change,
+                    large_change,
+                })
             }
             UiaCallOp::SetRangeValue { value } => {
                 // SAFETY: pattern lookup and read checks before mutation.

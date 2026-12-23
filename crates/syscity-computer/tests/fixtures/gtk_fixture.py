@@ -54,7 +54,7 @@ def main():
     count = {"value": 0}
 
     window = Gtk.Window(title="Syscity Gtk Fixture Target")
-    window.set_default_size(520, 360)
+    window.set_default_size(520, 430)
     window.move(120, 120)
     window.connect("destroy", Gtk.main_quit)
 
@@ -167,6 +167,16 @@ def main():
     deep_button = Gtk.Button(label="Deep Press")
     deep_button.connect("clicked", lambda _widget: log("deep press"))
     box.pack_start(deep_button, False, False, 0)
+
+    selection_list = Gtk.ListBox()
+    selection_list.set_selection_mode(Gtk.SelectionMode.MULTIPLE)
+    selection_list.get_accessible().set_name("Selection List")
+    for label in ("Select One", "Select Two"):
+        row = Gtk.ListBoxRow()
+        row.get_accessible().set_name(label)
+        row.add(Gtk.Label(label=label))
+        selection_list.add(row)
+    box.pack_start(selection_list, False, False, 0)
 
     window.show_all()
     window.present()
