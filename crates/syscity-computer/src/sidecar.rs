@@ -561,10 +561,11 @@ impl ComputerAdapter for SidecarComputerAdapter {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{MouseButton, Tri};
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct FailingPrimary {
@@ -615,56 +616,155 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
-    fn fake_script(body: &str) -> (String, String, tempfile::TempDir) {
-        let dir = tempfile::tempdir().expect("temp sidecar dir");
-        let path = dir.path().join("sidecar.py");
-        std::fs::write(&path, body).expect("write fake sidecar");
-        ("python3".to_string(), path.to_string_lossy().to_string(), dir)
-    }
+    struct StablePrimary;
 
-    fn config(command: String, arg: String, mode: SidecarMode) -> SidecarConfig {
-        SidecarConfig {
-            command,
-            args: vec![arg],
-            mode,
-            timeout: Duration::from_secs(5),
+    #[async_trait::async_trait]
+    impl ComputerAdapter for StablePrimary {
+        async fn wait_for(&self, _condition: WaitCondition, _timeout: Duration) -> Result<bool> {
+            Ok(false)
+        }
+
+        async fn screenshot(&self, _region: Option<Rect>) -> Result<Screenshot> {
+            Ok(Screenshot::new("bmF0aXZl".to_string(), 99, 88))
+        }
+
+        async fn execute(&self, _action: DesktopAction) -> Result<ActionResult> {
+            Ok(ActionResult::success("native did it"))
+        }
+
+        async fn read_ui_tree(&self, _app: Option<&str>) -> Result<Vec<UiElement>> {
+            Ok(Vec::new())
+        }
+
+        async fn perform_ax_action(
+            &self,
+            _target: &ActionTarget,
+            _action: crate::AxAction,
+        ) -> Result<ActionResult> {
+            Ok(ActionResult::success("native ax"))
         }
     }
 
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn sidecar_handles_screenshot_when_primary_fails() {
-        let script = r#"
+    struct FakeScript {
+        command: String,
+        args: Vec<String>,
+        dir: tempfile::TempDir,
+    }
+
+    impl FakeScript {
+        fn path(&self, name: &str) -> PathBuf {
+            self.dir.path().join(name)
+        }
+
+        fn push_arg(&mut self, arg: impl Into<String>) {
+            self.args.push(arg.into());
+        }
+    }
+
+    fn fake_script(python: &str, powershell: &str) -> FakeScript {
+        let dir = tempfile::tempdir().expect("temp sidecar dir");
+        if cfg!(windows) {
+            let path = dir.path().join("sidecar.ps1");
+            std::fs::write(&path, powershell).expect("write fake sidecar");
+            FakeScript {
+                command: "powershell.exe".to_string(),
+                args: vec![
+                    "-NoProfile".to_string(),
+                    "-NonInteractive".to_string(),
+                    "-ExecutionPolicy".to_string(),
+                    "Bypass".to_string(),
+                    "-File".to_string(),
+                    path.to_string_lossy().into_owned(),
+                ],
+                dir,
+            }
+        } else {
+            let path = dir.path().join("sidecar.py");
+            std::fs::write(&path, python).expect("write fake sidecar");
+            FakeScript {
+                command: "python3".to_string(),
+                args: vec![path.to_string_lossy().into_owned()],
+                dir,
+            }
+        }
+    }
+
+    fn config(script: &FakeScript, mode: SidecarMode, timeout: Duration) -> SidecarConfig {
+        SidecarConfig {
+            command: script.command.clone(),
+            args: script.args.clone(),
+            mode,
+            timeout,
+        }
+    }
+
+    const RESPONDER_PY: &str = r#"
 import json, sys
+ACTIONS = {
+    "execute": {"success": True, "message": "sidecar did it", "screenshot_after": None, "data": None, "evidence": None},
+    "perform_ax_action": {"success": True, "message": "sidecar ax", "screenshot_after": None, "data": None, "evidence": None},
+}
 for line in sys.stdin:
     req = json.loads(line)
-    if req["method"] == "screenshot":
-        result = {"base64": "cG5n", "width": 4, "height": 3}
-        ok = True
+    method = req["method"]
+    if method == "screenshot":
+        result, ok = {"base64": "cG5n", "width": 4, "height": 3}, True
+    elif method in ACTIONS:
+        result, ok = ACTIONS[method], True
     else:
         result, ok = None, False
-    sys.stdout.write(json.dumps({"id": req["id"], "ok": ok, "result": result}) + "\n")
+    sys.stdout.write(json.dumps({"id": req["id"], "ok": ok, "result": result, "error": None if ok else "no"}) + "\n")
     sys.stdout.flush()
 "#;
-        let (cmd, arg, _dir) = fake_script(script);
+
+    const RESPONDER_PS: &str = r#"
+$ErrorActionPreference = 'Stop'
+while ($true) {
+  $line = [Console]::In.ReadLine()
+  if ($null -eq $line) { break }
+  $req = $line | ConvertFrom-Json
+  $ok = $false
+  $result = $null
+  $errorText = 'no'
+  if ($req.method -eq 'screenshot') {
+    $result = @{ base64 = 'cG5n'; width = 4; height = 3 }
+    $ok = $true
+    $errorText = $null
+  } elseif ($req.method -eq 'execute') {
+    $result = @{ success = $true; message = 'sidecar did it'; screenshot_after = $null; data = $null; evidence = $null }
+    $ok = $true
+    $errorText = $null
+  } elseif ($req.method -eq 'perform_ax_action') {
+    $result = @{ success = $true; message = 'sidecar ax'; screenshot_after = $null; data = $null; evidence = $null }
+    $ok = $true
+    $errorText = $null
+  }
+  $resp = @{ id = $req.id; ok = $ok; result = $result; error = $errorText } | ConvertTo-Json -Compress -Depth 8
+  [Console]::Out.WriteLine($resp)
+  [Console]::Out.Flush()
+}
+"#;
+
+    #[tokio::test]
+    async fn sidecar_handles_screenshot_when_primary_fails() {
+        let script = fake_script(RESPONDER_PY, RESPONDER_PS);
         let primary = FailingPrimary { calls: AtomicUsize::new(0) };
-        let adapter =
-            SidecarComputerAdapter::new(Box::new(primary), config(cmd, arg, SidecarMode::Fallback));
+        let adapter = SidecarComputerAdapter::new(
+            Box::new(primary),
+            config(&script, SidecarMode::Fallback, Duration::from_secs(5)),
+        );
         let shot = adapter.screenshot(None).await.expect("sidecar screenshot");
         assert_eq!(shot.width, 4);
         assert_eq!(shot.height, 3);
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn sidecar_fallback_keeps_primary_success() {
-        let script = "import sys\nfor line in sys.stdin:\n    pass\n";
-        let (cmd, arg, _dir) = fake_script(script);
+        let script = fake_script(RESPONDER_PY, RESPONDER_PS);
         let primary = Arc::new(FailingPrimary { calls: AtomicUsize::new(0) });
         let adapter = SidecarComputerAdapter::new(
             Box::new(ArcPrimary(primary.clone())),
-            config(cmd, arg, SidecarMode::Fallback),
+            config(&script, SidecarMode::Fallback, Duration::from_secs(5)),
         );
         let tree = adapter.read_ui_tree(None).await.expect("primary tree");
         assert_eq!(tree[0].label.as_deref(), Some("native"));
@@ -696,27 +796,14 @@ for line in sys.stdin:
         }
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn sidecar_action_and_ax_fallback_decode_results() {
-        let script = r#"
-import json, sys
-for line in sys.stdin:
-    req = json.loads(line)
-    if req["method"] == "execute":
-        result = {"success": True, "message": "sidecar did it", "screenshot_after": None, "data": None, "evidence": None}
-    elif req["method"] == "perform_ax_action":
-        result = {"success": True, "message": "sidecar ax", "screenshot_after": None, "data": None, "evidence": None}
-    else:
-        result = None
-    ok = result is not None
-    sys.stdout.write(json.dumps({"id": req["id"], "ok": ok, "result": result, "error": None if ok else "no"}) + "\n")
-    sys.stdout.flush()
-"#;
-        let (cmd, arg, _dir) = fake_script(script);
+        let script = fake_script(RESPONDER_PY, RESPONDER_PS);
         let primary = FailingPrimary { calls: AtomicUsize::new(0) };
-        let adapter =
-            SidecarComputerAdapter::new(Box::new(primary), config(cmd, arg, SidecarMode::Fallback));
+        let adapter = SidecarComputerAdapter::new(
+            Box::new(primary),
+            config(&script, SidecarMode::Fallback, Duration::from_secs(5)),
+        );
         let result = adapter
             .execute(DesktopAction::Click {
                 target: ClickTarget::Coordinate(Point::new(1, 2)),
@@ -732,5 +819,99 @@ for line in sys.stdin:
             .await
             .expect("sidecar ax");
         assert_eq!(result.message, "sidecar ax");
+    }
+
+    #[tokio::test]
+    async fn sidecar_prefer_uses_sidecar_first_and_falls_back_to_primary() {
+        let script = fake_script(RESPONDER_PY, RESPONDER_PS);
+        let adapter = SidecarComputerAdapter::new(
+            Box::new(StablePrimary),
+            config(&script, SidecarMode::Prefer, Duration::from_secs(5)),
+        );
+        let shot = adapter
+            .screenshot(None)
+            .await
+            .expect("preferred sidecar screenshot");
+        assert_eq!((shot.width, shot.height), (4, 3));
+
+        let missing = SidecarConfig {
+            command: format!("syscity-missing-sidecar-{}", std::process::id()),
+            args: Vec::new(),
+            mode: SidecarMode::Prefer,
+            timeout: Duration::from_millis(200),
+        };
+        let adapter = SidecarComputerAdapter::new(Box::new(StablePrimary), missing);
+        let shot = adapter
+            .screenshot(None)
+            .await
+            .expect("primary fallback in prefer mode");
+        assert_eq!((shot.width, shot.height), (99, 88));
+    }
+
+    const RESTART_PY: &str = r#"
+import json, os, sys, time
+marker = sys.argv[1]
+mode = sys.argv[2]
+if not os.path.exists(marker):
+    open(marker, "w").close()
+    if mode == "sleep":
+        time.sleep(20)
+    sys.exit(0)
+for line in sys.stdin:
+    req = json.loads(line)
+    result = {"base64": "cG5n", "width": 4, "height": 3}
+    sys.stdout.write(json.dumps({"id": req["id"], "ok": True, "result": result, "error": None}) + "\n")
+    sys.stdout.flush()
+"#;
+
+    const RESTART_PS: &str = r#"
+$marker = $args[0]
+$mode = $args[1]
+if (-not (Test-Path $marker)) {
+  Set-Content -Path $marker -Value ''
+  if ($mode -eq 'sleep') { Start-Sleep -Seconds 20 }
+  exit 0
+}
+while ($true) {
+  $line = [Console]::In.ReadLine()
+  if ($null -eq $line) { break }
+  $req = $line | ConvertFrom-Json
+  $result = @{ base64 = 'cG5n'; width = 4; height = 3 }
+  $resp = @{ id = $req.id; ok = $true; result = $result; error = $null } | ConvertTo-Json -Compress -Depth 6
+  [Console]::Out.WriteLine($resp)
+  [Console]::Out.Flush()
+}
+"#;
+
+    async fn restart_after_first_failure(mode: &str) -> Screenshot {
+        let mut script = fake_script(RESTART_PY, RESTART_PS);
+        let marker = script.path("restart-marker");
+        script.push_arg(marker.to_string_lossy().into_owned());
+        script.push_arg(mode.to_string());
+        let timeout = if cfg!(windows) {
+            Duration::from_secs(5)
+        } else {
+            Duration::from_millis(300)
+        };
+        let adapter = SidecarComputerAdapter::new(
+            Box::new(FailingPrimary { calls: AtomicUsize::new(0) }),
+            config(&script, SidecarMode::Fallback, timeout),
+        );
+        adapter
+            .screenshot(None)
+            .await
+            .expect("restarted sidecar screenshot")
+    }
+
+    #[tokio::test]
+    async fn sidecar_restarts_after_timeout() {
+        let shot = restart_after_first_failure("sleep").await;
+        assert_eq!((shot.width, shot.height), (4, 3));
+    }
+
+    #[tokio::test]
+    async fn sidecar_restarts_after_crash() {
+        let shot = restart_after_first_failure("crash").await;
+        assert_eq!((shot.width, shot.height), (4, 3));
     }
 }

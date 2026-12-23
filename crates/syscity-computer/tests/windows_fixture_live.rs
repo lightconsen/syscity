@@ -927,6 +927,47 @@ async fn live_windows_wpf_fixture_semantic_actions() {
 
 #[tokio::test]
 #[ignore = "CI/manual live Windows qualification: needs interactive desktop"]
+async fn live_windows_native_frame_stream() {
+    let dir = tempfile::tempdir().expect("frame stream temp dir");
+    let state_path = dir.path().join("stream-state.log");
+    let _fixture = spawn_fixture(&state_path);
+    wait_state(&state_path, "ready pid=", Duration::from_secs(30));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let adapter =
+        Arc::new(WindowsComputerAdapter::new(Arc::new(NativePlatformBackend::new(dir.path()))));
+    let mut stream = adapter
+        .native_frame_stream()
+        .expect("native DXGI frame stream should be available on the Windows desktop");
+    let first = tokio::time::timeout(Duration::from_secs(5), stream.recv())
+        .await
+        .expect("timed out waiting for the first native frame")
+        .expect("native frame stream closed before the first frame");
+    assert!(first.width > 0 && first.height > 0, "{first:?}");
+    println!("[LIVE WIN] native frame stream first frame {}x{}", first.width, first.height);
+
+    let cover_state = dir.path().join("stream-cover.log");
+    let _cover = spawn_cover_fixture(&cover_state);
+    wait_state(&cover_state, "cover_ready pid=", Duration::from_secs(30));
+
+    let changed = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match stream.recv().await {
+                Some(frame) if frame.base64 != first.base64 => break Some(frame),
+                Some(_) => continue,
+                None => break None,
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for a changed frame from the native stream")
+    .expect("native frame stream closed before a changed frame");
+    assert_ne!(changed.base64, first.base64);
+    println!("[LIVE WIN] native frame stream delivered changed frame");
+}
+
+#[tokio::test]
+#[ignore = "CI/manual live Windows qualification: needs interactive desktop"]
 async fn live_windows_forced_capture_backend_selection() {
     let forced = std::env::var("SYSCITY_WINDOWS_CAPTURE")
         .ok()

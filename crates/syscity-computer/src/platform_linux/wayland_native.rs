@@ -224,6 +224,11 @@ pub fn capture_output_rgba() -> Result<(u32, u32, Vec<u8>), String> {
     queue
         .roundtrip(&mut state)
         .map_err(|e| format!("Wayland registry roundtrip failed: {e}"))?;
+    // Flush the binds queued while dispatching the registry events and
+    // collect the initial wl_output events (name/scale/mode/done).
+    queue
+        .roundtrip(&mut state)
+        .map_err(|e| format!("Wayland registry bind roundtrip failed: {e}"))?;
     let Some(manager) = state.manager.clone() else {
         return Err("compositor does not advertise zwlr_screencopy_manager_v1".to_string());
     };
@@ -460,6 +465,9 @@ impl VirtualPointer {
         queue
             .roundtrip(&mut state)
             .map_err(|e| format!("Wayland registry roundtrip failed: {e}"))?;
+        queue
+            .roundtrip(&mut state)
+            .map_err(|e| format!("Wayland registry bind roundtrip failed: {e}"))?;
         let Some(manager) = state.manager.take() else {
             return Err("compositor does not advertise zwlr_virtual_pointer_manager_v1".to_string());
         };

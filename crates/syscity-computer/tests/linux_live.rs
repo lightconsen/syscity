@@ -340,6 +340,82 @@ fn live_wayland_probe_reports_honest_capabilities_when_available() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn live_wayland_native_wlroots_capture_and_pointer() {
+    use base64::Engine as _;
+    use syscity_computer::platform_linux::WaylandComputerAdapter;
+
+    let caps = wayland::probe();
+    let has_display = caps
+        .wayland_display
+        .as_deref()
+        .is_some_and(|display| !display.trim().is_empty());
+    if !has_display {
+        skip_live(
+            "SYSCITY_REQUIRE_LIVE_WAYLAND",
+            "live wlroots Wayland test: WAYLAND_DISPLAY is not set. Run under Sway or another              wlroots compositor that advertises wlr-screencopy and wlr-virtual-pointer."
+                .to_string(),
+        );
+        return;
+    }
+    if caps.screenshot.backend.as_deref() != Some("wlr-screencopy-native")
+        || caps.pointer.backend.as_deref() != Some("wlr-virtual-pointer")
+    {
+        skip_live(
+            "SYSCITY_REQUIRE_LIVE_WAYLAND",
+            format!(
+                "live wlroots Wayland test: compositor did not advertise the native wlroots                  protocols ({})",
+                caps.diagnostics()
+            ),
+        );
+        return;
+    }
+
+    let dir = tempfile::tempdir().expect("Wayland live temp dir");
+    let adapter = WaylandComputerAdapter::new(Arc::new(NativePlatformBackend::new(dir.path())));
+    let shot = adapter
+        .screenshot(None)
+        .await
+        .expect("native wlroots screencopy");
+    assert!(shot.width > 0 && shot.height > 0, "{shot:?}");
+    let png = base64::engine::general_purpose::STANDARD
+        .decode(&shot.base64)
+        .expect("native screenshot base64");
+    assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"), "native screenshot must be PNG");
+    println!("[LIVE WAYLAND] native screencopy {}x{}", shot.width, shot.height);
+
+    let region = adapter
+        .screenshot(Some(syscity_computer::Rect::new(0, 0, 32, 24)))
+        .await
+        .expect("native wlroots screencopy region");
+    assert_eq!((region.width, region.height), (32, 24));
+
+    let moved = adapter
+        .execute(DesktopAction::PointerMove { to: Point::new(20, 20) })
+        .await
+        .expect("native virtual pointer move");
+    assert!(moved.success, "native virtual pointer move failed: {moved:?}");
+    let clicked = adapter
+        .execute(DesktopAction::Click {
+            target: ClickTarget::Coordinate(Point::new(20, 20)),
+            button: MouseButton::Left,
+        })
+        .await
+        .expect("native virtual pointer click");
+    assert!(clicked.success, "native virtual pointer click failed: {clicked:?}");
+    let scrolled = adapter
+        .execute(DesktopAction::Scroll {
+            target: ClickTarget::Coordinate(Point::new(20, 20)),
+            direction: ScrollDirection::Down,
+            amount: 1,
+        })
+        .await
+        .expect("native virtual pointer scroll");
+    assert!(scrolled.success, "native virtual pointer scroll failed: {scrolled:?}");
+    println!("[LIVE WAYLAND] native virtual pointer move/click/scroll ok");
+}
+
 #[test]
 fn live_atspi_worker_handshakes_or_reports_skip_reason() {
     let env = syscity_computer::platform_linux::atspi_worker::AtspiEnvironment::from_env();

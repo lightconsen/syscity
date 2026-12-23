@@ -1597,6 +1597,9 @@ mod tests {
         bool_attributes: Vec<(u64, String, bool)>,
         fail_role_for: HashSet<u64>,
         timeout_on_children_for: HashSet<u64>,
+        fail_action_for: HashMap<u64, AxError>,
+        fail_set_value_for: HashMap<u64, AxError>,
+        fail_bool_for: HashMap<u64, AxError>,
     }
 
     impl FakeAx {
@@ -1707,6 +1710,9 @@ mod tests {
             Ok(self.get(element).window_number)
         }
         fn perform_action(&mut self, element: u64, action: &str) -> Result<(), AxError> {
+            if let Some(error) = self.fail_action_for.get(&element).cloned() {
+                return Err(error);
+            }
             self.performed.push((element, action.to_string()));
             Ok(())
         }
@@ -1714,6 +1720,9 @@ mod tests {
             Ok(self.get(element).settable)
         }
         fn set_value(&mut self, element: u64, value: &str) -> Result<(), AxError> {
+            if let Some(error) = self.fail_set_value_for.get(&element).cloned() {
+                return Err(error);
+            }
             self.set_values.push((element, value.to_string()));
             Ok(())
         }
@@ -1727,6 +1736,9 @@ mod tests {
             attribute: &str,
             value: bool,
         ) -> Result<(), AxError> {
+            if let Some(error) = self.fail_bool_for.get(&element).cloned() {
+                return Err(error);
+            }
             self.bool_attributes
                 .push((element, attribute.to_string(), value));
             Ok(())
@@ -1951,6 +1963,94 @@ mod tests {
                 .unwrap_err();
             assert_eq!(err, AxError::Api(AX_ERROR_ACTION_UNSUPPORTED), "{action:?}");
         }
+    }
+
+    #[test]
+    fn native_action_source_faults_are_structured_and_never_fallback() {
+        let mut fake = sample_app();
+        fake.node(12, "AXButton", Some("Save")).settable = true;
+        fake.node(13, "AXTextField", Some("Title")).settable = true;
+
+        fake.fail_action_for.insert(12, AxError::Api(-25204));
+        let err = perform_action_from_source(
+            &mut fake,
+            None,
+            None,
+            &[0, 0, 0],
+            None,
+            &AxAction::Increment,
+        )
+        .unwrap_err();
+        assert_eq!(err, AxError::Api(-25204));
+        assert!(!err.falls_back_to_legacy());
+        assert!(fake.performed.is_empty(), "a failed action must not be recorded");
+
+        fake.fail_action_for.clear();
+        fake.fail_action_for.insert(12, AxError::Timeout);
+        let err =
+            perform_action_from_source(&mut fake, None, None, &[0, 0, 0], None, &AxAction::Press)
+                .unwrap_err();
+        assert_eq!(err, AxError::Timeout);
+        assert!(matches!(err.into_computer_error(), ComputerError::Timeout));
+
+        fake.fail_bool_for.insert(12, AxError::PermissionDenied);
+        let err =
+            perform_action_from_source(&mut fake, None, None, &[0, 0, 0], None, &AxAction::Select)
+                .unwrap_err();
+        assert_eq!(err, AxError::PermissionDenied);
+        assert!(matches!(err.into_computer_error(), ComputerError::PermissionMissing { .. }));
+        assert!(fake.bool_attributes.is_empty());
+
+        fake.fail_set_value_for
+            .insert(13, AxError::AttributeUnavailable);
+        let err = perform_action_from_source(
+            &mut fake,
+            None,
+            None,
+            &[0, 0, 1],
+            None,
+            &AxAction::SetValue { value: "value".to_string() },
+        )
+        .unwrap_err();
+        assert_eq!(err, AxError::AttributeUnavailable);
+        assert!(matches!(err.into_computer_error(), ComputerError::ElementNotFound(_)));
+        assert!(fake.set_values.is_empty());
+    }
+
+    #[test]
+    fn native_look_readback_rejects_changed_bounds_and_role() {
+        let mut fake = sample_app();
+        let look = NativeLook {
+            pid: Some(100),
+            window_number: Some(4242),
+            role: "AXButton".to_string(),
+            label: Some("Save".to_string()),
+            bounds: Some(Rect::new(10, 20, 80, 30)),
+        };
+        fake.node(12, "AXButton", Some("Save")).bounds = Some(Rect::new(11, 20, 80, 30));
+        let err = perform_action_from_source(
+            &mut fake,
+            None,
+            None,
+            &[0, 0, 0],
+            Some(&look),
+            &AxAction::Press,
+        )
+        .unwrap_err();
+        assert_eq!(err, AxError::StaleElement);
+
+        fake.node(12, "AXImage", Some("Save")).bounds = Some(Rect::new(10, 20, 80, 30));
+        let err = perform_action_from_source(
+            &mut fake,
+            None,
+            None,
+            &[0, 0, 0],
+            Some(&look),
+            &AxAction::Press,
+        )
+        .unwrap_err();
+        assert_eq!(err, AxError::StaleElement);
+        assert!(fake.performed.is_empty());
     }
 
     #[test]

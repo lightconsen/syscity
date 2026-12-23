@@ -432,6 +432,12 @@ jobs:
           cargo test -p syscity-computer --all-features --test windows_fixture_live `
             live_windows_forced_capture_backend_selection -- --ignored --nocapture --test-threads=1
 
+      - name: Run Windows native frame stream qualification
+        shell: pwsh
+        run: |
+          cargo test -p syscity-computer --all-features --test windows_fixture_live `
+            live_windows_native_frame_stream -- --ignored --nocapture --test-threads=1
+
   linux-qualification:
     name: Linux Live Qualification
     runs-on: ubuntu-latest
@@ -446,7 +452,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y protobuf-compiler pkg-config libasound2-dev libdbus-1-dev \
             xvfb dbus-x11 at-spi2-core python3-gi gir1.2-atspi-2.0 \
-            openbox gir1.2-gtk-3.0 python3-pyqt5 weston
+            openbox gir1.2-gtk-3.0 python3-pyqt5 weston sway
           sudo apt-get install -y python3-pyqt6 || true
 
       - name: Install Rust
@@ -504,6 +510,40 @@ jobs:
             SYSCITY_REQUIRE_LIVE_WAYLAND=1 \
             cargo test -p syscity-computer --all-features --test linux_live \
               live_wayland_probe_reports_honest_capabilities_when_available -- --nocapture
+
+      - name: Run Linux native wlroots Wayland qualification (headless Sway)
+        run: |
+          dbus-run-session -- bash -euo pipefail -c '
+            runtime_dir="$(mktemp -d)"
+            chmod 700 "$runtime_dir"
+            echo "# minimal headless sway config" > "$runtime_dir/sway.conf"
+            export XDG_RUNTIME_DIR="$runtime_dir"
+            WLR_BACKENDS=headless \
+            WLR_HEADLESS_OUTPUTS=1 \
+            WLR_LIBINPUT_NO_DEVICES=1 \
+            WLR_RENDERER=pixman \
+              sway -c "$runtime_dir/sway.conf" >"$runtime_dir/sway.log" 2>&1 &
+            sway_pid=$!
+            trap "kill $sway_pid 2>/dev/null || true; wait $sway_pid 2>/dev/null || true; rm -rf $runtime_dir" EXIT
+            socket_name=""
+            for _ in $(seq 1 150); do
+              socket="$(find "$runtime_dir" -maxdepth 1 -type s -name "wayland-*" | head -n1 || true)"
+              if [ -n "$socket" ]; then
+                socket_name="$(basename "$socket")"
+                break
+              fi
+              if ! kill -0 "$sway_pid" 2>/dev/null; then
+                cat "$runtime_dir/sway.log" >&2
+                exit 1
+              fi
+              sleep 0.2
+            done
+            test -n "$socket_name"
+            export WAYLAND_DISPLAY="$socket_name"
+            SYSCITY_REQUIRE_LIVE_WAYLAND=1 \
+              cargo test -p syscity-computer --all-features --test linux_live \
+                live_wayland_native_wlroots_capture_and_pointer -- --nocapture
+          '
 
   release-link:
     name: Release Link (macOS)
