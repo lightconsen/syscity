@@ -1117,7 +1117,7 @@ impl ComputerAdapter for X11ComputerAdapter {
             let tree = tokio::task::spawn_blocking(move || {
                 let mut service = crate::platform_linux::atspi::shared_service();
                 let limits = crate::platform_linux::atspi::TreeLimits {
-                    max_depth: 3,
+                    max_depth: 5,
                     ..Default::default()
                 };
                 service
@@ -2126,7 +2126,7 @@ impl ComputerAdapter for WaylandComputerAdapter {
             let tree = tokio::task::spawn_blocking(move || {
                 let mut service = crate::platform_linux::atspi::shared_service();
                 let limits = crate::platform_linux::atspi::TreeLimits {
-                    max_depth: 3,
+                    max_depth: 5,
                     ..Default::default()
                 };
                 service

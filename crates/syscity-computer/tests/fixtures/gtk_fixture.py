@@ -67,7 +67,7 @@ def main():
 
     press_button = Gtk.Button(label="Press Me")
     rename_button = Gtk.Button(label="Rename Target")
-    # Keep controls within the adapter's bounded depth-3 tree read.
+    # Keep controls within the adapter's bounded tree read (depth 5).
     box.pack_start(press_button, False, False, 0)
     box.pack_start(rename_button, False, False, 0)
 
