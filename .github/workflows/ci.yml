@@ -563,6 +563,9 @@ jobs:
           chmod 600 "$ssh_dir/authorized_keys" "$ssh_dir/id" "$ssh_dir/host_key"
           mkdir -p "$HOME/.ssh"
           chmod 700 "$HOME/.ssh"
+          # OpenSSH with UsePAM=no refuses a shadow-locked account; the hosted
+          # runner's password field is not needed for key-only loopback auth.
+          sudo usermod -p "*" "$(whoami)"
           sudo mkdir -p /run/sshd
           port="$((20000 + RANDOM % 20000))"
           cat > "$ssh_dir/sshd_config" <<EOF
