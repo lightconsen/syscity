@@ -41,6 +41,15 @@ done
 # cargo-zigbuild: mirror the real target dir under zig's spelling via symlink.
 WS_ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 mkdir -p "$WS_ROOT/target"
-ln -sfn x86_64-pc-windows-gnu "$WS_ROOT/target/x86_64-windows-gnu"
+LINK="$WS_ROOT/target/x86_64-windows-gnu"
+# Keep this idempotent: build scripts (aws-lc-sys/cc) invoke this wrapper from
+# many parallel compile jobs, and replacing an already-correct symlink each
+# time creates a window where zig sees the output directory missing.
+if [ ! -L "$LINK" ] || [ "$(readlink "$LINK")" != "x86_64-pc-windows-gnu" ]; then
+    if [ -d "$LINK" ] && [ ! -L "$LINK" ]; then
+        rm -rf "$LINK"
+    fi
+    ln -sfn x86_64-pc-windows-gnu "$LINK" 2>/dev/null || true
+fi
 
 exec "$ZIG" cc -target x86_64-windows-gnu "$@"
