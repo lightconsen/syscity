@@ -191,6 +191,8 @@ def main():
                 )
             except Exception as exc:
                 log(f"drag_origin_error {exc}")
+            if not window.get_mapped():
+                return
             try:
                 origin = window.get_position()
                 if origin is None:
