@@ -16,7 +16,7 @@ use base64::Engine as _;
 use std::fs::{remove_file, File, OpenOptions};
 use std::os::fd::{AsFd, AsRawFd};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use wayland_client::protocol::wl_buffer;
 use wayland_client::protocol::wl_output;
@@ -278,7 +278,9 @@ pub fn capture_output_rgba() -> Result<(u32, u32, Vec<u8>), String> {
         (),
     );
     capture_frame.copy(&wl_buffer);
-    for _ in 0..64 {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut ready = false;
+    loop {
         queue
             .roundtrip(&mut state)
             .map_err(|e| format!("Wayland screencopy roundtrip failed: {e}"))?;
@@ -290,10 +292,15 @@ pub fn capture_output_rgba() -> Result<(u32, u32, Vec<u8>), String> {
             return Err("compositor reported screencopy failure".to_string());
         }
         if frame.ready {
+            ready = true;
             break;
         }
+        drop(frame);
+        if Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
     }
-    let ready = frame.lock().unwrap_or_else(|e| e.into_inner()).ready;
     if !ready {
         if let Err(error) = remove_file(&path) {
             tracing::debug!("[computer] failed to remove Wayland shm file: {error}");

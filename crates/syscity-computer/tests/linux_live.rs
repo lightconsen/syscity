@@ -374,6 +374,30 @@ async fn live_wayland_native_wlroots_capture_and_pointer() {
 
     let dir = tempfile::tempdir().expect("Wayland live temp dir");
     let adapter = WaylandComputerAdapter::new(Arc::new(NativePlatformBackend::new(dir.path())));
+    // Map a real Wayland client before capturing: a headless compositor with
+    // no committed window may have produced no output frame yet, which would
+    // leave wlr-screencopy waiting for damage.
+    let state_dir = tempfile::tempdir().expect("Wayland fixture state dir");
+    let state_path = state_dir.path().join("wayland-gtk.log");
+    let _fixture = spawn_gtk_wayland_fixture(&state_path);
+    wait_state(&state_path, "ready covered=false", Duration::from_secs(10));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let (x, y, width, height) = loop {
+        if let Some(origin) = last_drag_origin(&read_state(&state_path)) {
+            break origin;
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "Wayland GTK fixture did not report its drag geometry; state={:?}",
+                read_state(&state_path)
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert!(width > 8 && height > 8, "unexpected drag area {width}x{height}");
+    let (window_x, window_y) = last_window_origin(&read_state(&state_path)).unwrap_or((0, 0));
+    let center = Point::new(window_x + x + (width / 2) as i32, window_y + y + (height / 2) as i32);
+
     let shot = adapter
         .screenshot(None)
         .await
@@ -414,29 +438,6 @@ async fn live_wayland_native_wlroots_capture_and_pointer() {
         .expect("native virtual pointer scroll");
     assert!(scrolled.success, "native virtual pointer scroll failed: {scrolled:?}");
     println!("[LIVE WAYLAND] native virtual pointer move/click/scroll ok");
-
-    // Observable proof: a real GTK fixture under Sway receives the native
-    // virtual pointer click, drag and scroll and records them in its state.
-    let state_dir = tempfile::tempdir().expect("Wayland fixture state dir");
-    let state_path = state_dir.path().join("wayland-gtk.log");
-    let _fixture = spawn_gtk_wayland_fixture(&state_path);
-    wait_state(&state_path, "ready covered=false", Duration::from_secs(10));
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let (x, y, width, height) = loop {
-        if let Some(origin) = last_drag_origin(&read_state(&state_path)) {
-            break origin;
-        }
-        if Instant::now() >= deadline {
-            panic!(
-                "Wayland GTK fixture did not report its drag geometry; state={:?}",
-                read_state(&state_path)
-            );
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    };
-    assert!(width > 8 && height > 8, "unexpected drag area {width}x{height}");
-    let (window_x, window_y) = last_window_origin(&read_state(&state_path)).unwrap_or((0, 0));
-    let center = Point::new(window_x + x + (width / 2) as i32, window_y + y + (height / 2) as i32);
 
     let observable_click = adapter
         .execute(DesktopAction::Click {
