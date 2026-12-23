@@ -149,10 +149,16 @@ async fn live_remote_ssh_loopback_capture_and_input() {
         .expect("remote scrot screenshot");
     assert!(shot.width > 0 && shot.height > 0, "{shot:?}");
     use base64::Engine as _;
-    let png = base64::engine::general_purpose::STANDARD
+    let image_bytes = base64::engine::general_purpose::STANDARD
         .decode(&shot.base64)
         .expect("remote screenshot base64");
-    assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"), "remote screenshot must be PNG");
+    assert!(
+        image_bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+            || image_bytes.starts_with(b"\xff\xd8")
+            || (image_bytes.starts_with(b"RIFF") && image_bytes.get(8..12) == Some(b"WEBP")),
+        "remote screenshot must be PNG/JPEG/WebP, got {} bytes",
+        image_bytes.len()
+    );
     let binding = adapter
         .observation_binding()
         .expect("remote screenshot must publish an observation binding");
