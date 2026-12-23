@@ -30,7 +30,7 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 
 use crate::screen_state::pixel_diff;
-use crate::types::{Screenshot, UiElement};
+use crate::types::{Rect, Screenshot, UiElement};
 
 /// Default interval between fresh captures when a loop starts a perception hub.
 const DEFAULT_CAPTURE_INTERVAL_MS: u64 = 120;
@@ -91,6 +91,10 @@ pub struct FrameEvent {
     pub diff_pct: Option<f32>,
     /// Whether the change from the previous frame is below the hub threshold.
     pub stable: bool,
+    /// Bounding boxes of changed regions from the pixel diff, largest first.
+    pub changed_regions: Vec<Rect>,
+    /// Whether `changed_regions` was capped and may omit smaller changes.
+    pub regions_truncated: bool,
 }
 
 /// A UI-tree read tagged with the frame sequence it was taken at.
@@ -185,10 +189,22 @@ impl PerceptionHub {
     pub fn publish_screenshot(&self, screenshot: Screenshot) -> FrameEvent {
         let previous = self.frame_tx.borrow().clone();
         let seq = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
-        let diff_pct = previous.as_ref().and_then(|prev| {
-            let diff = pixel_diff(&prev.screenshot, &screenshot);
-            (!diff.decode_failed).then_some(diff.change_percentage)
-        });
+        let diff = previous
+            .as_ref()
+            .map(|prev| pixel_diff(&prev.screenshot, &screenshot));
+        let diff_pct = diff
+            .as_ref()
+            .filter(|diff| !diff.decode_failed)
+            .map(|diff| diff.change_percentage);
+        let changed_regions = diff
+            .as_ref()
+            .filter(|diff| !diff.decode_failed)
+            .map(|diff| diff.changed_regions.clone())
+            .unwrap_or_default();
+        let regions_truncated = diff
+            .as_ref()
+            .filter(|diff| !diff.decode_failed)
+            .is_some_and(|diff| diff.regions_truncated);
         let stable = diff_pct.is_none_or(|pct| pct < self.config.stable_threshold);
         let event = FrameEvent {
             seq,
@@ -196,6 +212,8 @@ impl PerceptionHub {
             screenshot,
             diff_pct,
             stable,
+            changed_regions,
+            regions_truncated,
         };
         if diff_pct.is_some_and(|pct| pct >= self.config.stable_threshold) {
             self.changed_seq.store(seq, Ordering::SeqCst);
