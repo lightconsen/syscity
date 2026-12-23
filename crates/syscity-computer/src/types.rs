@@ -863,6 +863,24 @@ pub enum ClickTarget {
     ElementRoleLabel { role: String, label: String },
 }
 
+/// Active IME composition state for the focused window.
+///
+/// On Windows this is read through IMM32 (`ImmGetCompositionStringW`) so a
+/// model can see the in-progress composition string, its cursor position, and
+/// the most recently committed result before deciding whether to accept,
+/// cancel, or keep typing. Platforms without an IME reader return `None`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ImeComposition {
+    /// Whether an IME is open for the focused window.
+    pub open: bool,
+    /// The in-progress composition string, if any.
+    pub composition: String,
+    /// Cursor position within `composition`, in UTF-16 code units.
+    pub cursor: u32,
+    /// The most recently committed IME result string, if any.
+    pub result: String,
+}
+
 /// A desktop action the agent wants to perform.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

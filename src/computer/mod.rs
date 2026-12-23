@@ -99,12 +99,14 @@ pub async fn create_adapter_with_options(
     );
     #[cfg(target_os = "macos")]
     {
-        return platform_macos::create(backend).await;
+        let adapter = platform_macos::create(backend).await?;
+        return Ok(syscity_computer::sidecar::SidecarComputerAdapter::wrap_from_env(adapter));
     }
 
     #[cfg(target_os = "windows")]
     {
-        return platform_windows::create(backend).await;
+        let adapter = platform_windows::create(backend).await?;
+        return Ok(syscity_computer::sidecar::SidecarComputerAdapter::wrap_from_env(adapter));
     }
 
     #[cfg(target_os = "linux")]
@@ -118,7 +120,8 @@ pub async fn create_adapter_with_options(
                     .to_string(),
             ));
         }
-        return platform_linux::create_with_options(backend, options.headless).await;
+        let adapter = platform_linux::create_with_options(backend, options.headless).await?;
+        return Ok(syscity_computer::sidecar::SidecarComputerAdapter::wrap_from_env(adapter));
     }
 
     Err(ComputerError::UnsupportedPlatform(std::env::consts::OS.to_string()))

@@ -89,6 +89,10 @@ use windows_sys::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, DPI_AWARENESS_PER_MONITOR_AWARE,
     DPI_AWARENESS_SYSTEM_AWARE, DPI_AWARENESS_UNAWARE, MDT_EFFECTIVE_DPI,
 };
+use windows_sys::Win32::UI::Input::Ime::{
+    ImmGetCompositionStringW, ImmGetContext, ImmGetOpenStatus, ImmReleaseContext, GCS_COMPSTR,
+    GCS_CURSORPOS, GCS_RESULTSTR,
+};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     MapVirtualKeyW, SendInput, INPUT, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
     KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE,
@@ -1442,6 +1446,88 @@ impl Drop for ClipboardBuffer {
 
 /// Read Unicode text from the Windows clipboard. Empty or unavailable text
 /// returns an empty string; the tool normalizes it to its empty marker.
+/// Decode a NUL-terminated UTF-16 buffer into a Rust string.
+fn utf16_units_to_string(units: &[u16]) -> String {
+    let end = units
+        .iter()
+        .position(|unit| *unit == 0)
+        .unwrap_or(units.len());
+    String::from_utf16_lossy(&units[..end])
+}
+
+/// Read the focused window's active IME composition through IMM32.
+///
+/// Returns `Ok(None)` when there is no foreground window or no IME context
+/// (for example a console or a window without an input method); callers can
+/// then fall back to typing literal text. An open IME with no composition
+/// still returns `Some` with `open: true` and an empty composition string.
+pub fn read_ime_composition() -> Result<Option<crate::types::ImeComposition>, String> {
+    // SAFETY: GetForegroundWindow has no preconditions.
+    let hwnd = unsafe { GetForegroundWindow() };
+    if hwnd.is_null() {
+        return Ok(None);
+    }
+    // SAFETY: hwnd is a live window handle.
+    let context = unsafe { ImmGetContext(hwnd) };
+    if context.is_null() {
+        return Ok(None);
+    }
+    // SAFETY: context is a live HIMC for the foreground window.
+    let open = unsafe { ImmGetOpenStatus(context) } != 0;
+    let composition = read_composition_string(context, GCS_COMPSTR);
+    let result = read_composition_string(context, GCS_RESULTSTR);
+    let cursor = read_ime_cursor(context);
+    // SAFETY: context was returned by ImmGetContext for hwnd.
+    let released = unsafe { ImmReleaseContext(hwnd, context) };
+    if released == 0 {
+        tracing::debug!("[computer] ImmReleaseContext failed for foreground window");
+    }
+    Ok(Some(crate::types::ImeComposition {
+        open,
+        composition,
+        cursor,
+        result,
+    }))
+}
+
+fn read_composition_string(context: windows_sys::Win32::UI::Input::Ime::HIMC, kind: u32) -> String {
+    // SAFETY: context is live; querying the byte length with a null buffer is
+    // the documented two-call pattern.
+    let byte_len = unsafe { ImmGetCompositionStringW(context, kind, std::ptr::null_mut(), 0) };
+    if byte_len <= 0 {
+        return String::new();
+    }
+    let unit_len = (byte_len as usize) / 2;
+    let mut buffer = vec![0u16; unit_len];
+    // SAFETY: buffer is valid for byte_len bytes.
+    let written = unsafe {
+        ImmGetCompositionStringW(
+            context,
+            kind,
+            buffer.as_mut_ptr().cast::<std::ffi::c_void>(),
+            byte_len as u32,
+        )
+    };
+    if written <= 0 {
+        return String::new();
+    }
+    let written_units = (written as usize / 2).min(buffer.len());
+    utf16_units_to_string(&buffer[..written_units])
+}
+
+/// Read the IME cursor position (UTF-16 code units) from the context.
+fn read_ime_cursor(context: windows_sys::Win32::UI::Input::Ime::HIMC) -> u32 {
+    // SAFETY: context is live; GCS_CURSORPOS returns the position directly in
+    // the low word of the result.
+    let value =
+        unsafe { ImmGetCompositionStringW(context, GCS_CURSORPOS, std::ptr::null_mut(), 0) };
+    if value < 0 {
+        0
+    } else {
+        value as u32
+    }
+}
+
 pub fn clipboard_read_text() -> Result<String, String> {
     let _session = ClipboardSession::open(std::ptr::null_mut())?;
     // SAFETY: the clipboard is open on this thread.
@@ -3643,4 +3729,17 @@ impl WorkerTransport for ComUiaTransport {
 /// Build a native COM UIA transport.
 pub fn com_uia_transport() -> Arc<ComUiaTransport> {
     Arc::new(ComUiaTransport::new())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::utf16_units_to_string;
+
+    #[test]
+    fn ime_utf16_decoder_stops_at_nul_and_handles_surrogates() {
+        assert_eq!(utf16_units_to_string(&[0x4f60, 0x597d, 0]), "你好");
+        // U+1F600 as a surrogate pair.
+        assert_eq!(utf16_units_to_string(&[0xD83D, 0xDE00]), "😀");
+        assert_eq!(utf16_units_to_string(&[]), "");
+    }
 }

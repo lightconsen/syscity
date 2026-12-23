@@ -633,6 +633,7 @@ fn push_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
 ///
 /// DXGI Desktop Duplication reports the display rotation separately from the
 /// desktop image; this converts the unrotated image into display orientation.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 pub(crate) fn rotate_rgba_clockwise(
     width: u32,
     height: u32,

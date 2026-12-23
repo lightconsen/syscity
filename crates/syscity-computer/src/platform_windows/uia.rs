@@ -1560,10 +1560,8 @@ impl UiaEngine {
                 if range.read_only {
                     return Err(UiaError::ReadOnly { element: element.token.clone() });
                 }
-                let fresh = match self.backend_call(element, UiaCallOp::GetRangeValue) {
-                    Ok(response) => self.expect_range(response)?,
-                    Err(error) => return Err(error),
-                };
+                let fresh =
+                    self.expect_range(self.backend_call(element, UiaCallOp::GetRangeValue)?)?;
                 let step = if fresh.small_change.is_finite() && fresh.small_change > 0.0 {
                     fresh.small_change
                 } else if fresh.large_change.is_finite() && fresh.large_change > 0.0 {

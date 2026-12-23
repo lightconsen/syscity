@@ -374,6 +374,15 @@ async fn live_windows_fixture_actions_uia_and_worker_restart() {
     assert!(focused.success, "native UIA Focus failed: {focused:?}");
     wait_state(&state_path, "focus input", Duration::from_secs(3));
     println!("[LIVE WIN] native UIA Focus ok");
+    let ime = adapter
+        .ime_composition()
+        .expect("IME composition readback should be available on Windows");
+    assert!(
+        ime.composition.len() <= 4096,
+        "IME composition unexpectedly large: {}",
+        ime.composition.len()
+    );
+    println!("[LIVE WIN] IME readback ok (open={})", ime.open);
 
     let roots = wait_tree(&adapter, "Item One", &state_path).await;
     let item_one = find_label(&roots, "Item One").expect("Item One list item");
