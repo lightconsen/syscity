@@ -1,8 +1,7 @@
 version: 2
-# Security-only policy: routine version updates are disabled for the
-# application crates (`open-pull-requests-limit: 0`). Dependabot security
-# updates still open PRs for advisories when they are enabled in the
-# repository settings; GitHub Actions stay on a low-volume monthly schedule.
+# Security-only policy: routine version updates are disabled for every
+# ecosystem (`open-pull-requests-limit: 0`). Dependabot security updates still
+# open PRs for advisories when they are enabled in the repository settings.
 updates:
   # Rust Cargo dependencies
   - package-ecosystem: "cargo"
@@ -96,7 +95,7 @@ updates:
     directory: "/"
     schedule:
       interval: "monthly"
-    open-pull-requests-limit: 5
+    open-pull-requests-limit: 0
     assignees:
       - "lightconsen"
     labels:
