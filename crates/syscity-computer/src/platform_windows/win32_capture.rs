@@ -30,7 +30,10 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_SDK_VERSION,
     D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
 };
-use windows::Win32::Graphics::Dxgi::Common::DXGI_MODE_ROTATION_IDENTITY;
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_MODE_ROTATION_IDENTITY, DXGI_MODE_ROTATION_ROTATE180, DXGI_MODE_ROTATION_ROTATE270,
+    DXGI_MODE_ROTATION_ROTATE90,
+};
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, IDXGIAdapter, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput, IDXGIOutput1,
     IDXGIOutputDuplication, IDXGIResource, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_SESSION_DISCONNECTED,
@@ -593,15 +596,18 @@ fn dxgi_capture_sync(
         })?;
         // SAFETY: duplication is live.
         let duplication_desc = unsafe { duplication.GetDesc() };
-        if duplication_desc.Rotation != DXGI_MODE_ROTATION_IDENTITY {
-            return Err(backend_failed(
-                backend,
-                format!(
-                    "DXGI output {} is rotated (rotation {:?}); refusing unrotated pixels",
-                    plan.display_id, duplication_desc.Rotation
-                ),
-            ));
-        }
+        let rotation_degrees = match duplication_desc.Rotation {
+            DXGI_MODE_ROTATION_IDENTITY => 0u16,
+            DXGI_MODE_ROTATION_ROTATE90 => 90,
+            DXGI_MODE_ROTATION_ROTATE180 => 180,
+            DXGI_MODE_ROTATION_ROTATE270 => 270,
+            other => {
+                return Err(backend_failed(
+                    backend,
+                    format!("DXGI output {} has unknown rotation {other:?}", plan.display_id),
+                ))
+            }
+        };
         let frame_result = acquire_dxgi_frame(&duplication, device, context);
         // Always release the acquired frame before returning, including on
         // copy/map failures.
@@ -611,6 +617,9 @@ fn dxgi_capture_sync(
         release.map_err(|error| {
             backend_failed(backend, win_error("IDXGIOutputDuplication::ReleaseFrame failed", error))
         })?;
+        let (width, height, rgba) =
+            super::capture::rotate_rgba_clockwise(width, height, &rgba, rotation_degrees)
+                .map_err(|detail| backend_failed(backend, detail))?;
         tiles.push((plan, width, height, rgba));
     }
     let rgba = composite_capture_tiles(region, &tiles)?;

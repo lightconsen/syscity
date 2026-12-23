@@ -629,6 +629,53 @@ fn push_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
 ///
 /// Stored blocks keep the implementation dependency-free and deterministic;
 /// screenshots are compressed later by the encoder/transport when configured.
+/// Rotate an RGBA8 buffer clockwise by 90, 180, or 270 degrees.
+///
+/// DXGI Desktop Duplication reports the display rotation separately from the
+/// desktop image; this converts the unrotated image into display orientation.
+pub(crate) fn rotate_rgba_clockwise(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    degrees: u16,
+) -> Result<(u32, u32, Vec<u8>), String> {
+    let expected = width as usize * height as usize * 4;
+    if rgba.len() != expected {
+        return Err(format!(
+            "RGBA buffer length {} does not match {}x{}",
+            rgba.len(),
+            width,
+            height
+        ));
+    }
+    let (out_w, out_h) = match degrees {
+        0 | 180 => (width, height),
+        90 | 270 => (height, width),
+        other => return Err(format!("unsupported rotation {other} degrees")),
+    };
+    if degrees == 0 {
+        return Ok((width, height, rgba.to_vec()));
+    }
+    let mut out = vec![0u8; rgba.len()];
+    let src_w = width as usize;
+    let src_h = height as usize;
+    let dst_w = out_w as usize;
+    for sy in 0..src_h {
+        for sx in 0..src_w {
+            let (dx, dy) = match degrees {
+                90 => (src_h - 1 - sy, sx),
+                180 => (src_w - 1 - sx, src_h - 1 - sy),
+                270 => (sy, src_w - 1 - sx),
+                _ => unreachable!(),
+            };
+            let src = (sy * src_w + sx) * 4;
+            let dst = (dy * dst_w + dx) * 4;
+            out[dst..dst + 4].copy_from_slice(&rgba[src..src + 4]);
+        }
+    }
+    Ok((out_w, out_h, out))
+}
+
 pub fn encode_png_rgba(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, CaptureError> {
     if width == 0 || height == 0 {
         return Err(CaptureError::InvalidDimensions);
@@ -1267,5 +1314,35 @@ mod tests {
             .expect("space");
         assert_eq!((space.screen_x, space.screen_y), (-100, 20));
         assert_eq!(space.image_to_screen(0, 0), (-100, 20));
+    }
+}
+
+#[cfg(test)]
+mod rotation_tests {
+    use super::rotate_rgba_clockwise;
+
+    #[test]
+    fn rotation_maps_pixels_and_dimensions() {
+        // 2x1 image: left red, right green.
+        let rgba = vec![255, 0, 0, 255, 0, 255, 0, 255];
+        let (w, h, rotated) = rotate_rgba_clockwise(2, 1, &rgba, 90).unwrap();
+        assert_eq!((w, h), (1, 2));
+        // Clockwise 90: left pixel becomes top, right becomes bottom.
+        assert_eq!(&rotated[0..4], &[255, 0, 0, 255]);
+        assert_eq!(&rotated[4..8], &[0, 255, 0, 255]);
+
+        let (w, h, rotated) = rotate_rgba_clockwise(2, 1, &rgba, 180).unwrap();
+        assert_eq!((w, h), (2, 1));
+        assert_eq!(&rotated[0..4], &[0, 255, 0, 255]);
+        assert_eq!(&rotated[4..8], &[255, 0, 0, 255]);
+
+        let (w, h, rotated) = rotate_rgba_clockwise(2, 1, &rgba, 270).unwrap();
+        assert_eq!((w, h), (1, 2));
+        // Clockwise 270 (counter-clockwise 90): left becomes bottom, right top.
+        assert_eq!(&rotated[0..4], &[0, 255, 0, 255]);
+        assert_eq!(&rotated[4..8], &[255, 0, 0, 255]);
+
+        assert!(rotate_rgba_clockwise(2, 1, &rgba, 45).is_err());
+        assert!(rotate_rgba_clockwise(2, 1, &rgba[..4], 0).is_err());
     }
 }
