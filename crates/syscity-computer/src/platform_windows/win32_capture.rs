@@ -749,10 +749,9 @@ struct DxgiStreamTile {
     last: Option<(u32, u32, Vec<u8>)>,
 }
 
-fn dxgi_stream_loop(
+fn dxgi_stream_setup(
     desktop: VirtualDesktop,
-    tx: tokio::sync::mpsc::Sender<Screenshot>,
-) -> Result<(), String> {
+) -> Result<(crate::types::Rect, Vec<DxgiStreamTile>), String> {
     let region = desktop.capture_rect(None);
     let plans = plan_capture_tiles(&desktop, region).map_err(|error| error.detail())?;
     let available = dxgi_enumerate_outputs()?;
@@ -799,6 +798,14 @@ fn dxgi_stream_loop(
             last,
         });
     }
+    Ok((region, tiles))
+}
+
+fn dxgi_stream_run(
+    region: crate::types::Rect,
+    tiles: &mut [DxgiStreamTile],
+    tx: &tokio::sync::mpsc::Sender<Screenshot>,
+) -> Result<(), String> {
     let interval = Duration::from_millis(120);
     let mut last_emit = Instant::now() - interval;
     let mut changed = true;
@@ -806,7 +813,7 @@ fn dxgi_stream_loop(
         if tx.is_closed() {
             break;
         }
-        for tile in &mut tiles {
+        for tile in tiles.iter_mut() {
             match try_acquire_dxgi_frame(&tile.duplication, &tile.device, &tile.context, 0)? {
                 Some((width, height, rgba)) => {
                     let (width, height, rgba) = super::capture::rotate_rgba_clockwise(
@@ -863,16 +870,47 @@ pub fn start_dxgi_frame_stream(
     desktop: VirtualDesktop,
 ) -> Result<tokio::sync::mpsc::Receiver<Screenshot>, String> {
     let (tx, rx) = tokio::sync::mpsc::channel(2);
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
     let handle = thread::Builder::new()
         .name("dxgi-frame-stream".to_string())
-        .spawn(move || {
-            if let Err(error) = dxgi_stream_loop(desktop, tx) {
-                tracing::debug!("[computer] DXGI frame stream stopped: {error}");
+        .spawn(move || match dxgi_stream_setup(desktop) {
+            Ok((region, mut tiles)) => {
+                if let Err(error) = ready_tx.send(Ok(())) {
+                    tracing::debug!("[computer] DXGI frame stream init receiver closed: {error}");
+                    return;
+                }
+                if let Err(error) = dxgi_stream_run(region, &mut tiles, &tx) {
+                    tracing::debug!("[computer] DXGI frame stream stopped: {error}");
+                }
+            }
+            Err(error) => {
+                tracing::debug!("[computer] DXGI frame stream setup failed: {error}");
+                if let Err(send_error) = ready_tx.send(Err(error)) {
+                    tracing::debug!(
+                        "[computer] DXGI frame stream error receiver closed: {send_error}"
+                    );
+                }
             }
         })
         .map_err(|error| format!("failed to spawn DXGI frame stream thread: {error}"))?;
-    drop(handle);
-    Ok(rx)
+    match ready_rx.recv() {
+        Ok(Ok(())) => {
+            drop(handle);
+            Ok(rx)
+        }
+        Ok(Err(error)) => {
+            if let Err(join_error) = handle.join() {
+                tracing::debug!(
+                    "[computer] DXGI frame stream setup thread panicked: {join_error:?}"
+                );
+            }
+            Err(error)
+        }
+        Err(error) => {
+            tracing::debug!("[computer] DXGI frame stream exited before setup: {error}");
+            Err("DXGI frame stream thread exited before initialization".to_string())
+        }
+    }
 }
 
 fn map_desktop_surface(

@@ -914,148 +914,6 @@ impl X11ComputerAdapter {
         }
     }
 
-    fn native_pointer_backend() -> bool {
-        wayland::probe().pointer.backend.as_deref() == Some("wlr-virtual-pointer")
-    }
-
-    async fn native_pointer_click(
-        &self,
-        x: i32,
-        y: i32,
-        button: u32,
-        count: usize,
-    ) -> Result<ActionResult> {
-        #[cfg(target_os = "linux")]
-        {
-            tokio::task::spawn_blocking(move || -> Result<()> {
-                let pointer =
-                    wayland_native::VirtualPointer::connect().map_err(ComputerError::ToolFailed)?;
-                for _ in 0..count {
-                    pointer
-                        .click(x, y, button)
-                        .map_err(ComputerError::ToolFailed)?;
-                    std::thread::sleep(Duration::from_millis(40));
-                }
-                Ok(())
-            })
-            .await
-            .map_err(|e| {
-                ComputerError::ToolFailed(format!("Wayland pointer task failed: {e}"))
-            })??;
-            Ok(ActionResult::success("native Wayland pointer click delivered"))
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = (x, y, button, count);
-            Err(ComputerError::UnsupportedPlatform(
-                "native wlr virtual pointer is only available on Linux".to_string(),
-            ))
-        }
-    }
-
-    async fn native_pointer_move(&self, x: i32, y: i32, hovered: bool) -> Result<ActionResult> {
-        #[cfg(target_os = "linux")]
-        {
-            tokio::task::spawn_blocking(move || -> Result<()> {
-                let pointer =
-                    wayland_native::VirtualPointer::connect().map_err(ComputerError::ToolFailed)?;
-                pointer
-                    .motion_absolute(x, y)
-                    .map_err(ComputerError::ToolFailed)
-            })
-            .await
-            .map_err(|e| {
-                ComputerError::ToolFailed(format!("Wayland pointer task failed: {e}"))
-            })??;
-            Ok(ActionResult::success(if hovered {
-                "native Wayland pointer hovered"
-            } else {
-                "native Wayland pointer moved"
-            }))
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = (x, y, hovered);
-            Err(ComputerError::UnsupportedPlatform(
-                "native wlr virtual pointer is only available on Linux".to_string(),
-            ))
-        }
-    }
-
-    async fn native_pointer_scroll(
-        &self,
-        x: i32,
-        y: i32,
-        direction: crate::ScrollDirection,
-        amount: i32,
-    ) -> Result<ActionResult> {
-        #[cfg(target_os = "linux")]
-        {
-            use wayland_client::protocol::wl_pointer::Axis;
-            let axis = match direction {
-                crate::ScrollDirection::Up | crate::ScrollDirection::Down => Axis::VerticalScroll,
-                crate::ScrollDirection::Left | crate::ScrollDirection::Right => {
-                    Axis::HorizontalScroll
-                }
-            };
-            let value = match direction {
-                crate::ScrollDirection::Up | crate::ScrollDirection::Left => -(amount.abs() as f64),
-                crate::ScrollDirection::Down | crate::ScrollDirection::Right => amount.abs() as f64,
-            };
-            tokio::task::spawn_blocking(move || -> Result<()> {
-                let pointer =
-                    wayland_native::VirtualPointer::connect().map_err(ComputerError::ToolFailed)?;
-                pointer
-                    .scroll(x, y, axis, value)
-                    .map_err(ComputerError::ToolFailed)
-            })
-            .await
-            .map_err(|e| {
-                ComputerError::ToolFailed(format!("Wayland pointer task failed: {e}"))
-            })??;
-            Ok(ActionResult::success("native Wayland scroll delivered"))
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = (x, y, direction, amount);
-            Err(ComputerError::UnsupportedPlatform(
-                "native wlr virtual pointer is only available on Linux".to_string(),
-            ))
-        }
-    }
-
-    async fn native_pointer_drag(
-        &self,
-        from_x: i32,
-        from_y: i32,
-        to_x: i32,
-        to_y: i32,
-        button: u32,
-    ) -> Result<ActionResult> {
-        #[cfg(target_os = "linux")]
-        {
-            tokio::task::spawn_blocking(move || -> Result<()> {
-                let pointer =
-                    wayland_native::VirtualPointer::connect().map_err(ComputerError::ToolFailed)?;
-                pointer
-                    .drag(from_x, from_y, to_x, to_y, button)
-                    .map_err(ComputerError::ToolFailed)
-            })
-            .await
-            .map_err(|e| {
-                ComputerError::ToolFailed(format!("Wayland pointer task failed: {e}"))
-            })??;
-            Ok(ActionResult::success("native Wayland drag delivered"))
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = (from_x, from_y, to_x, to_y, button);
-            Err(ComputerError::UnsupportedPlatform(
-                "native wlr virtual pointer is only available on Linux".to_string(),
-            ))
-        }
-    }
-
     /// Resolve a target and return only its coordinates.
     async fn resolve_click_point(&self, target: ClickTarget) -> Result<(i32, i32)> {
         let resolved = self.resolve_target(&target).await?;
@@ -1435,9 +1293,6 @@ impl ComputerAdapter for X11ComputerAdapter {
                     MouseButton::Middle => 2,
                     MouseButton::Right => 3,
                 };
-                if Self::native_pointer_backend() {
-                    return self.native_pointer_click(x, y, btn_num, 1).await;
-                }
                 let args = serde_json::json!({
                     "action": "click", "x": x, "y": y, "button": btn_num,
                 });
@@ -1456,9 +1311,6 @@ impl ComputerAdapter for X11ComputerAdapter {
                     MouseButton::Middle => 2,
                     MouseButton::Right => 3,
                 };
-                if Self::native_pointer_backend() {
-                    return self.native_pointer_click(x, y, btn_num, 2).await;
-                }
                 let args = serde_json::json!({
                     "action": "double_click", "x": x, "y": y, "button": btn_num,
                 });
@@ -1472,9 +1324,6 @@ impl ComputerAdapter for X11ComputerAdapter {
             }
             DesktopAction::Scroll { target, direction, amount } => {
                 let (x, y) = self.resolve_click_point(target).await?;
-                if Self::native_pointer_backend() {
-                    return self.native_pointer_scroll(x, y, direction, amount).await;
-                }
                 let dir_str = match direction {
                     crate::ScrollDirection::Up => "up",
                     crate::ScrollDirection::Down => "down",
@@ -1495,9 +1344,6 @@ impl ComputerAdapter for X11ComputerAdapter {
             DesktopAction::Drag { from, to } => {
                 let (from_x, from_y) = self.resolve_click_point(from).await?;
                 let (to_x, to_y) = self.resolve_click_point(to).await?;
-                if Self::native_pointer_backend() {
-                    return self.native_pointer_drag(from_x, from_y, to_x, to_y, 1).await;
-                }
                 let args = serde_json::json!({
                     "action": "drag", "from_x": from_x, "from_y": from_y, "to_x": to_x, "to_y": to_y,
                 });
@@ -1796,9 +1642,6 @@ impl X11ComputerAdapter {
     /// hover says the next capture answers the question, a move says nothing
     /// was pressed and nothing is being asked.
     async fn move_pointer(&self, x: i32, y: i32, hovered: bool) -> Result<ActionResult> {
-        if Self::native_pointer_backend() {
-            return self.native_pointer_move(x, y, hovered).await;
-        }
         // Both Linux backends' schemas name the action `move`.
         let args = serde_json::json!({ "action": "move", "x": x, "y": y });
         let tool = self.desktop_control_tool();
@@ -2050,6 +1893,148 @@ impl WaylandComputerAdapter {
         Arc::clone(&self.tracker)
     }
 
+    fn native_pointer_backend() -> bool {
+        wayland::probe().pointer.backend.as_deref() == Some("wlr-virtual-pointer")
+    }
+
+    async fn native_pointer_click(
+        &self,
+        x: i32,
+        y: i32,
+        button: u32,
+        count: usize,
+    ) -> Result<ActionResult> {
+        #[cfg(target_os = "linux")]
+        {
+            tokio::task::spawn_blocking(move || -> Result<()> {
+                let pointer =
+                    wayland_native::VirtualPointer::connect().map_err(ComputerError::ToolFailed)?;
+                for _ in 0..count {
+                    pointer
+                        .click(x, y, button)
+                        .map_err(ComputerError::ToolFailed)?;
+                    std::thread::sleep(Duration::from_millis(40));
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|e| {
+                ComputerError::ToolFailed(format!("Wayland pointer task failed: {e}"))
+            })??;
+            Ok(ActionResult::success("native Wayland pointer click delivered"))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (x, y, button, count);
+            Err(ComputerError::UnsupportedPlatform(
+                "native wlr virtual pointer is only available on Linux".to_string(),
+            ))
+        }
+    }
+
+    async fn native_pointer_move(&self, x: i32, y: i32, hovered: bool) -> Result<ActionResult> {
+        #[cfg(target_os = "linux")]
+        {
+            tokio::task::spawn_blocking(move || -> Result<()> {
+                let pointer =
+                    wayland_native::VirtualPointer::connect().map_err(ComputerError::ToolFailed)?;
+                pointer
+                    .motion_absolute(x, y)
+                    .map_err(ComputerError::ToolFailed)
+            })
+            .await
+            .map_err(|e| {
+                ComputerError::ToolFailed(format!("Wayland pointer task failed: {e}"))
+            })??;
+            Ok(ActionResult::success(if hovered {
+                "native Wayland pointer hovered"
+            } else {
+                "native Wayland pointer moved"
+            }))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (x, y, hovered);
+            Err(ComputerError::UnsupportedPlatform(
+                "native wlr virtual pointer is only available on Linux".to_string(),
+            ))
+        }
+    }
+
+    async fn native_pointer_scroll(
+        &self,
+        x: i32,
+        y: i32,
+        direction: crate::ScrollDirection,
+        amount: i32,
+    ) -> Result<ActionResult> {
+        #[cfg(target_os = "linux")]
+        {
+            use wayland_client::protocol::wl_pointer::Axis;
+            let axis = match direction {
+                crate::ScrollDirection::Up | crate::ScrollDirection::Down => Axis::VerticalScroll,
+                crate::ScrollDirection::Left | crate::ScrollDirection::Right => {
+                    Axis::HorizontalScroll
+                }
+            };
+            let value = match direction {
+                crate::ScrollDirection::Up | crate::ScrollDirection::Left => -(amount.abs() as f64),
+                crate::ScrollDirection::Down | crate::ScrollDirection::Right => amount.abs() as f64,
+            };
+            tokio::task::spawn_blocking(move || -> Result<()> {
+                let pointer =
+                    wayland_native::VirtualPointer::connect().map_err(ComputerError::ToolFailed)?;
+                pointer
+                    .scroll(x, y, axis, value)
+                    .map_err(ComputerError::ToolFailed)
+            })
+            .await
+            .map_err(|e| {
+                ComputerError::ToolFailed(format!("Wayland pointer task failed: {e}"))
+            })??;
+            Ok(ActionResult::success("native Wayland scroll delivered"))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (x, y, direction, amount);
+            Err(ComputerError::UnsupportedPlatform(
+                "native wlr virtual pointer is only available on Linux".to_string(),
+            ))
+        }
+    }
+
+    async fn native_pointer_drag(
+        &self,
+        from_x: i32,
+        from_y: i32,
+        to_x: i32,
+        to_y: i32,
+        button: u32,
+    ) -> Result<ActionResult> {
+        #[cfg(target_os = "linux")]
+        {
+            tokio::task::spawn_blocking(move || -> Result<()> {
+                let pointer =
+                    wayland_native::VirtualPointer::connect().map_err(ComputerError::ToolFailed)?;
+                pointer
+                    .drag(from_x, from_y, to_x, to_y, button)
+                    .map_err(ComputerError::ToolFailed)
+            })
+            .await
+            .map_err(|e| {
+                ComputerError::ToolFailed(format!("Wayland pointer task failed: {e}"))
+            })??;
+            Ok(ActionResult::success("native Wayland drag delivered"))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (from_x, from_y, to_x, to_y, button);
+            Err(ComputerError::UnsupportedPlatform(
+                "native wlr virtual pointer is only available on Linux".to_string(),
+            ))
+        }
+    }
+
     /// Resolve a target and return only its coordinates.
     async fn resolve_click_point(&self, target: ClickTarget) -> Result<(i32, i32)> {
         let resolved = self.resolve_target(&target).await?;
@@ -2240,6 +2225,9 @@ impl ComputerAdapter for WaylandComputerAdapter {
                     MouseButton::Middle => 2,
                     MouseButton::Right => 3,
                 };
+                if Self::native_pointer_backend() {
+                    return self.native_pointer_click(x, y, btn_num, 1).await;
+                }
                 let args = serde_json::json!({
                     "action": "click", "x": x, "y": y, "button": btn_num,
                 });
@@ -2258,6 +2246,9 @@ impl ComputerAdapter for WaylandComputerAdapter {
                     MouseButton::Middle => 2,
                     MouseButton::Right => 3,
                 };
+                if Self::native_pointer_backend() {
+                    return self.native_pointer_click(x, y, btn_num, 2).await;
+                }
                 let args = serde_json::json!({
                     "action": "double_click", "x": x, "y": y, "button": btn_num,
                 });
@@ -2271,6 +2262,9 @@ impl ComputerAdapter for WaylandComputerAdapter {
             }
             DesktopAction::Scroll { target, direction, amount } => {
                 let (x, y) = self.resolve_click_point(target).await?;
+                if Self::native_pointer_backend() {
+                    return self.native_pointer_scroll(x, y, direction, amount).await;
+                }
                 let dir_str = match direction {
                     crate::ScrollDirection::Up => "up",
                     crate::ScrollDirection::Down => "down",
@@ -2291,6 +2285,9 @@ impl ComputerAdapter for WaylandComputerAdapter {
             DesktopAction::Drag { from, to } => {
                 let (from_x, from_y) = self.resolve_click_point(from).await?;
                 let (to_x, to_y) = self.resolve_click_point(to).await?;
+                if Self::native_pointer_backend() {
+                    return self.native_pointer_drag(from_x, from_y, to_x, to_y, 1).await;
+                }
                 let args = serde_json::json!({
                     "action": "drag", "from_x": from_x, "from_y": from_y, "to_x": to_x, "to_y": to_y,
                 });
@@ -2495,6 +2492,9 @@ impl WaylandComputerAdapter {
     /// hover says the next capture answers the question, a move says nothing
     /// was pressed and nothing is being asked.
     async fn move_pointer(&self, x: i32, y: i32, hovered: bool) -> Result<ActionResult> {
+        if Self::native_pointer_backend() {
+            return self.native_pointer_move(x, y, hovered).await;
+        }
         // Both Linux backends' schemas name the action `move`.
         let args = serde_json::json!({ "action": "move", "x": x, "y": y });
         let tool = self.desktop_control_tool();
