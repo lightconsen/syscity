@@ -233,6 +233,11 @@ jobs:
       # pointed at. Neither is needed to compile the Windows modules.
       - name: Check the Windows target
         run: |
+          # Pre-create the zig-spelled target symlink once before parallel C
+          # builds; the wrapper also maintains it idempotently.
+          mkdir -p target
+          rm -rf target/x86_64-windows-gnu
+          ln -s x86_64-pc-windows-gnu target/x86_64-windows-gnu
           cargo check --target x86_64-pc-windows-gnu --lib \
             --no-default-features \
             --features "simplex,sqlite-vec,plugins,browser"
