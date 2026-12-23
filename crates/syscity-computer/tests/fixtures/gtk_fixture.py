@@ -21,6 +21,7 @@ def parse_args():
     parser = argparse.ArgumentParser()
     parser.add_argument("--state", required=True)
     parser.add_argument("--cover", action="store_true")
+    parser.add_argument("--undecorated", action="store_true")
     return parser.parse_args()
 
 
@@ -55,6 +56,8 @@ def main():
 
     window = Gtk.Window(title="Syscity Gtk Fixture Target")
     window.set_default_size(520, 430)
+    if args.undecorated:
+        window.set_decorated(False)
     window.move(120, 120)
     window.connect("destroy", Gtk.main_quit)
 
@@ -167,6 +170,31 @@ def main():
     deep_button = Gtk.Button(label="Deep Press")
     deep_button.connect("clicked", lambda _widget: log("deep press"))
     box.pack_start(deep_button, False, False, 0)
+
+    deep_root = Gtk.EventBox()
+    deep_root.get_accessible().set_name("Deep Truncated Tree")
+    deep_cursor = deep_root
+    for _ in range(6):
+        next_box = Gtk.Box()
+        deep_cursor.add(next_box)
+        deep_cursor = next_box
+    deep_cursor.add(Gtk.Button(label="Too Deep"))
+    box.pack_start(deep_root, False, False, 0)
+
+    if args.undecorated:
+        def log_drag_geometry(*_args):
+            try:
+                x, y = drag.translate_coordinates(window, 0, 0)
+                log(
+                    f"drag_origin x={x} y={y} "
+                    f"width={drag.get_allocated_width()} height={drag.get_allocated_height()}"
+                )
+            except Exception as exc:
+                log(f"drag_origin_error {exc}")
+
+        drag.connect("size-allocate", lambda *_args: log_drag_geometry())
+        GLib.timeout_add(300, lambda: (log_drag_geometry(), False)[1])
+        GLib.timeout_add(700, lambda: (log_drag_geometry(), False)[1])
 
     selection_list = Gtk.ListBox()
     selection_list.set_selection_mode(Gtk.SelectionMode.MULTIPLE)

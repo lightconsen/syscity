@@ -13,10 +13,13 @@ use std::time::{Duration, Instant};
 use syscity_computer::app_scope::AppAllowlist;
 use syscity_computer::backend::NativePlatformBackend;
 use syscity_computer::platform_windows::WindowsComputerAdapter;
+use syscity_computer::run_store::{Checkpoint, RunCheckpointer, RunStore};
 use syscity_computer::session::{ComputerSession, SessionConfig};
+use syscity_computer::use_loop::LoopConfig;
 use syscity_computer::{
-    ActionEffect, AxAction, ClickTarget, ComputerAdapter, DeliveryMode, DesktopAction, MouseButton,
-    Point, PreflightRequest, PreflightVerdict, Rung, ScrollDirection, UiElement,
+    ActionEffect, AxAction, CleanupState, ClickTarget, ComputerAdapter, DeliveryMode,
+    DesktopAction, MouseButton, ObservationBinding, Point, PreflightRequest, PreflightVerdict,
+    Rung, ScrollDirection, UiElement,
 };
 
 const APP_TITLE: &str = "Syscity Win Fixture Target";
@@ -714,6 +717,90 @@ async fn live_windows_fixture_actions_uia_and_worker_restart() {
         "allow_apps refusal must not dispatch input"
     );
     println!("[LIVE WIN] session allow_apps refusal ok");
+
+    // Checkpoint/resume with a pending held-input posture: the persisted
+    // checkpoint must keep input blocked across a fresh adapter/session until
+    // cleanup is confirmed, then persist the clean posture and allow actions.
+    let run_store = Arc::new(RunStore::with_dir(dir.path().join("runs")));
+    let checkpoint = Checkpoint::new(
+        "win-live-resume",
+        "windows live checkpoint resume",
+        &LoopConfig::default(),
+    );
+    let checkpointer = Arc::new(RunCheckpointer::new(run_store.clone(), checkpoint));
+    let first_session = ComputerSession::new(adapter.clone() as Arc<dyn ComputerAdapter>)
+        .with_posture_sink(checkpointer.clone());
+    first_session
+        .record_held_input(
+            Some("windows-sendinput".to_string()),
+            Some(ObservationBinding::new("windows-uia").with_observation_seq(7)),
+            Some("a".to_string()),
+            Some("left".to_string()),
+        )
+        .await;
+    let saved = run_store
+        .load("win-live-resume")
+        .await
+        .expect("checkpoint after held input");
+    assert!(saved.has_pending_cleanup(), "held input must be persisted: {saved:?}");
+    assert!(
+        saved.held_input_pending,
+        "pending flag must stay in sync with held input: {saved:?}"
+    );
+    let held = saved.held_input.clone().expect("held input record");
+    assert!(held.blocks_input());
+    assert!(held.keys.iter().any(|key| key == "a"));
+    assert_eq!(held.buttons.first().map(String::as_str), Some("left"));
+    let resume = saved.resume_state();
+    assert!(resume.held_input_pending);
+    assert_eq!(resume.run_id.as_deref(), Some("win-live-resume"));
+
+    let resumed_adapter =
+        Arc::new(WindowsComputerAdapter::new(Arc::new(NativePlatformBackend::new(dir.path()))));
+    let resumed_session = ComputerSession::new(resumed_adapter.clone() as Arc<dyn ComputerAdapter>)
+        .with_posture_sink(checkpointer.clone());
+    resumed_session
+        .adopt_resume_posture(saved.mutation_epoch, Some(held))
+        .await;
+    assert!(
+        !resumed_session.input_ready().await,
+        "pending held input must block the resumed session"
+    );
+    assert!(resumed_session.pending_cleanup().await.is_some());
+    let cleanup = resumed_session.cleanup_held_input().await;
+    assert!(
+        matches!(cleanup, CleanupState::Completed | CleanupState::NotNeeded),
+        "live Windows cleanup should confirm release: {cleanup:?}"
+    );
+    assert!(
+        resumed_session.input_ready().await,
+        "confirmed cleanup must unblock the resumed session"
+    );
+    let after = run_store
+        .load("win-live-resume")
+        .await
+        .expect("checkpoint after cleanup");
+    assert!(
+        !after.has_pending_cleanup(),
+        "cleanup must clear persisted held input: {after:?}"
+    );
+    assert!(!after.held_input_pending, "pending flag must clear after cleanup");
+    assert_eq!(after.input_cleanup, CleanupState::Completed);
+
+    let roots = wait_tree(&resumed_adapter, "Press Me Changed", &state_path).await;
+    let resumed_button = find_label(&roots, "Press Me Changed").expect("button after resume");
+    let resumed_target = resumed_adapter
+        .resolve_target(&ClickTarget::ElementId(resumed_button.id.clone()))
+        .await
+        .expect("resolve button after resume");
+    let presses_before = read_state(&state_path).matches("press count=").count();
+    let resumed_press = resumed_adapter
+        .perform_ax_action(&resumed_target, AxAction::Press)
+        .await
+        .expect("native UIA Press after resume");
+    assert!(resumed_press.success, "Press after resume failed: {resumed_press:?}");
+    wait_state_count(&state_path, "press count=", presses_before + 1, Duration::from_secs(3));
+    println!("[LIVE WIN] session checkpoint/resume + held-input cleanup ok");
 
     wait_state(&state_path, "secondary_shown", Duration::from_secs(4));
     wait_window_title(&adapter, "Syscity Win Fixture Secondary", true).await;

@@ -516,7 +516,13 @@ jobs:
           dbus-run-session -- bash -euo pipefail -c '
             runtime_dir="$(mktemp -d)"
             chmod 700 "$runtime_dir"
-            echo "# minimal headless sway config" > "$runtime_dir/sway.conf"
+            printf '%s\n' \
+              "# minimal headless sway config" \
+              "default_border none" \
+              "default_floating_border none" \
+              "gaps inner 0" \
+              "gaps outer 0" \
+              "hide_edge_borders both" > "$runtime_dir/sway.conf"
             export XDG_RUNTIME_DIR="$runtime_dir"
             WLR_BACKENDS=headless \
             WLR_HEADLESS_OUTPUTS=1 \

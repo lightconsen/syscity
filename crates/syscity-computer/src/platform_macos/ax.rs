@@ -2109,6 +2109,122 @@ mod tests {
     }
 
     #[test]
+    fn native_look_validation_rejects_changed_pid_and_window_number() {
+        let mut fake = sample_app();
+        {
+            let node = fake.node(12, "AXButton", Some("Save"));
+            node.window_number = Some(4242);
+            node.bounds = Some(Rect::new(10, 20, 80, 30));
+        }
+        let mut look = NativeLook {
+            pid: Some(100),
+            window_number: Some(4242),
+            role: "AXButton".to_string(),
+            label: Some("Save".to_string()),
+            bounds: Some(Rect::new(10, 20, 80, 30)),
+        };
+        perform_action_from_source(
+            &mut fake,
+            None,
+            None,
+            &[0, 0, 0],
+            Some(&look),
+            &AxAction::Press,
+        )
+        .expect("matching pid and window number passes lookup");
+        fake.performed.clear();
+
+        look.pid = Some(101);
+        let err = perform_action_from_source(
+            &mut fake,
+            None,
+            None,
+            &[0, 0, 0],
+            Some(&look),
+            &AxAction::Press,
+        )
+        .unwrap_err();
+        assert_eq!(err, AxError::StaleElement);
+
+        look.pid = Some(100);
+        {
+            let node = fake.node(12, "AXButton", Some("Save"));
+            node.window_number = Some(9999);
+            node.bounds = Some(Rect::new(10, 20, 80, 30));
+        }
+        look.window_number = Some(4242);
+        let err = perform_action_from_source(
+            &mut fake,
+            None,
+            None,
+            &[0, 0, 0],
+            Some(&look),
+            &AxAction::Press,
+        )
+        .unwrap_err();
+        assert_eq!(err, AxError::StaleElement);
+        assert!(fake.performed.is_empty());
+    }
+
+    #[test]
+    fn native_unsupported_api_fault_is_marked_for_fallback_without_side_effects() {
+        let mut fake = sample_app();
+        fake.fail_action_for.insert(12, AxError::Unsupported);
+        let err =
+            perform_action_from_source(&mut fake, None, None, &[0, 0, 0], None, &AxAction::Press)
+                .unwrap_err();
+        assert_eq!(err, AxError::Unsupported);
+        assert!(err.falls_back_to_legacy());
+        assert!(fake.performed.is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn live_macos_ax_permission_refusal_is_structured() {
+        use crate::platform_macos::permissions;
+
+        let status = permissions::permission_status();
+        if status.accessibility {
+            println!("[LIVE MACOS] AX permission granted; checking unknown-app refusal");
+            let err = read_tree(
+                Some("__syscity_missing_ax_app__"),
+                TreeLimits::default(),
+                Duration::from_secs(2),
+            )
+            .await
+            .expect_err("missing application must be refused");
+            assert!(
+                matches!(err, AxError::ApplicationNotFound(_) | AxError::Unsupported),
+                "unexpected missing-app error: {err:?}"
+            );
+            return;
+        }
+        let err = read_tree(None, TreeLimits::default(), Duration::from_secs(2))
+            .await
+            .expect_err("ungranted AX tree read must be refused, never an empty tree");
+        assert_eq!(
+            err,
+            AxError::PermissionDenied,
+            "ungranted AX read must map to PermissionDenied"
+        );
+        let err =
+            perform_action(None, None, &[0, 0], None, AxAction::Press, Duration::from_secs(2))
+                .await
+                .expect_err("ungranted AX action must be refused");
+        assert_eq!(
+            err,
+            AxError::PermissionDenied,
+            "ungranted AX action must map to PermissionDenied"
+        );
+        let hit = element_at_position(Point::new(1, 1));
+        assert!(
+            matches!(hit, Err(AxError::PermissionDenied)),
+            "ungranted AX hit test must name PermissionDenied: {hit:?}"
+        );
+        println!("[LIVE MACOS] ungranted AX permission refusal is structured");
+    }
+
+    #[test]
     fn unsupported_api_is_the_only_native_error_that_falls_back() {
         assert!(AxError::Unsupported.falls_back_to_legacy());
         assert!(AxError::Api(-25208).falls_back_to_legacy());

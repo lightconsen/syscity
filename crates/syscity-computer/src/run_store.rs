@@ -343,6 +343,17 @@ impl Checkpoint {
         backend: Option<String>,
         held_input: Option<crate::HeldInputState>,
     ) {
+        let was_blocked = self.held_input_pending || self.input_cleanup.blocks_new_input();
+        let pending = held_input
+            .as_ref()
+            .is_some_and(crate::HeldInputState::blocks_input);
+        self.input_cleanup = match &held_input {
+            Some(held) if pending => held.cleanup,
+            Some(_) => crate::CleanupState::Completed,
+            None if was_blocked => crate::CleanupState::Completed,
+            None => self.input_cleanup,
+        };
+        self.held_input_pending = pending;
         self.mutation_epoch = mutation_epoch;
         self.observation = observation;
         self.backend = backend;
@@ -1933,5 +1944,27 @@ mod tests {
         assert_eq!(loaded.input_cleanup, crate::types::CleanupState::NotNeeded);
         assert!(!loaded.held_input_pending);
         assert_eq!(loaded.input_owner, None);
+    }
+    #[test]
+    fn record_posture_keeps_pending_flag_and_cleanup_state_in_sync() {
+        let mut checkpoint = checkpoint("posture-sync");
+        let mut held = crate::HeldInputState::default();
+        held.record_held(
+            Some("session".to_string()),
+            Some("uia".to_string()),
+            Some("a".to_string()),
+            None,
+        );
+        checkpoint.record_posture(4, None, Some("uia".to_string()), Some(held));
+        assert!(checkpoint.held_input_pending);
+        assert!(checkpoint.has_pending_cleanup());
+        assert_eq!(checkpoint.input_cleanup, crate::CleanupState::Pending);
+        assert!(checkpoint.resume_state().held_input_pending);
+
+        checkpoint.record_posture(4, None, Some("uia".to_string()), None);
+        assert!(!checkpoint.held_input_pending);
+        assert!(!checkpoint.has_pending_cleanup());
+        assert_eq!(checkpoint.input_cleanup, crate::CleanupState::Completed);
+        assert!(!checkpoint.resume_state().held_input_pending);
     }
 }
