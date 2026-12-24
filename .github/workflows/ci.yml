@@ -582,6 +582,8 @@ jobs:
           StrictModes no
           LogLevel VERBOSE
           EOF
+          : > "$ssh_dir/sshd.log"
+          chmod 644 "$ssh_dir/sshd.log"
           sudo /usr/sbin/sshd -f "$ssh_dir/sshd_config" -E "$ssh_dir/sshd.log"
           display=":97"
           Xvfb "$display" -screen 0 1024x768x24 +extension RANDR -ac -nolisten tcp \
