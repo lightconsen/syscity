@@ -893,6 +893,10 @@ pub enum UiaError {
         element: String,
         reason: String,
     },
+    UnsupportedAction {
+        action: String,
+        reason: String,
+    },
     InvalidArgument(String),
     StoreUnavailable,
     UnexpectedResponse(String),
@@ -938,6 +942,9 @@ impl fmt::Display for UiaError {
             }
             Self::NotFocusable { element, reason } => {
                 write!(f, "element {element} cannot take keyboard focus: {reason}")
+            }
+            Self::UnsupportedAction { action, reason } => {
+                write!(f, "UIA action {action} is unsupported: {reason}")
             }
             Self::InvalidArgument(detail) => write!(f, "invalid UIA argument: {detail}"),
             Self::StoreUnavailable => f.write_str("UIA look store is unavailable"),
@@ -1090,7 +1097,6 @@ pub enum UiaAction {
     },
     Increment,
     Decrement,
-    ShowMenu,
     Focus,
     Scroll {
         direction: ScrollDirection,
@@ -1113,7 +1119,6 @@ impl UiaAction {
             Self::SetRangeValue { .. } => "set_range_value",
             Self::Increment => "increment",
             Self::Decrement => "decrement",
-            Self::ShowMenu => "show_menu",
             Self::Focus => "focus",
             Self::Scroll { .. } => "scroll",
         }
@@ -1131,7 +1136,6 @@ impl UiaAction {
             Self::SetRangeValue { .. } | Self::Increment | Self::Decrement => {
                 UiaPatternKind::RangeValue
             }
-            Self::ShowMenu => UiaPatternKind::ExpandCollapse,
             Self::Focus => UiaPatternKind::Focus,
             Self::Scroll { .. } => UiaPatternKind::Scroll,
         }
@@ -1477,11 +1481,10 @@ impl UiaEngine {
                 let readback = self.selected_readback(element, expected);
                 Ok(self.outcome(element, name, pattern, readback))
             }
-            UiaAction::Expand | UiaAction::Collapse | UiaAction::ShowMenu => {
+            UiaAction::Expand | UiaAction::Collapse => {
                 let (name, expected, op) = match action {
                     UiaAction::Expand => ("expand", true, UiaCallOp::Expand),
                     UiaAction::Collapse => ("collapse", false, UiaCallOp::Collapse),
-                    UiaAction::ShowMenu => ("show_menu", true, UiaCallOp::Expand),
                     _ => unreachable!("matched expand action"),
                 };
                 let response = self.backend_call(element, op)?;
@@ -1562,18 +1565,23 @@ impl UiaEngine {
                 }
                 let fresh =
                     self.expect_range(self.backend_call(element, UiaCallOp::GetRangeValue)?)?;
-                let step = if fresh.small_change.is_finite() && fresh.small_change > 0.0 {
-                    fresh.small_change
-                } else if fresh.large_change.is_finite() && fresh.large_change > 0.0 {
-                    fresh.large_change
-                } else {
-                    1.0
-                };
+                if !fresh.small_change.is_finite() || fresh.small_change <= 0.0 {
+                    return Err(UiaError::InvalidArgument(
+                        "RangeValue SmallChange must be finite and positive for increment/decrement"
+                            .to_string(),
+                    ));
+                }
                 let value = if matches!(action, UiaAction::Increment) {
-                    (fresh.current + step).min(fresh.max)
+                    fresh.current + fresh.small_change
                 } else {
-                    (fresh.current - step).max(fresh.min)
+                    fresh.current - fresh.small_change
                 };
+                if !value.is_finite() || value < fresh.min || value > fresh.max {
+                    return Err(UiaError::InvalidArgument(format!(
+                        "resulting RangeValue {value} is outside [{}, {}]",
+                        fresh.min, fresh.max
+                    )));
+                }
                 let response = self.backend_call(element, UiaCallOp::SetRangeValue { value })?;
                 self.expect_ack(response)?;
                 let readback = match self.backend_call(element, UiaCallOp::GetRangeValue) {
@@ -2192,7 +2200,7 @@ mod tests {
     }
 
     #[test]
-    fn range_increment_decrement_and_show_menu_verify_readback() {
+    fn range_increment_decrement_verify_readback_and_refuse_invalid_edges() {
         let mut root = root_node();
         let mut edit = button("Range");
         edit.patterns = vec![UiaPatternKind::RangeValue];
@@ -2202,12 +2210,9 @@ mod tests {
             max: 10.0,
             read_only: false,
         });
-        let mut combo = button("Menu");
-        combo.patterns = vec![UiaPatternKind::ExpandCollapse];
-        root.children = vec![edit, combo];
+        root.children = vec![edit];
         let (engine, backend, read) = read_one(root);
         let range_token = read.roots[0].children[0].id.clone();
-        let menu_token = read.roots[0].children[1].id.clone();
 
         backend.push_response(
             "GetRangeValue",
@@ -2263,13 +2268,45 @@ mod tests {
         assert!(outcome.accepted);
         assert_eq!(outcome.readback, UiaReadback::Verified);
 
-        backend.push_response("Expand", UiaCallResponse::Ack);
-        backend.push_response("GetExpandState", UiaCallResponse::Bool { value: true });
-        let outcome = engine
-            .perform(&menu_token, UiaAction::ShowMenu)
-            .expect("show menu");
-        assert!(outcome.accepted);
-        assert_eq!(outcome.readback, UiaReadback::Verified);
+        // SmallChange must be finite and positive; no LargeChange/1.0 guess.
+        let before_invalid = backend.calls().len();
+        backend.push_response(
+            "GetRangeValue",
+            UiaCallResponse::Range {
+                current: 5.0,
+                min: 0.0,
+                max: 10.0,
+                small_change: 0.0,
+                large_change: 5.0,
+            },
+        );
+        let err = engine
+            .perform(&range_token, UiaAction::Increment)
+            .expect_err("zero SmallChange must refuse");
+        assert!(matches!(err, UiaError::InvalidArgument(_)), "{err:?}");
+        assert!(backend.calls()[before_invalid..]
+            .iter()
+            .all(|call| !matches!(call.op, UiaCallOp::SetRangeValue { .. })));
+
+        // A computed value outside the advertised range is refused, never clamped.
+        let before_out_of_range = backend.calls().len();
+        backend.push_response(
+            "GetRangeValue",
+            UiaCallResponse::Range {
+                current: 10.0,
+                min: 0.0,
+                max: 10.0,
+                small_change: 1.0,
+                large_change: 5.0,
+            },
+        );
+        let err = engine
+            .perform(&range_token, UiaAction::Increment)
+            .expect_err("out-of-range increment must refuse");
+        assert!(matches!(err, UiaError::InvalidArgument(_)), "{err:?}");
+        assert!(backend.calls()[before_out_of_range..]
+            .iter()
+            .all(|call| !matches!(call.op, UiaCallOp::SetRangeValue { .. })));
     }
 
     #[test]

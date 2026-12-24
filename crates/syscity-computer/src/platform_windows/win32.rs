@@ -2490,6 +2490,13 @@ impl InputBackend for SendInputBackend {
     fn backend_name(&self) -> &'static str {
         "sendinput"
     }
+
+    fn cursor_position(&self) -> Option<crate::types::Point> {
+        let mut point = POINT::default();
+        // SAFETY: `point` is a valid out pointer for GetCursorPos.
+        let ok = unsafe { GetCursorPos(&mut point) };
+        (ok != 0).then(|| crate::types::Point::new(point.x, point.y))
+    }
 }
 
 /// Build the native input backend.

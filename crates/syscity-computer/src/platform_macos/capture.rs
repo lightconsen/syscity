@@ -157,6 +157,7 @@ pub struct WindowCaptureInfo {
     pub title: Option<String>,
     pub owner_name: Option<String>,
     pub owner_pid: Option<i32>,
+    pub process_generation: Option<u64>,
     pub layer: i32,
     pub bounds: WindowCaptureBounds,
     /// Fraction of the target bounds not covered by opaque windows above it.
@@ -173,6 +174,7 @@ impl WindowCaptureInfo {
             title: resolved.window.title.clone(),
             owner_name: resolved.window.owner_name.clone(),
             owner_pid: resolved.window.owner_pid,
+            process_generation: resolved.window.process_generation,
             layer: resolved.window.layer,
             bounds: bounds.into(),
             visible_ratio: resolved.occlusion.visible_ratio,
@@ -2932,6 +2934,7 @@ mod tests {
             title: Some("Docs".to_string()),
             owner_name: Some("Editor".to_string()),
             owner_pid: Some(42),
+            process_generation: Some(1_700_000_000),
             layer: 0,
             bounds: WindowCaptureBounds {
                 x: 10.0,
@@ -2952,6 +2955,7 @@ mod tests {
         let above = WindowRecord {
             window_number: 10,
             owner_pid: Some(42),
+            process_generation: Some(1_700_000_000),
             owner_name: Some("Panel".to_string()),
             title: Some("Front".to_string()),
             bounds: Some(WindowBounds {
@@ -2966,6 +2970,7 @@ mod tests {
         let target = WindowRecord {
             window_number: 20,
             owner_pid: Some(43),
+            process_generation: Some(1_700_000_000),
             owner_name: Some("Editor".to_string()),
             title: Some("Docs".to_string()),
             bounds: Some(WindowBounds {

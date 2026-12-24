@@ -273,13 +273,10 @@ fn map_uia_action(
                 Err(unsupported(UiaPatternKind::RangeValue))
             }
         }
-        AxAction::ShowMenu => {
-            if supports(UiaPatternKind::ExpandCollapse) {
-                Ok(UiaAction::ShowMenu)
-            } else {
-                Err(unsupported(UiaPatternKind::ExpandCollapse))
-            }
-        }
+        AxAction::ShowMenu => Err(UiaError::UnsupportedAction {
+            action: "show_menu".to_string(),
+            reason: "Windows UI Automation exposes no standard ShowMenu pattern".to_string(),
+        }),
         AxAction::Focus => Ok(UiaAction::Focus),
     }
 }
@@ -1510,6 +1507,7 @@ fn input_outcome_result(rung: Rung, outcome: &InputOutcome) -> ActionResult {
         "cleanup": cleanup.as_str(),
         "detail": detail,
         "may_have_mutated": mutation,
+        "pointer_after": outcome.pointer_after,
     });
     let message = format!(
         "native input {} ({}/{} accepted, cleanup {})",
@@ -1607,6 +1605,7 @@ fn uia_error_may_have_mutated(error: &UiaError) -> bool {
             | UiaError::SensitiveTarget { .. }
             | UiaError::ReadOnly { .. }
             | UiaError::NotFocusable { .. }
+            | UiaError::UnsupportedAction { .. }
             | UiaError::InvalidArgument(_)
             | UiaError::StoreUnavailable
     )
@@ -1619,6 +1618,9 @@ fn uia_error_recovery(error: &UiaError) -> &'static str {
         }
         UiaError::ReadOnly { .. } => "the element is read-only; use a different control",
         UiaError::NotFocusable { .. } => "the element cannot take keyboard focus",
+        UiaError::UnsupportedAction { .. } => {
+            "use an advertised UIA pattern or a visual context-menu gesture"
+        }
         UiaError::PatternUnsupported { .. } => {
             "the element does not declare a supported UIA pattern; do not click blindly"
         }
@@ -2029,15 +2031,20 @@ mod semantic_mapping_tests {
             choose(&[UiaPatternKind::RangeValue], &AxAction::Decrement, false),
             Ok(UiaAction::Decrement)
         );
-        assert_eq!(
-            choose(&[UiaPatternKind::ExpandCollapse], &AxAction::ShowMenu, false),
-            Ok(UiaAction::ShowMenu)
-        );
-        for (patterns, action) in [
-            (vec![], AxAction::Increment),
-            (vec![], AxAction::Decrement),
-            (vec![UiaPatternKind::RangeValue], AxAction::ShowMenu),
+        for patterns in [
+            vec![],
+            vec![UiaPatternKind::ExpandCollapse],
+            vec![UiaPatternKind::RangeValue],
         ] {
+            assert!(
+                matches!(
+                    choose(&patterns, &AxAction::ShowMenu, false),
+                    Err(UiaError::UnsupportedAction { .. })
+                ),
+                "ShowMenu has no standard UIA pattern and must refuse"
+            );
+        }
+        for (patterns, action) in [(vec![], AxAction::Increment), (vec![], AxAction::Decrement)] {
             assert!(
                 matches!(
                     choose(&patterns, &action, false),

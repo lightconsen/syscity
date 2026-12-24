@@ -467,6 +467,17 @@ async fn live_windows_fixture_actions_uia_and_worker_restart() {
         .await
         .expect("native SendInput click renamed button");
     assert!(clicked.success, "renamed button click failed: {clicked:?}");
+    let pointer_after = clicked
+        .data
+        .as_ref()
+        .and_then(|data| data.get("pointer_after"))
+        .and_then(|value| serde_json::from_value::<Point>(value.clone()).ok())
+        .expect("native input outcome must include pointer readback");
+    assert!(
+        (pointer_after.x - renamed_center.x).abs() <= 3
+            && (pointer_after.y - renamed_center.y).abs() <= 3,
+        "pointer readback {pointer_after:?} does not match click target {renamed_center:?}"
+    );
     wait_state(&state_path, "press count=2", Duration::from_secs(3));
 
     let entry = find_label(&roots, "Input Field").expect("Input Field");
@@ -986,10 +997,17 @@ async fn live_windows_wpf_fixture_semantic_actions() {
     let shown = adapter
         .perform_ax_action(&combo_target, AxAction::ShowMenu)
         .await
-        .expect("WPF UIA ShowMenu result");
-    assert!(shown.success, "WPF UIA ShowMenu failed: {shown:?}");
-    wait_state_count(&state_path, "wpf_expand opened", 2, Duration::from_secs(3));
-    println!("[LIVE WPF] UIA ShowMenu ok");
+        .expect("WPF UIA ShowMenu refusal result");
+    assert!(
+        !shown.success,
+        "UIA has no standard ShowMenu pattern; it must refuse rather than expand: {shown:?}"
+    );
+    assert!(
+        shown.message.contains("show_menu"),
+        "ShowMenu refusal should name the unsupported action: {}",
+        shown.message
+    );
+    println!("[LIVE WPF] UIA ShowMenu refused explicitly ok");
 
     let roots = wait_tree_for(&adapter, WPF_TITLE, "WPF Scroll List", &state_path).await;
     let scroll_list = find_label(&roots, "WPF Scroll List").expect("WPF Scroll List");

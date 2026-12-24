@@ -1486,6 +1486,7 @@ pub struct FocusedApp {
     pub pid: Option<i32>,
     pub name: Option<String>,
     pub window_number: Option<u64>,
+    pub process_generation: Option<u64>,
 }
 
 /// Blocking focused-application lookup, suitable for preflight's own worker.
@@ -1510,6 +1511,7 @@ pub(crate) fn focused_application_sync() -> Result<Option<FocusedApp>, AxError> 
                 _ => None,
             };
             Ok(Some(FocusedApp {
+                process_generation: pid.and_then(super::window_list::process_generation),
                 pid,
                 name: name.filter(|name| !name.trim().is_empty()),
                 window_number,
@@ -1542,6 +1544,7 @@ fn frontmost_application_fallback() -> Result<Option<FocusedApp>, AxError> {
         .and_then(|app| source.focused_window(app).ok().flatten())
         .and_then(|window| source.window_number(window).ok().flatten());
     Ok(Some(FocusedApp {
+        process_generation: super::window_list::process_generation(pid),
         pid: Some(pid),
         name,
         window_number,

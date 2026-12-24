@@ -40,6 +40,7 @@ const FOCUSED_APP_TIMEOUT: Duration = Duration::from_millis(1500);
 struct SnapshotObservation {
     app_pid: Option<i32>,
     window_number: Option<u64>,
+    process_generation: Option<u64>,
 }
 
 /// Adapter-local observation sequence, per-snapshot look context and the
@@ -169,10 +170,12 @@ impl MacosComputerAdapter {
         backend: &'static str,
     ) -> ObservationBinding {
         let geometry = capture::display_geometry_snapshot(None).ok();
+        let process_generation = app_pid.and_then(window_list::process_generation);
         let binding = ObservationBinding {
             snapshot_id,
             observation_seq: 0,
             app_pid,
+            process_generation,
             app_name,
             window_number,
             display_id: geometry.map(|geometry| geometry.display_id.to_string()),
@@ -195,9 +198,14 @@ impl MacosComputerAdapter {
         };
         state.latest = Some(binding.clone());
         if let Some(id) = snapshot_id {
-            state
-                .snapshots
-                .insert(id, SnapshotObservation { app_pid, window_number });
+            state.snapshots.insert(
+                id,
+                SnapshotObservation {
+                    app_pid,
+                    window_number,
+                    process_generation,
+                },
+            );
             if state.snapshots.len() > MAX_TRACKED_SNAPSHOTS {
                 let mut ids: Vec<u64> = state.snapshots.keys().copied().collect();
                 ids.sort_unstable();
@@ -245,6 +253,7 @@ impl MacosComputerAdapter {
                     pid: None,
                     name: Some(name),
                     window_number: None,
+                    process_generation: None,
                 })
         }
     }
@@ -1205,6 +1214,7 @@ end tell"#,
             .map(|observation| preflight::SnapshotMeta {
                 app_pid: observation.app_pid,
                 window_number: observation.window_number,
+                process_generation: observation.process_generation,
             });
         let status = permissions::permission_status();
         preflight::run_preflight(req.clone(), status, snapshot).await

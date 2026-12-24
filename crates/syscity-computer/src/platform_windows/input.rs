@@ -982,6 +982,11 @@ pub trait InputBackend: Send + Sync {
     fn backend_name(&self) -> &'static str {
         "native"
     }
+
+    /// Final pointer position after a batch, when the backend can read it.
+    fn cursor_position(&self) -> Option<Point> {
+        None
+    }
 }
 
 /// Waiting boundary, so timing tests never sleep.
@@ -1053,6 +1058,8 @@ pub struct InputOutcome {
     pub cleanup: CleanupState,
     pub detail: Option<String>,
     pub native_backend: String,
+    /// Pointer position read back from the native backend after dispatch.
+    pub pointer_after: Option<Point>,
 }
 
 impl InputOutcome {
@@ -1218,12 +1225,18 @@ impl InputService {
         } else {
             self.cleanup_after_failure(owner)
         };
+        let pointer_after = if accepted > 0 {
+            self.backend.cursor_position()
+        } else {
+            None
+        };
         Ok(InputOutcome {
             accepted: AcceptedInputPrefix::new(total, accepted),
             disposition,
             cleanup,
             detail,
             native_backend: self.backend.backend_name().to_string(),
+            pointer_after,
         })
     }
 
@@ -1438,6 +1451,7 @@ mod tests {
         /// everything.
         script: Mutex<Vec<BackendSendOutcome>>,
         calls: Mutex<Vec<Vec<SendRecord>>>,
+        cursor: Mutex<Option<Point>>,
     }
 
     impl FakeBackend {
@@ -1446,7 +1460,13 @@ mod tests {
             Arc::new(Self {
                 script: Mutex::new(script),
                 calls: Mutex::new(Vec::new()),
+                cursor: Mutex::new(None),
             })
+        }
+
+        fn with_cursor(self: Arc<Self>, point: Point) -> Arc<Self> {
+            *self.cursor.lock().unwrap_or_else(|e| e.into_inner()) = Some(point);
+            self
         }
 
         fn calls(&self) -> Vec<Vec<SendRecord>> {
@@ -1468,6 +1488,10 @@ mod tests {
 
         fn backend_name(&self) -> &'static str {
             "fake"
+        }
+
+        fn cursor_position(&self) -> Option<Point> {
+            *self.cursor.lock().unwrap_or_else(|e| e.into_inner())
         }
     }
 
@@ -1859,6 +1883,28 @@ mod tests {
         assert_eq!(sleeper.waits(), vec![30]);
         assert_eq!(backend.calls().len(), 2);
         assert_eq!(outcome.accepted, AcceptedInputPrefix::new(2, 2));
+    }
+
+    #[test]
+    fn successful_input_reports_backend_pointer_readback() {
+        let backend = FakeBackend::new(vec![]).with_cursor(Point::new(321, 123));
+        let service = InputService::new(backend.clone());
+        let batch = InputBatch::new().push(InputOp::MoveAbsolute {
+            normalized_x: 1000,
+            normalized_y: 2000,
+        });
+        let outcome = service.execute(&owner(), &batch).expect("execute");
+        assert!(outcome.is_complete());
+        assert_eq!(outcome.pointer_after, Some(Point::new(321, 123)));
+
+        // A batch that delivered nothing does not claim a pointer position.
+        let refused = FakeBackend::new(vec![BackendSendOutcome::failed("no")]);
+        let service = InputService::new(refused);
+        let outcome = service
+            .execute(&owner(), &InputBatch::new().push(InputOp::Tap(KeySpec::new(0x41, false))))
+            .expect("execute");
+        assert!(!outcome.is_complete());
+        assert!(outcome.pointer_after.is_none());
     }
 
     #[test]
