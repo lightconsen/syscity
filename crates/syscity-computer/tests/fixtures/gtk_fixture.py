@@ -22,6 +22,7 @@ def parse_args():
     parser.add_argument("--state", required=True)
     parser.add_argument("--cover", action="store_true")
     parser.add_argument("--undecorated", action="store_true")
+    parser.add_argument("--pointer-overlay", action="store_true")
     return parser.parse_args()
 
 
@@ -49,6 +50,67 @@ def main():
         cover.show_all()
         cover.present()
         log(f"ready covered=true pid={os.getpid()}")
+        Gtk.main()
+        return
+
+    if args.pointer_overlay:
+        window = Gtk.Window(title="Syscity Gtk Fixture Target")
+        window.set_default_size(520, 430)
+        window.set_decorated(False)
+        window.connect("destroy", Gtk.main_quit)
+        overlay = Gtk.EventBox()
+        overlay.set_visible_window(True)
+        overlay.set_above_child(True)
+        overlay.set_can_focus(True)
+        overlay.set_hexpand(True)
+        overlay.set_vexpand(True)
+        overlay.get_accessible().set_name("Pointer Overlay")
+        overlay.add_events(
+            Gdk.EventMask.BUTTON_PRESS_MASK
+            | Gdk.EventMask.BUTTON_RELEASE_MASK
+            | Gdk.EventMask.POINTER_MOTION_MASK
+            | Gdk.EventMask.SCROLL_MASK
+            | getattr(Gdk.EventMask, "SMOOTH_SCROLL_MASK", 0)
+            | Gdk.EventMask.FOCUS_CHANGE_MASK
+        )
+        interaction = {"button_down": False}
+
+        def overlay_press(widget, event):
+            if event.button == 1:
+                interaction["button_down"] = True
+                widget.grab_focus()
+            log(f"mouse_down button={event.button}")
+            return False
+
+        def overlay_release(_widget, event):
+            if event.button == 1:
+                interaction["button_down"] = False
+            log(f"mouse_up button={event.button}")
+            return False
+
+        def overlay_motion(_widget, _event):
+            if interaction["button_down"]:
+                log("mouse_dragged")
+            return False
+
+        def overlay_scroll(_widget, event):
+            direction = {
+                Gdk.ScrollDirection.UP: "up",
+                Gdk.ScrollDirection.DOWN: "down",
+                Gdk.ScrollDirection.LEFT: "left",
+                Gdk.ScrollDirection.RIGHT: "right",
+            }.get(event.direction, "smooth")
+            log(f"scroll direction={direction}")
+            return False
+
+        overlay.connect("button-press-event", overlay_press)
+        overlay.connect("button-release-event", overlay_release)
+        overlay.connect("motion-notify-event", overlay_motion)
+        overlay.connect("scroll-event", overlay_scroll)
+        window.add(overlay)
+        window.show_all()
+        window.present()
+        log(f"ready covered=false pid={os.getpid()}")
         Gtk.main()
         return
 
