@@ -201,6 +201,10 @@ pub enum WorkerOp {
         token: String,
         value: f64,
     },
+    SetSelected {
+        token: String,
+        selected: bool,
+    },
     GrabFocus {
         token: String,
     },
@@ -879,6 +883,67 @@ def has_interface(acc, name):
     except Exception:
         return False
 
+def parent_of(acc):
+    for name in ("get_parent", "getParent"):
+        getter = getattr(acc, name, None)
+        if callable(getter):
+            try:
+                return getter()
+            except Exception:
+                pass
+    try:
+        return acc.parent
+    except Exception:
+        return None
+
+def index_in_parent(acc):
+    for name in ("get_index_in_parent", "getIndexInParent"):
+        getter = getattr(acc, name, None)
+        if callable(getter):
+            try:
+                return int(getter())
+            except Exception:
+                pass
+    parent = parent_of(acc)
+    if parent is None:
+        return None
+    try:
+        aid = acc.get_id()
+    except Exception:
+        aid = None
+    for i in range(child_count(parent)):
+        try:
+            child = child_at(parent, i)
+            if child is acc or (aid is not None and child.get_id() == aid):
+                return i
+        except Exception:
+            continue
+    return None
+
+def selection_iface(acc):
+    for name in ("get_selection_iface", "querySelection"):
+        getter = getattr(acc, name, None)
+        if callable(getter):
+            iface = getter()
+            if iface is not None:
+                return iface
+    raise AttributeError("no Selection interface accessor")
+
+def has_selection(acc):
+    if acc is None:
+        return False
+    if has_interface(acc, "Selection"):
+        return True
+    for name in ("get_selection_iface", "querySelection"):
+        getter = getattr(acc, name, None)
+        if callable(getter):
+            try:
+                if getter() is not None:
+                    return True
+            except Exception:
+                pass
+    return False
+
 def action_iface(acc):
     for name in ("get_action_iface", "queryAction"):
         getter = getattr(acc, name, None)
@@ -1025,6 +1090,7 @@ def supported_interfaces(acc):
         or probe("queryEditableText"),
         "text": has("Text") or probe("get_text_iface") or probe("queryText"),
         "value": has("Value") or probe("get_value_iface") or probe("queryValue"),
+        "selection": has_selection(acc) or has_selection(parent_of(acc)),
     }
 
 def geometry(acc):
@@ -1199,7 +1265,7 @@ for line in sys.stdin:
                 except Exception:
                     continue
             out = ok(req_id, {"total": total, "children": children})
-        elif op in ("do_action", "set_text", "set_value", "grab_focus"):
+        elif op in ("do_action", "set_text", "set_value", "set_selected", "grab_focus"):
             token = req.get("token")
             acc = tokens.get(token)
             if acc is None:
@@ -1238,6 +1304,23 @@ for line in sys.stdin:
                 number = float(req.get("value", 0.0))
                 def call(val=val, number=number):
                     return set_value_current(val, number)
+            elif op == "set_selected":
+                parent = parent_of(acc)
+                if parent is None or not has_selection(parent):
+                    raise RuntimeError("element is not in a Selection container")
+                idx = index_in_parent(acc)
+                if idx is None:
+                    raise RuntimeError("could not determine selection child index")
+                sel = selection_iface(parent)
+                selected = bool(req.get("selected"))
+                def call(sel=sel, idx=idx, selected=selected):
+                    if selected:
+                        fn = getattr(sel, "select_child", None) or getattr(sel, "selectChild", None)
+                    else:
+                        fn = getattr(sel, "deselect_child", None) or getattr(sel, "deselectChild", None)
+                    if not callable(fn):
+                        raise AttributeError("Selection interface has no select/deselect method")
+                    return bool(fn(idx))
             else:
                 if not has_interface(acc, "Component"):
                     raise RuntimeError("element does not support Component")
@@ -1280,7 +1363,7 @@ for line in sys.stdin:
         else:
             out = fail(req_id, f"unknown op {op!r}")
     except Exception as exc:
-        if op in ("do_action", "set_text", "set_value", "grab_focus"):
+        if op in ("do_action", "set_text", "set_value", "set_selected", "grab_focus"):
             out = {"id": req_id, "ok": False, "error": str(exc),
                    "payload": {"started": False, "returned": False}}
         else:
@@ -1661,6 +1744,8 @@ mod tests {
             "def child_at(acc, index):",
             "def role_name(acc):",
             "def accessible_name(acc):",
+            "def selection_iface(acc):",
+            "set_selected",
             "return int(acc.childCount)",
             "return acc.getChildAtIndex(index)",
             "return acc.getRoleName() or \"\"",

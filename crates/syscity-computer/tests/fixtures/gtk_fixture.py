@@ -21,6 +21,8 @@ def parse_args():
     parser = argparse.ArgumentParser()
     parser.add_argument("--state", required=True)
     parser.add_argument("--cover", action="store_true")
+    parser.add_argument("--undecorated", action="store_true")
+    parser.add_argument("--pointer-overlay", action="store_true")
     return parser.parse_args()
 
 
@@ -51,10 +53,73 @@ def main():
         Gtk.main()
         return
 
+    if args.pointer_overlay:
+        window = Gtk.Window(title="Syscity Gtk Fixture Target")
+        window.set_default_size(520, 430)
+        window.set_decorated(False)
+        window.connect("destroy", Gtk.main_quit)
+        overlay = Gtk.EventBox()
+        overlay.set_visible_window(True)
+        overlay.set_above_child(True)
+        overlay.set_can_focus(True)
+        overlay.set_hexpand(True)
+        overlay.set_vexpand(True)
+        overlay.get_accessible().set_name("Pointer Overlay")
+        overlay.add_events(
+            Gdk.EventMask.BUTTON_PRESS_MASK
+            | Gdk.EventMask.BUTTON_RELEASE_MASK
+            | Gdk.EventMask.POINTER_MOTION_MASK
+            | Gdk.EventMask.SCROLL_MASK
+            | getattr(Gdk.EventMask, "SMOOTH_SCROLL_MASK", 0)
+            | Gdk.EventMask.FOCUS_CHANGE_MASK
+        )
+        interaction = {"button_down": False}
+
+        def overlay_press(widget, event):
+            if event.button == 1:
+                interaction["button_down"] = True
+                widget.grab_focus()
+            log(f"mouse_down button={event.button}")
+            return False
+
+        def overlay_release(_widget, event):
+            if event.button == 1:
+                interaction["button_down"] = False
+            log(f"mouse_up button={event.button}")
+            return False
+
+        def overlay_motion(_widget, _event):
+            if interaction["button_down"]:
+                log("mouse_dragged")
+            return False
+
+        def overlay_scroll(_widget, event):
+            direction = {
+                Gdk.ScrollDirection.UP: "up",
+                Gdk.ScrollDirection.DOWN: "down",
+                Gdk.ScrollDirection.LEFT: "left",
+                Gdk.ScrollDirection.RIGHT: "right",
+            }.get(event.direction, "smooth")
+            log(f"scroll direction={direction}")
+            return False
+
+        overlay.connect("button-press-event", overlay_press)
+        overlay.connect("button-release-event", overlay_release)
+        overlay.connect("motion-notify-event", overlay_motion)
+        overlay.connect("scroll-event", overlay_scroll)
+        window.add(overlay)
+        window.show_all()
+        window.present()
+        log(f"ready covered=false pid={os.getpid()}")
+        Gtk.main()
+        return
+
     count = {"value": 0}
 
     window = Gtk.Window(title="Syscity Gtk Fixture Target")
-    window.set_default_size(520, 360)
+    window.set_default_size(520, 430)
+    if args.undecorated:
+        window.set_decorated(False)
     window.move(120, 120)
     window.connect("destroy", Gtk.main_quit)
 
@@ -67,7 +132,7 @@ def main():
 
     press_button = Gtk.Button(label="Press Me")
     rename_button = Gtk.Button(label="Rename Target")
-    # Keep controls within the adapter's bounded depth-3 tree read.
+    # Keep controls within the adapter's bounded tree read (depth 5).
     box.pack_start(press_button, False, False, 0)
     box.pack_start(rename_button, False, False, 0)
 
@@ -167,6 +232,50 @@ def main():
     deep_button = Gtk.Button(label="Deep Press")
     deep_button.connect("clicked", lambda _widget: log("deep press"))
     box.pack_start(deep_button, False, False, 0)
+
+    deep_root = Gtk.EventBox()
+    deep_root.get_accessible().set_name("Deep Truncated Tree")
+    deep_cursor = deep_root
+    for _ in range(6):
+        next_box = Gtk.Box()
+        deep_cursor.add(next_box)
+        deep_cursor = next_box
+    deep_cursor.add(Gtk.Button(label="Too Deep"))
+    box.pack_start(deep_root, False, False, 0)
+
+    if args.undecorated:
+        def log_drag_geometry(*_args):
+            try:
+                x, y = drag.translate_coordinates(window, 0, 0)
+                log(
+                    f"drag_origin x={x} y={y} "
+                    f"width={drag.get_allocated_width()} height={drag.get_allocated_height()}"
+                )
+            except Exception as exc:
+                log(f"drag_origin_error {exc}")
+            if not window.get_mapped():
+                return
+            try:
+                origin = window.get_position()
+                if origin is None:
+                    origin = (0, 0)
+                log(f"window_origin x={origin[0]} y={origin[1]}")
+            except Exception as exc:
+                log(f"window_origin_error {exc}")
+
+        drag.connect("size-allocate", lambda *_args: log_drag_geometry())
+        GLib.timeout_add(300, lambda: (log_drag_geometry(), False)[1])
+        GLib.timeout_add(700, lambda: (log_drag_geometry(), False)[1])
+
+    selection_list = Gtk.ListBox()
+    selection_list.set_selection_mode(Gtk.SelectionMode.MULTIPLE)
+    selection_list.get_accessible().set_name("Selection List")
+    for label in ("Select One", "Select Two"):
+        row = Gtk.ListBoxRow()
+        row.get_accessible().set_name(label)
+        row.add(Gtk.Label(label=label))
+        selection_list.add(row)
+    box.pack_start(selection_list, False, False, 0)
 
     window.show_all()
     window.present()

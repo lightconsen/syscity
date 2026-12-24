@@ -405,6 +405,11 @@ jobs:
           # interactive desktop/per-monitor DPI is unavailable.
           cargo test -p syscity-computer --all-features live_windows_desktop_qualification_probe -- --nocapture
 
+      - name: Run Windows read-only visual qualification probe
+        shell: pwsh
+        run: |
+          cargo run --quiet -p syscity-computer --all-features --bin syscity-windows-qualify
+
       - name: Run Windows fixture qualification
         shell: pwsh
         run: |
@@ -432,6 +437,12 @@ jobs:
           cargo test -p syscity-computer --all-features --test windows_fixture_live `
             live_windows_forced_capture_backend_selection -- --ignored --nocapture --test-threads=1
 
+      - name: Run Windows native frame stream qualification
+        shell: pwsh
+        run: |
+          cargo test -p syscity-computer --all-features --test windows_fixture_live `
+            live_windows_native_frame_stream -- --ignored --nocapture --test-threads=1
+
   linux-qualification:
     name: Linux Live Qualification
     runs-on: ubuntu-latest
@@ -446,7 +457,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y protobuf-compiler pkg-config libasound2-dev libdbus-1-dev \
             xvfb dbus-x11 at-spi2-core python3-gi gir1.2-atspi-2.0 \
-            openbox gir1.2-gtk-3.0 python3-pyqt5 weston
+            openbox gir1.2-gtk-3.0 python3-pyqt5 weston sway \
+            openssh-server xdotool scrot x11-xserver-utils x11-utils
           sudo apt-get install -y python3-pyqt6 || true
 
       - name: Install Rust
@@ -504,6 +516,126 @@ jobs:
             SYSCITY_REQUIRE_LIVE_WAYLAND=1 \
             cargo test -p syscity-computer --all-features --test linux_live \
               live_wayland_probe_reports_honest_capabilities_when_available -- --nocapture
+
+      - name: Run Linux native wlroots Wayland qualification (headless Sway)
+        run: |
+          dbus-run-session -- bash -euo pipefail -c '
+            runtime_dir="$(mktemp -d)"
+            chmod 700 "$runtime_dir"
+            printf '%s\n' \
+              "# minimal headless sway config" \
+              "default_border none" \
+              "default_floating_border none" \
+              "gaps inner 0" \
+              "gaps outer 0" \
+              "hide_edge_borders both" > "$runtime_dir/sway.conf"
+            export XDG_RUNTIME_DIR="$runtime_dir"
+            WLR_BACKENDS=headless \
+            WLR_HEADLESS_OUTPUTS=1 \
+            WLR_LIBINPUT_NO_DEVICES=1 \
+            WLR_RENDERER=pixman \
+              sway -c "$runtime_dir/sway.conf" >"$runtime_dir/sway.log" 2>&1 &
+            sway_pid=$!
+            trap "kill $sway_pid 2>/dev/null || true; wait $sway_pid 2>/dev/null || true; rm -rf $runtime_dir" EXIT
+            socket_name=""
+            for _ in $(seq 1 150); do
+              socket="$(find "$runtime_dir" -maxdepth 1 -type s -name "wayland-*" | head -n1 || true)"
+              if [ -n "$socket" ]; then
+                socket_name="$(basename "$socket")"
+                break
+              fi
+              if ! kill -0 "$sway_pid" 2>/dev/null; then
+                cat "$runtime_dir/sway.log" >&2
+                exit 1
+              fi
+              sleep 0.2
+            done
+            test -n "$socket_name"
+            export WAYLAND_DISPLAY="$socket_name"
+            SYSCITY_REQUIRE_LIVE_WAYLAND=1 \
+              cargo test -p syscity-computer --all-features --test linux_live \
+                live_wayland_native_wlroots_capture_and_pointer -- --nocapture
+          '
+
+      - name: Run Linux loopback SSH qualification
+        run: |
+          set -euo pipefail
+          ssh_dir="$(mktemp -d)"
+          chmod 700 "$ssh_dir"
+          ssh-keygen -q -t ed25519 -N "" -f "$ssh_dir/id"
+          ssh-keygen -q -t ed25519 -N "" -f "$ssh_dir/host_key"
+          cp "$ssh_dir/id.pub" "$ssh_dir/authorized_keys"
+          chmod 600 "$ssh_dir/authorized_keys" "$ssh_dir/id" "$ssh_dir/host_key"
+          mkdir -p "$HOME/.ssh"
+          chmod 700 "$HOME/.ssh"
+          # OpenSSH with UsePAM=no refuses a shadow-locked account; the hosted
+          # runner's password field is not needed for key-only loopback auth.
+          sudo usermod -p "*" "$(whoami)"
+          sudo mkdir -p /run/sshd
+          port="$((20000 + RANDOM % 20000))"
+          cat > "$ssh_dir/sshd_config" <<EOF
+          Port $port
+          ListenAddress 127.0.0.1
+          HostKey $ssh_dir/host_key
+          PidFile $ssh_dir/sshd.pid
+          AuthorizedKeysFile $ssh_dir/authorized_keys
+          PubkeyAuthentication yes
+          PasswordAuthentication no
+          KbdInteractiveAuthentication no
+          UsePAM no
+          PermitRootLogin no
+          StrictModes no
+          LogLevel VERBOSE
+          EOF
+          : > "$ssh_dir/sshd.log"
+          chmod 644 "$ssh_dir/sshd.log"
+          sudo /usr/sbin/sshd -f "$ssh_dir/sshd_config" -E "$ssh_dir/sshd.log"
+          display=":97"
+          Xvfb "$display" -screen 0 1024x768x24 +extension RANDR -ac -nolisten tcp \
+            >"$ssh_dir/xvfb.log" 2>&1 &
+          xvfb_pid=$!
+          DISPLAY="$display" openbox >"$ssh_dir/openbox.log" 2>&1 &
+          openbox_pid=$!
+          DISPLAY="$display" python3 crates/syscity-computer/tests/fixtures/gtk_fixture.py \
+            --state "$ssh_dir/gtk.log" --undecorated >"$ssh_dir/gtk.out" 2>&1 &
+          gtk_pid=$!
+          cleanup() {
+            kill "$gtk_pid" "$openbox_pid" "$xvfb_pid" 2>/dev/null || true
+            if [ -f "$ssh_dir/sshd.pid" ]; then
+              sudo kill "$(cat "$ssh_dir/sshd.pid")" 2>/dev/null || true
+            fi
+            wait 2>/dev/null || true
+            rm -rf "$ssh_dir"
+          }
+          trap cleanup EXIT
+          for _ in $(seq 1 50); do
+            grep -q "Server listening" "$ssh_dir/sshd.log" 2>/dev/null && break
+            sleep 0.2
+          done
+          grep -q "Server listening" "$ssh_dir/sshd.log" || { cat "$ssh_dir/sshd.log" >&2; exit 1; }
+          for _ in $(seq 1 50); do
+            [ -S "/tmp/.X11-unix/X97" ] && break
+            sleep 0.2
+          done
+          for _ in $(seq 1 50); do
+            if grep -q "ready covered=false" "$ssh_dir/gtk.log" 2>/dev/null \
+              && grep -q "drag_origin x=" "$ssh_dir/gtk.log" 2>/dev/null \
+              && grep -q "window_origin x=" "$ssh_dir/gtk.log" 2>/dev/null; then
+              break
+            fi
+            sleep 0.2
+          done
+          grep -q "ready covered=false" "$ssh_dir/gtk.log"
+          grep -q "drag_origin x=" "$ssh_dir/gtk.log"
+          grep -q "window_origin x=" "$ssh_dir/gtk.log"
+          SYSCITY_REQUIRE_LIVE_SSH=1 \
+          SYSCITY_SSH_PORT="$port" \
+          SYSCITY_SSH_USER="$(whoami)" \
+          SYSCITY_SSH_KEY="$ssh_dir/id" \
+          SYSCITY_SSH_DISPLAY="$display" \
+          SYSCITY_SSH_FIXTURE_STATE="$ssh_dir/gtk.log" \
+            cargo test -p syscity-computer --all-features --test remote_ssh_loopback_live \
+              live_remote_ssh_loopback_capture_and_input -- --nocapture
 
   release-link:
     name: Release Link (macOS)

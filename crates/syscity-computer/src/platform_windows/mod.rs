@@ -304,6 +304,54 @@ impl ComputerAdapter for WindowsComputerAdapter {
         }
     }
 
+    fn ime_composition(&self) -> Option<crate::types::ImeComposition> {
+        #[cfg(target_os = "windows")]
+        {
+            if !self.switches.native_input {
+                return None;
+            }
+            match crate::platform_windows::win32::read_ime_composition() {
+                Ok(composition) => composition,
+                Err(error) => {
+                    tracing::debug!("[computer] IME composition readback unavailable: {error}");
+                    None
+                }
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            None
+        }
+    }
+
+    fn native_frame_stream(&self) -> Option<tokio::sync::mpsc::Receiver<Screenshot>> {
+        #[cfg(target_os = "windows")]
+        {
+            if !self.switches.native_capture {
+                return None;
+            }
+            if !matches!(
+                self.switches.capture_backend,
+                None | Some(crate::platform_windows::capture::CaptureBackendKind::Dxgi)
+            ) {
+                return None;
+            }
+            let runtime = self.runtime.as_ref()?;
+            let desktop = runtime.current_desktop().ok()?;
+            match crate::platform_windows::win32_capture::start_dxgi_frame_stream(desktop) {
+                Ok(rx) => Some(rx),
+                Err(error) => {
+                    tracing::debug!("[computer] native DXGI frame stream unavailable: {error}");
+                    None
+                }
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            None
+        }
+    }
+
     async fn screenshot_fresh(&self, region: Option<Rect>) -> Result<Screenshot> {
         match self.try_screenshot(region, true)? {
             Some(screenshot) => Ok(screenshot),

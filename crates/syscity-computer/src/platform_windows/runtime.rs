@@ -259,10 +259,25 @@ fn map_uia_action(
                 Err(unsupported(UiaPatternKind::Scroll))
             }
         }
-        AxAction::Focus => Ok(UiaAction::Focus),
-        AxAction::Increment | AxAction::Decrement | AxAction::ShowMenu => {
-            Err(unsupported(UiaPatternKind::RangeValue))
+        AxAction::Increment => {
+            if supports(UiaPatternKind::RangeValue) {
+                Ok(UiaAction::Increment)
+            } else {
+                Err(unsupported(UiaPatternKind::RangeValue))
+            }
         }
+        AxAction::Decrement => {
+            if supports(UiaPatternKind::RangeValue) {
+                Ok(UiaAction::Decrement)
+            } else {
+                Err(unsupported(UiaPatternKind::RangeValue))
+            }
+        }
+        AxAction::ShowMenu => Err(UiaError::UnsupportedAction {
+            action: "show_menu".to_string(),
+            reason: "Windows UI Automation exposes no standard ShowMenu pattern".to_string(),
+        }),
+        AxAction::Focus => Ok(UiaAction::Focus),
     }
 }
 
@@ -1492,6 +1507,7 @@ fn input_outcome_result(rung: Rung, outcome: &InputOutcome) -> ActionResult {
         "cleanup": cleanup.as_str(),
         "detail": detail,
         "may_have_mutated": mutation,
+        "pointer_after": outcome.pointer_after,
     });
     let message = format!(
         "native input {} ({}/{} accepted, cleanup {})",
@@ -1589,6 +1605,7 @@ fn uia_error_may_have_mutated(error: &UiaError) -> bool {
             | UiaError::SensitiveTarget { .. }
             | UiaError::ReadOnly { .. }
             | UiaError::NotFocusable { .. }
+            | UiaError::UnsupportedAction { .. }
             | UiaError::InvalidArgument(_)
             | UiaError::StoreUnavailable
     )
@@ -1601,6 +1618,9 @@ fn uia_error_recovery(error: &UiaError) -> &'static str {
         }
         UiaError::ReadOnly { .. } => "the element is read-only; use a different control",
         UiaError::NotFocusable { .. } => "the element cannot take keyboard focus",
+        UiaError::UnsupportedAction { .. } => {
+            "use an advertised UIA pattern or a visual context-menu gesture"
+        }
         UiaError::PatternUnsupported { .. } => {
             "the element does not declare a supported UIA pattern; do not click blindly"
         }
@@ -2003,13 +2023,34 @@ mod semantic_mapping_tests {
                 ..
             })
         ));
-        for action in [AxAction::Increment, AxAction::Decrement, AxAction::ShowMenu] {
+        assert_eq!(
+            choose(&[UiaPatternKind::RangeValue], &AxAction::Increment, false),
+            Ok(UiaAction::Increment)
+        );
+        assert_eq!(
+            choose(&[UiaPatternKind::RangeValue], &AxAction::Decrement, false),
+            Ok(UiaAction::Decrement)
+        );
+        for patterns in [
+            vec![],
+            vec![UiaPatternKind::ExpandCollapse],
+            vec![UiaPatternKind::RangeValue],
+        ] {
             assert!(
                 matches!(
-                    choose(&[UiaPatternKind::RangeValue], &action, false),
+                    choose(&patterns, &AxAction::ShowMenu, false),
+                    Err(UiaError::UnsupportedAction { .. })
+                ),
+                "ShowMenu has no standard UIA pattern and must refuse"
+            );
+        }
+        for (patterns, action) in [(vec![], AxAction::Increment), (vec![], AxAction::Decrement)] {
+            assert!(
+                matches!(
+                    choose(&patterns, &action, false),
                     Err(UiaError::PatternUnsupported { .. })
                 ),
-                "{action:?} must refuse rather than guess a range step"
+                "{action:?} without its required pattern must refuse"
             );
         }
     }

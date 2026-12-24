@@ -30,7 +30,7 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 
 use crate::screen_state::pixel_diff;
-use crate::types::{Screenshot, UiElement};
+use crate::types::{Rect, Screenshot, UiElement};
 
 /// Default interval between fresh captures when a loop starts a perception hub.
 const DEFAULT_CAPTURE_INTERVAL_MS: u64 = 120;
@@ -91,6 +91,10 @@ pub struct FrameEvent {
     pub diff_pct: Option<f32>,
     /// Whether the change from the previous frame is below the hub threshold.
     pub stable: bool,
+    /// Bounding boxes of changed regions from the pixel diff, largest first.
+    pub changed_regions: Vec<Rect>,
+    /// Whether `changed_regions` was capped and may omit smaller changes.
+    pub regions_truncated: bool,
 }
 
 /// A UI-tree read tagged with the frame sequence it was taken at.
@@ -185,10 +189,22 @@ impl PerceptionHub {
     pub fn publish_screenshot(&self, screenshot: Screenshot) -> FrameEvent {
         let previous = self.frame_tx.borrow().clone();
         let seq = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
-        let diff_pct = previous.as_ref().and_then(|prev| {
-            let diff = pixel_diff(&prev.screenshot, &screenshot);
-            (!diff.decode_failed).then_some(diff.change_percentage)
-        });
+        let diff = previous
+            .as_ref()
+            .map(|prev| pixel_diff(&prev.screenshot, &screenshot));
+        let diff_pct = diff
+            .as_ref()
+            .filter(|diff| !diff.decode_failed)
+            .map(|diff| diff.change_percentage);
+        let changed_regions = diff
+            .as_ref()
+            .filter(|diff| !diff.decode_failed)
+            .map(|diff| diff.changed_regions.clone())
+            .unwrap_or_default();
+        let regions_truncated = diff
+            .as_ref()
+            .filter(|diff| !diff.decode_failed)
+            .is_some_and(|diff| diff.regions_truncated);
         let stable = diff_pct.is_none_or(|pct| pct < self.config.stable_threshold);
         let event = FrameEvent {
             seq,
@@ -196,6 +212,8 @@ impl PerceptionHub {
             screenshot,
             diff_pct,
             stable,
+            changed_regions,
+            regions_truncated,
         };
         if diff_pct.is_some_and(|pct| pct >= self.config.stable_threshold) {
             self.changed_seq.store(seq, Ordering::SeqCst);
@@ -365,6 +383,33 @@ pub async fn capture_loop(
     hub: Arc<PerceptionHub>,
     mut stop: watch::Receiver<bool>,
 ) {
+    if let Some(mut stream) = adapter.native_frame_stream() {
+        let mut stopped = false;
+        loop {
+            tokio::select! {
+                changed = stop.changed() => {
+                    if changed.is_err() || *stop.borrow() {
+                        stopped = true;
+                        break;
+                    }
+                }
+                frame = stream.recv() => {
+                    match frame {
+                        Some(shot) => {
+                            hub.publish_screenshot(shot);
+                        }
+                        None => break,
+                    }
+                }
+            }
+        }
+        if stopped {
+            return;
+        }
+        // The native stream ended (display lost/backend stopped): fall back
+        // to polling instead of leaving perception with no frame source.
+        tracing::debug!("native frame stream ended; falling back to screenshot polling");
+    }
     let interval = Duration::from_millis(hub.config().capture_interval_ms.max(1));
     loop {
         tokio::select! {
@@ -531,5 +576,65 @@ mod tests {
         let seq = hub.record_tree(vec![]);
         assert_eq!(seq, e.seq);
         assert_eq!(hub.latest_snapshot().expect("snapshot").seq, seq);
+    }
+    struct StreamAdapter {
+        frames: std::sync::Mutex<Option<tokio::sync::mpsc::Receiver<Screenshot>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::ComputerAdapter for StreamAdapter {
+        async fn screenshot(&self, _region: Option<Rect>) -> crate::Result<Screenshot> {
+            Err(crate::ComputerError::ScreenshotFailed("polling should not be used".to_string()))
+        }
+
+        async fn read_ui_tree(&self, _app: Option<&str>) -> crate::Result<Vec<crate::UiElement>> {
+            Ok(Vec::new())
+        }
+
+        async fn execute(
+            &self,
+            _action: crate::DesktopAction,
+        ) -> crate::Result<crate::ActionResult> {
+            Err(crate::ComputerError::UnsupportedPlatform("test".to_string()))
+        }
+
+        async fn wait_for(
+            &self,
+            _condition: crate::WaitCondition,
+            _timeout: Duration,
+        ) -> crate::Result<bool> {
+            Ok(false)
+        }
+
+        fn native_frame_stream(&self) -> Option<tokio::sync::mpsc::Receiver<Screenshot>> {
+            self.frames.lock().unwrap_or_else(|e| e.into_inner()).take()
+        }
+    }
+
+    #[tokio::test]
+    async fn capture_loop_consumes_native_frame_stream_without_polling() {
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        let adapter: Arc<dyn crate::ComputerAdapter> = Arc::new(StreamAdapter {
+            frames: std::sync::Mutex::new(Some(rx)),
+        });
+        let hub = Arc::new(PerceptionHub::new(PerceptionConfig::default()));
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let loop_handle = {
+            let hub = hub.clone();
+            let adapter = adapter.clone();
+            tokio::spawn(async move { capture_loop(adapter, hub, stop_rx).await })
+        };
+        tx.send(shot("native-a")).await.expect("send frame");
+        tx.send(shot("native-b")).await.expect("send frame");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while hub.current_seq() < 2 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(hub.current_seq(), 2);
+        stop_tx.send(true).expect("signal stop");
+        tokio::time::timeout(Duration::from_secs(2), loop_handle)
+            .await
+            .expect("capture loop stops")
+            .expect("capture loop task");
     }
 }
