@@ -2159,6 +2159,9 @@ pub struct HeldInputState {
     /// Human-readable cleanup reason carried by legacy checkpoints.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// Wall-clock time the held record was last reserved, in Unix milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded_at_ms: Option<u64>,
 }
 
 impl HeldInputState {
@@ -2193,6 +2196,7 @@ impl HeldInputState {
         self.owner = owner;
         self.backend = backend;
         self.cleanup = CleanupState::Pending;
+        self.recorded_at_ms = Some(ObservationBinding::now_ms());
         if let Some(key) = key {
             if !self.keys.contains(&key) {
                 self.keys.push(key);
@@ -2210,6 +2214,13 @@ impl HeldInputState {
         self.keys.clear();
         self.buttons.clear();
         self.cleanup = CleanupState::Completed;
+        self.recorded_at_ms = None;
+    }
+
+    /// Age of this held record at `now_ms`, when it carries a timestamp.
+    pub fn age_ms(&self, now_ms: u64) -> Option<u64> {
+        self.recorded_at_ms
+            .map(|recorded| now_ms.saturating_sub(recorded))
     }
 
     /// Mark a cleanup attempt failed or unknown; input stays blocked.
