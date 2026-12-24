@@ -1180,6 +1180,8 @@ async fn an_allowed_apps_typing_step_is_not_aimed_at_another_apps_window() {
         .execute(DesktopAction::Type {
             text: "hunter2".to_string(),
             target: Some(ClickTarget::ElementId("live-save".to_string())),
+            replace: false,
+            interval_ms: None,
         })
         .await
         .expect("a refusal is an outcome");

@@ -367,6 +367,43 @@ impl InputBatch {
         Ok(self)
     }
 
+    /// Type text with optional select-all replacement and per-character
+    /// interval. `replace` with empty text clears the selected content.
+    pub fn text_with_options(
+        mut self,
+        text: &str,
+        replace: bool,
+        interval_ms: Option<u64>,
+    ) -> Result<Self, InputError> {
+        if replace {
+            self = self.hotkey("ctrl+a")?;
+        }
+        if text.is_empty() {
+            if replace {
+                self = self.key("delete")?;
+                return Ok(self);
+            }
+            return Err(InputError::EmptyText);
+        }
+        let interval = interval_ms
+            .unwrap_or(0)
+            .min(crate::types::MAX_TYPE_INTERVAL_MS);
+        if interval == 0 {
+            self.ops.push(TimedOp {
+                op: InputOp::Text(text.to_string()),
+                delay_ms: 0,
+            });
+        } else {
+            for (index, ch) in text.chars().enumerate() {
+                self.ops.push(TimedOp {
+                    op: InputOp::Text(ch.to_string()),
+                    delay_ms: if index == 0 { 0 } else { interval },
+                });
+            }
+        }
+        Ok(self)
+    }
+
     pub fn move_pointer(
         mut self,
         desktop: &VirtualDesktop,
@@ -416,18 +453,30 @@ impl InputBatch {
     }
 
     pub fn drag(
-        mut self,
+        self,
         desktop: &VirtualDesktop,
         from: Point,
         to: Point,
         button: MouseButton,
     ) -> Result<Self, InputError> {
+        self.drag_with_options(desktop, from, to, button, None, None)
+    }
+
+    /// Drag with optional duration and intermediate steps. Every step has its
+    /// wait before the move; the button is released even if a coordinate
+    /// cannot be mapped while building the batch.
+    pub fn drag_with_options(
+        mut self,
+        desktop: &VirtualDesktop,
+        from: Point,
+        to: Point,
+        button: MouseButton,
+        duration_ms: Option<u64>,
+        steps: Option<u32>,
+    ) -> Result<Self, InputError> {
         let (fx, fy) = desktop
             .point_to_normalized(from)
             .ok_or(InputError::OutsideDesktop(from))?;
-        let (tx, ty) = desktop
-            .point_to_normalized(to)
-            .ok_or(InputError::OutsideDesktop(to))?;
         self.ops.push(TimedOp {
             op: InputOp::MoveAbsolute {
                 normalized_x: fx,
@@ -439,16 +488,31 @@ impl InputBatch {
             op: InputOp::ButtonDown(button),
             delay_ms: 0,
         });
-        self.ops.push(TimedOp {
-            op: InputOp::MoveAbsolute {
-                normalized_x: tx,
-                normalized_y: ty,
-            },
-            delay_ms: 0,
-        });
+        let steps = steps
+            .unwrap_or(if duration_ms.is_some() { 12 } else { 1 })
+            .clamp(1, crate::types::MAX_DRAG_STEPS);
+        let step_delay = duration_ms
+            .unwrap_or(0)
+            .min(crate::types::MAX_DRAG_DURATION_MS)
+            / u64::from(steps);
+        for step in 1..=steps {
+            let progress = f64::from(step) / f64::from(steps);
+            let x = from.x + ((to.x - from.x) as f64 * progress).round() as i32;
+            let y = from.y + ((to.y - from.y) as f64 * progress).round() as i32;
+            let (nx, ny) = desktop
+                .point_to_normalized(Point::new(x, y))
+                .ok_or(InputError::OutsideDesktop(Point::new(x, y)))?;
+            self.ops.push(TimedOp {
+                op: InputOp::MoveAbsolute {
+                    normalized_x: nx,
+                    normalized_y: ny,
+                },
+                delay_ms: if step == 1 { 0 } else { step_delay },
+            });
+        }
         self.ops.push(TimedOp {
             op: InputOp::ButtonUp(button),
-            delay_ms: 0,
+            delay_ms: if duration_ms.is_some() { step_delay } else { 0 },
         });
         Ok(self)
     }
@@ -1924,6 +1988,50 @@ mod tests {
         let owner = InputOwner::session("s1").with_run("r2").with_step(7);
         assert_eq!(owner.key(), "s1:r2:7");
         assert_eq!(InputOwner::local_process().key(), "-:-:-");
+    }
+
+    #[test]
+    fn text_options_replace_selects_and_spaces_characters() {
+        let batch = InputBatch::new()
+            .text_with_options("ab", true, Some(25))
+            .expect("text options");
+        let records = batch.scheduled_records();
+        let waits: Vec<u64> = records.iter().map(|r| r.wait_ms_before).collect();
+        assert!(waits.contains(&25), "{waits:?}");
+        assert!(matches!(
+            records.first().map(|r| r.record),
+            Some(SendRecord::Key { vk, key_up: false, .. }) if vk == Modifier::Ctrl.vk()
+        ));
+        let cleared = InputBatch::new()
+            .text_with_options("", true, None)
+            .expect("clear selection");
+        assert!(cleared
+            .scheduled_records()
+            .iter()
+            .any(|r| matches!(r.record, SendRecord::Key { key_up: false, .. })));
+    }
+
+    #[test]
+    fn drag_with_timing_steps_builds_paired_moves() {
+        let desktop = desktop();
+        let batch = InputBatch::new()
+            .drag_with_options(
+                &desktop,
+                Point::new(0, 0),
+                Point::new(90, 45),
+                MouseButton::Left,
+                Some(40),
+                Some(4),
+            )
+            .expect("drag options");
+        batch.validate_button_pairing().expect("paired drag");
+        let records = batch.scheduled_records();
+        let moves = records
+            .iter()
+            .filter(|r| matches!(r.record, SendRecord::MouseMoveAbsolute { .. }))
+            .count();
+        assert!(moves >= 5, "start plus four intermediate moves: {moves}");
+        assert!(records.iter().any(|r| r.wait_ms_before == 10));
     }
 
     #[test]

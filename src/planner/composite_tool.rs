@@ -261,9 +261,16 @@ fn substitute_params(action: &DesktopAction, bindings: &HashMap<String, String>)
         DesktopAction::CloseWindow { title_pattern } => DesktopAction::CloseWindow {
             title_pattern: sub(title_pattern),
         },
-        DesktopAction::Type { text, target } => DesktopAction::Type {
+        DesktopAction::Type {
+            text,
+            target,
+            replace,
+            interval_ms,
+        } => DesktopAction::Type {
             text: sub(text),
             target: target.clone(),
+            replace: *replace,
+            interval_ms: *interval_ms,
         },
         DesktopAction::ClipboardSet { text } => DesktopAction::ClipboardSet { text: sub(text) },
         // For other variants, just clone (no string fields to substitute).
@@ -288,6 +295,8 @@ mod tests {
                 DesktopAction::Type {
                     text: "hello {{name}}".to_string(),
                     target: None,
+                    replace: false,
+                    interval_ms: None,
                 },
             );
 
@@ -297,7 +306,7 @@ mod tests {
 
         assert_eq!(tasks.len(), 1);
         match &tasks[0].action {
-            DesktopAction::Type { text, target } => {
+            DesktopAction::Type { text, target, .. } => {
                 assert!(target.is_none());
                 assert_eq!(text, "hello world");
             }

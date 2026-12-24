@@ -238,16 +238,52 @@ pub fn scroll(x: i32, y: i32, direction: ScrollDirection, amount: i32) -> Result
 }
 
 pub fn drag(from_x: i32, from_y: i32, to_x: i32, to_y: i32) -> Result<String, String> {
+    drag_with_options(from_x, from_y, to_x, to_y, None, None)
+}
+
+/// Drag with optional total duration and intermediate motion steps. The
+/// release guard covers every error path after the press.
+pub fn drag_with_options(
+    from_x: i32,
+    from_y: i32,
+    to_x: i32,
+    to_y: i32,
+    duration_ms: Option<u64>,
+    steps: Option<u32>,
+) -> Result<String, String> {
     let (down, up, dragged, code) = click_types(MouseButton::Left);
     post_mouse(K_CG_EVENT_MOUSE_MOVED, from_x, from_y, 0)?;
     post_mouse(down, from_x, from_y, code)?;
     let mut guard = ButtonGuard::new(up, code, to_x, to_y);
-    thread::sleep(Duration::from_millis(50));
-    for step in 1..=DRAG_STEPS {
-        let x = from_x + ((to_x - from_x) * step / DRAG_STEPS);
-        let y = from_y + ((to_y - from_y) * step / DRAG_STEPS);
+    let steps = steps
+        .unwrap_or(if duration_ms.is_some() {
+            12
+        } else {
+            DRAG_STEPS as u32
+        })
+        .clamp(1, crate::types::MAX_DRAG_STEPS) as i32;
+    let initial = if duration_ms.is_some() {
+        Duration::ZERO
+    } else {
+        Duration::from_millis(50)
+    };
+    let per_step = duration_ms
+        .map(|ms| {
+            Duration::from_millis(
+                ms.min(crate::types::MAX_DRAG_DURATION_MS) / u64::from(steps as u32),
+            )
+        })
+        .unwrap_or_else(|| Duration::from_millis(10));
+    if !initial.is_zero() {
+        thread::sleep(initial);
+    }
+    for step in 1..=steps {
+        let x = from_x + ((to_x - from_x) * step / steps);
+        let y = from_y + ((to_y - from_y) * step / steps);
         post_mouse(dragged, x, y, code)?;
-        thread::sleep(Duration::from_millis(10));
+        if !per_step.is_zero() {
+            thread::sleep(per_step);
+        }
     }
     guard.release()?;
     Ok(format!("dragged from {from_x},{from_y} to {to_x},{to_y}"))
@@ -306,9 +342,43 @@ fn unicode_event_chunks(text: &str) -> Vec<Vec<u16>> {
 }
 
 pub fn type_text(text: &str) -> Result<String, String> {
-    for chunk in unicode_event_chunks(text) {
-        post_keyboard(0, true, 0, Some(&chunk))?;
-        post_keyboard(0, false, 0, Some(&chunk))?;
+    type_text_with_options(text, false, None)
+}
+
+/// Type text, optionally selecting existing content first and delaying
+/// between typed characters.
+pub fn type_text_with_options(
+    text: &str,
+    replace: bool,
+    interval_ms: Option<u64>,
+) -> Result<String, String> {
+    if replace {
+        key_press(&["cmd".to_string(), "a".to_string()])?;
+        if text.is_empty() {
+            key_press(&["backspace".to_string()])?;
+            return Ok("replaced the text".to_string());
+        }
+    } else if text.is_empty() {
+        return Ok("typed the text".to_string());
+    }
+    let interval = Duration::from_millis(
+        interval_ms
+            .unwrap_or(0)
+            .min(crate::types::MAX_TYPE_INTERVAL_MS),
+    );
+    if interval.is_zero() {
+        for chunk in unicode_event_chunks(text) {
+            post_keyboard(0, true, 0, Some(&chunk))?;
+            post_keyboard(0, false, 0, Some(&chunk))?;
+        }
+    } else {
+        for ch in text.chars() {
+            let mut units = [0u16; 2];
+            let encoded = ch.encode_utf16(&mut units);
+            post_keyboard(0, true, 0, Some(encoded))?;
+            post_keyboard(0, false, 0, Some(encoded))?;
+            thread::sleep(interval);
+        }
     }
     Ok("typed the text".to_string())
 }

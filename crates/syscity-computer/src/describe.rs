@@ -22,11 +22,12 @@ pub fn describe_action(action: &DesktopAction) -> String {
         }
         DesktopAction::Hover { target } => format!("hover {}", describe_target(target)),
         DesktopAction::PointerMove { to } => format!("move the pointer to ({}, {})", to.x, to.y),
-        DesktopAction::Type { text, target } => {
+        DesktopAction::Type { text, target, replace, .. } => {
             let preview = summary_of(text);
+            let verb = if *replace { "replace" } else { "type" };
             match target {
-                Some(t) => format!("type {:?} into {}", preview, describe_target(t)),
-                None => format!("type {:?}", preview),
+                Some(t) => format!("{verb} {:?} into {}", preview, describe_target(t)),
+                None => format!("{verb} {:?}", preview),
             }
         }
         DesktopAction::KeyPress { keys } => format!("press {}", keys.join("+")),
@@ -36,7 +37,7 @@ pub fn describe_action(action: &DesktopAction) -> String {
             amount,
             describe_target(target)
         ),
-        DesktopAction::Drag { from, to } => {
+        DesktopAction::Drag { from, to, .. } => {
             format!("drag {} to {}", describe_target(from), describe_target(to))
         }
         DesktopAction::Semantic { target, action } => {

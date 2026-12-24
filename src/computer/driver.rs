@@ -74,11 +74,13 @@ Actions are one of:
   {"type": "click", "x": 100, "y": 200}
   {"type": "double_click", "element_id": "..."}
   {"type": "type", "text": "...", "element_id": "field to type into"}
+  {"type": "type", "text": "...", "replace": true, "interval_ms": 40}
   {"type": "type", "text": "..."}
   {"type": "key_press", "keys": ["cmd", "s"]}
   {"type": "scroll", "element_id": "...", "direction": "down", "amount": 3}
   {"type": "drag", "element_id": "source", "to_element_id": "target"}
   {"type": "drag", "x": 100, "y": 200, "to_x": 400, "to_y": 300}
+  {"type": "drag", "x": 100, "y": 200, "to_x": 400, "to_y": 300, "duration_ms": 600, "steps": 12}
   {"type": "hover", "element_id": "control to test"}
   {"type": "hover", "x": 100, "y": 200}
   {"type": "pointer_move", "x": 900, "y": 600}
@@ -1068,6 +1070,10 @@ enum WireAction {
         text: String,
         #[serde(default)]
         element_id: Option<String>,
+        #[serde(default)]
+        replace: bool,
+        #[serde(default)]
+        interval_ms: Option<u64>,
     },
     KeyPress {
         keys: Vec<String>,
@@ -1101,6 +1107,10 @@ enum WireAction {
         to_x: Option<i32>,
         #[serde(default)]
         to_y: Option<i32>,
+        #[serde(default)]
+        duration_ms: Option<u64>,
+        #[serde(default)]
+        steps: Option<u32>,
     },
     /// Sleep, then look at the screen again.
     ///
@@ -1256,12 +1266,25 @@ impl WireAction {
                 target: to_target(element_id, x, y)?,
                 button: MouseButton::Left,
             }),
-            WireAction::Type { text, element_id } => Ok(DesktopAction::Type {
+            WireAction::Type {
                 text,
-                target: element_id
-                    .filter(|id| !id.trim().is_empty())
-                    .map(|id| ClickTarget::ElementId(id.trim().to_string())),
-            }),
+                element_id,
+                replace,
+                interval_ms,
+            } => {
+                let action = DesktopAction::Type {
+                    text,
+                    target: element_id
+                        .filter(|id| !id.trim().is_empty())
+                        .map(|id| ClickTarget::ElementId(id.trim().to_string())),
+                    replace,
+                    interval_ms,
+                };
+                if let Some(problem) = action.option_error() {
+                    return Err(problem);
+                }
+                Ok(action)
+            }
             WireAction::KeyPress { keys } => {
                 if keys.is_empty() {
                     return Err("a key press with no keys".to_string());
@@ -1297,10 +1320,20 @@ impl WireAction {
                 to_element_id,
                 to_x,
                 to_y,
-            } => Ok(DesktopAction::Drag {
-                from: to_target(element_id, x, y)?,
-                to: to_target(to_element_id, to_x, to_y)?,
-            }),
+                duration_ms,
+                steps,
+            } => {
+                let action = DesktopAction::Drag {
+                    from: to_target(element_id, x, y)?,
+                    to: to_target(to_element_id, to_x, to_y)?,
+                    duration_ms,
+                    steps,
+                };
+                if let Some(problem) = action.option_error() {
+                    return Err(problem);
+                }
+                Ok(action)
+            }
             WireAction::Wait { milliseconds } => {
                 if milliseconds == 0 {
                     return Err("a wait of zero milliseconds is not a step".to_string());
@@ -2397,6 +2430,8 @@ mod tests {
             LoopDecision::Action(DesktopAction::Drag {
                 from: ClickTarget::Coordinate(Point::new(10, 20)),
                 to: ClickTarget::Coordinate(Point::new(300, 400)),
+                duration_ms: None,
+                steps: None,
             })
         );
     }
@@ -2413,6 +2448,8 @@ mod tests {
             LoopDecision::Action(DesktopAction::Drag {
                 from: ClickTarget::ElementId("s1:0.1".to_string()),
                 to: ClickTarget::ElementId("s1:0.2".to_string()),
+                duration_ms: None,
+                steps: None,
             })
         );
     }
@@ -3017,6 +3054,37 @@ mod tests {
     }
 
     #[test]
+    fn type_and_drag_options_parse_and_bad_timings_are_refused() {
+        let decision = parse_decision(
+            r#"{"decision": "act", "action": {"type": "type", "text": "hi", "replace": true, "interval_ms": 25}}"#,
+        )
+        .unwrap();
+        match decision {
+            LoopDecision::Action(DesktopAction::Type { replace, interval_ms, .. }) => {
+                assert!(replace);
+                assert_eq!(interval_ms, Some(25));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        let decision = parse_decision(
+            r#"{"decision": "act", "action": {"type": "drag", "x": 1, "y": 2, "to_x": 3, "to_y": 4, "duration_ms": 250, "steps": 8}}"#,
+        )
+        .unwrap();
+        match decision {
+            LoopDecision::Action(DesktopAction::Drag { duration_ms, steps, .. }) => {
+                assert_eq!(duration_ms, Some(250));
+                assert_eq!(steps, Some(8));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        let error = parse_decision(
+            r#"{"decision": "act", "action": {"type": "drag", "x": 1, "y": 2, "to_x": 3, "to_y": 4, "steps": 0}}"#,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("steps"), "{error}");
+    }
+
+    #[test]
     fn a_type_without_a_field_is_allowed() {
         // Typing into whatever holds focus is legitimate — the model may have
         // clicked the field on the previous step.
@@ -3027,7 +3095,9 @@ mod tests {
             decision,
             LoopDecision::Action(DesktopAction::Type {
                 text: "hello".to_string(),
-                target: None
+                target: None,
+                replace: false,
+                interval_ms: None,
             })
         );
     }

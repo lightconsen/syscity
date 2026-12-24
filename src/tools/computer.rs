@@ -324,6 +324,10 @@ Coordinates: x/y are screen points by default. When you read a position off a sc
                 "from_y": { "type": "integer", "description": "Drag start Y" },
                 "to_x": { "type": "integer", "description": "Drag end X" },
                 "to_y": { "type": "integer", "description": "Drag end Y" },
+                "duration_ms": { "type": "integer", "description": "Optional drag duration in milliseconds (bounded to 60s)" },
+                "steps": { "type": "integer", "description": "Optional number of intermediate drag motion steps (1..500)" },
+                "replace": { "type": "boolean", "description": "For type: select the field's existing contents before typing" },
+                "interval_ms": { "type": "integer", "description": "For type: delay between characters in milliseconds (bounded to 5s)" },
                 // ── Window management ───────────────────────────────────
                 "width": { "type": "integer", "description": "Target width (resize_window)" },
                 "height": { "type": "integer", "description": "Target height (resize_window)" },
@@ -596,10 +600,16 @@ fn action_to_desktop_action(action: &str, args: &Value) -> crate::Result<Desktop
                     )
                 })?
                 .to_string();
-            Ok(DesktopAction::Type {
+            let action = DesktopAction::Type {
                 text,
                 target: parse_type_target(args),
-            })
+                replace: args["replace"].as_bool().unwrap_or(false),
+                interval_ms: args["interval_ms"].as_u64(),
+            };
+            if let Some(problem) = action.option_error() {
+                return Err(crate::error::SyscityError::Validation(problem));
+            }
+            Ok(action)
         }
         "key_press" => {
             let keys = parse_string_array(args, "keys");
@@ -692,7 +702,18 @@ fn action_to_desktop_action(action: &str, args: &Value) -> crate::Result<Desktop
             };
             let from = end("from_element_id", "from_x", "from_y", "start")?;
             let to = end("to_element_id", "to_x", "to_y", "end")?;
-            Ok(DesktopAction::Drag { from, to })
+            let action = DesktopAction::Drag {
+                from,
+                to,
+                duration_ms: args["duration_ms"].as_u64(),
+                steps: args["steps"]
+                    .as_u64()
+                    .and_then(|value| u32::try_from(value).ok()),
+            };
+            if let Some(problem) = action.option_error() {
+                return Err(crate::error::SyscityError::Validation(problem));
+            }
+            Ok(action)
         }
         "read_ui_tree" => {
             let app = args["app_name"].as_str().map(|s| s.to_string());
@@ -1729,7 +1750,7 @@ mod tests {
     fn a_type_action_aims_at_the_named_field_not_at_its_own_text() {
         let args = json!({"action": "type", "text": "hello", "element_id": "s00000001:0.2"});
         match action_to_desktop_action("type", &args).unwrap() {
-            DesktopAction::Type { text, target } => {
+            DesktopAction::Type { text, target, .. } => {
                 assert_eq!(text, "hello");
                 assert_eq!(target, Some(ClickTarget::ElementId("s00000001:0.2".to_string())));
             }
@@ -1753,6 +1774,37 @@ mod tests {
         }
     }
 
+    #[test]
+    fn type_and_drag_options_are_parsed_and_bounded() {
+        let args = json!({
+            "action": "type", "text": "hello", "replace": true, "interval_ms": 30
+        });
+        match action_to_desktop_action("type", &args).unwrap() {
+            DesktopAction::Type { replace, interval_ms, .. } => {
+                assert!(replace);
+                assert_eq!(interval_ms, Some(30));
+            }
+            other => panic!("expected Type, got {other:?}"),
+        }
+        let args = json!({
+            "action": "drag", "from_x": 1, "from_y": 2, "to_x": 3, "to_y": 4,
+            "duration_ms": 400, "steps": 9
+        });
+        match action_to_desktop_action("drag", &args).unwrap() {
+            DesktopAction::Drag { duration_ms, steps, .. } => {
+                assert_eq!(duration_ms, Some(400));
+                assert_eq!(steps, Some(9));
+            }
+            other => panic!("expected Drag, got {other:?}"),
+        }
+        let bad = json!({"action": "type", "text": "x", "interval_ms": 100_000});
+        assert!(action_to_desktop_action("type", &bad).is_err());
+        let bad = json!({
+            "action": "drag", "from_x": 1, "from_y": 2, "to_x": 3, "to_y": 4, "steps": 0
+        });
+        assert!(action_to_desktop_action("drag", &bad).is_err());
+    }
+
     /// A drag names its ends like every other action: an element id when the
     /// caller has one, a point only when it does not.
     #[test]
@@ -1763,7 +1815,7 @@ mod tests {
             "to_element_id": "s00000001:0.2",
         });
         match action_to_desktop_action("drag", &args).unwrap() {
-            DesktopAction::Drag { from, to } => {
+            DesktopAction::Drag { from, to, .. } => {
                 assert_eq!(from, ClickTarget::ElementId("s00000001:0.1".to_string()));
                 assert_eq!(to, ClickTarget::ElementId("s00000001:0.2".to_string()));
             }
@@ -1774,7 +1826,7 @@ mod tests {
         // "drag this into empty canvas" request.
         let args = json!({"action": "drag", "from_element_id": "s1", "to_x": 30, "to_y": 40});
         match action_to_desktop_action("drag", &args).unwrap() {
-            DesktopAction::Drag { from, to } => {
+            DesktopAction::Drag { from, to, .. } => {
                 assert_eq!(from, ClickTarget::ElementId("s1".to_string()));
                 assert_eq!(to, ClickTarget::Coordinate(Point::new(30, 40)));
             }
@@ -1784,7 +1836,7 @@ mod tests {
         // No ids: both ends are points.
         let args = json!({"action": "drag", "from_x": 1, "from_y": 2, "to_x": 3, "to_y": 4});
         match action_to_desktop_action("drag", &args).unwrap() {
-            DesktopAction::Drag { from, to } => {
+            DesktopAction::Drag { from, to, .. } => {
                 assert_eq!(from, ClickTarget::Coordinate(Point::new(1, 2)));
                 assert_eq!(to, ClickTarget::Coordinate(Point::new(3, 4)));
             }

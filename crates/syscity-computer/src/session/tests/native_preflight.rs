@@ -313,6 +313,8 @@ fn blind_type(text: &str) -> DesktopAction {
     DesktopAction::Type {
         text: text.to_string(),
         target: None,
+        replace: false,
+        interval_ms: None,
     }
 }
 
@@ -401,6 +403,8 @@ async fn preflight_request_resolves_semantic_geometry_and_requirements() {
     let typed = DesktopAction::Type {
         text: "fill".to_string(),
         target: Some(ClickTarget::ElementId("e1".to_string())),
+        replace: false,
+        interval_ms: None,
     };
     let request = session
         .preflight_request_for(&typed, Rung::Keyboard, None, false)

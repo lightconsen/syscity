@@ -548,15 +548,29 @@ impl ComputerAdapter for MacosComputerAdapter {
                 }
                 Ok(ActionResult::success(run.output))
             }
-            DesktopAction::Drag { from, to } => {
+            DesktopAction::Drag { from, to, duration_ms, steps } => {
                 let (from_x, from_y) = self.resolve_click_point(from).await?;
                 let (to_x, to_y) = self.resolve_click_point(to).await?;
                 if config::native_input_enabled() {
                     let output = native_input_operation("drag", move || {
-                        quartz_input::drag(from_x, from_y, to_x, to_y)
+                        quartz_input::drag_with_options(
+                            from_x,
+                            from_y,
+                            to_x,
+                            to_y,
+                            duration_ms,
+                            steps,
+                        )
                     })
                     .await?;
                     return Ok(ActionResult::success(output));
+                }
+                if duration_ms.is_some() || steps.is_some() {
+                    return Err(ComputerError::UnsupportedPlatform(
+                        "drag duration_ms/steps require native macOS input (enable it or clear \
+                         SYSCITY_MACOS_NATIVE_INPUT=0)"
+                            .to_string(),
+                    ));
                 }
                 // A drag is three Core Graphics events with the button held
                 // between the first and the last; see [`drag_script`]. It is
@@ -643,12 +657,21 @@ end tell"#,
                 }
                 Ok(ActionResult::success(format!("closed the window matching {:?}", title_pattern)))
             }
-            DesktopAction::Type { text, .. } => {
+            DesktopAction::Type { text, replace, interval_ms, .. } => {
                 if config::native_input_enabled() {
                     let text_owned = text.clone();
-                    native_input_operation("type", move || quartz_input::type_text(&text_owned))
-                        .await?;
+                    native_input_operation("type", move || {
+                        quartz_input::type_text_with_options(&text_owned, replace, interval_ms)
+                    })
+                    .await?;
                     return Ok(ActionResult::success("the text was typed"));
+                }
+                if replace || interval_ms.is_some() {
+                    return Err(ComputerError::UnsupportedPlatform(
+                        "type replace/interval_ms require native macOS input (enable it or clear \
+                         SYSCITY_MACOS_NATIVE_INPUT=0)"
+                            .to_string(),
+                    ));
                 }
                 let args = serde_json::json!({ "action": "type", "text": text });
                 let result = self

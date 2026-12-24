@@ -495,6 +495,8 @@ async fn live_windows_fixture_actions_uia_and_worker_restart() {
         .execute(DesktopAction::Type {
             text: "XYZ".to_string(),
             target: None,
+            replace: false,
+            interval_ms: None,
         })
         .await
         .expect("native SendInput type");
@@ -508,6 +510,8 @@ async fn live_windows_fixture_actions_uia_and_worker_restart() {
         .execute(DesktopAction::Drag {
             from: ClickTarget::Coordinate(drag_center),
             to: ClickTarget::Coordinate(Point::new(drag_center.x + 60, drag_center.y + 5)),
+            duration_ms: None,
+            steps: None,
         })
         .await
         .expect("native SendInput drag");

@@ -1819,6 +1819,8 @@ mod tests {
             action: DesktopAction::Type {
                 text: "tail".to_string(),
                 target: None,
+                replace: false,
+                interval_ms: None,
             },
             verification: StepVerification::Unverifiable,
             result: "not_run: batch stopped at action 1 (refused)".to_string(),
