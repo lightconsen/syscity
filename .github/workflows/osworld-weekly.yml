@@ -65,7 +65,10 @@ jobs:
           test -f "$OSWORLD_ROOT/lib_run_single.py"
 
       - name: Build syscity release binary
-        run: cargo build --release --locked
+        # Same lean feature set as the nightly eval runner: enough for the
+        # benchmark agent and providers without the slow local-embeddings or
+        # multi-channel builds.
+        run: cargo build --release --locked --no-default-features --features plugins,sqlite-vec
 
       - name: Run OSWorld
         env:
