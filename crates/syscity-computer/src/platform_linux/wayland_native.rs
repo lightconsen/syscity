@@ -568,6 +568,7 @@ impl VirtualPointer {
 
     /// Drag with optional duration and intermediate steps; the button is
     /// released on every path after a successful press.
+    #[allow(clippy::too_many_arguments)]
     pub fn drag_with_options(
         &self,
         from_x: i32,

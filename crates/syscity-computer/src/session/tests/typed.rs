@@ -520,6 +520,8 @@ async fn a_typed_step_falls_back_to_pixels_however_read_back_is_configured() {
             &DesktopAction::Type {
                 text: "hello".to_string(),
                 target: None,
+                replace: false,
+                interval_ms: None,
             },
             &ActionResult::success("typed"),
             Some(&before),

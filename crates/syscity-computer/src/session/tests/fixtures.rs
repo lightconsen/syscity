@@ -272,6 +272,8 @@ pub(super) fn type_step() -> DesktopAction {
     DesktopAction::Type {
         text: String::new(),
         target: None,
+        replace: false,
+        interval_ms: None,
     }
 }
 
