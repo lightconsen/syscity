@@ -1223,6 +1223,25 @@ pub fn resolve_and_validate(
 }
 
 /// Perform a native AX action at a snapshot path, with optional look check.
+/// Call a named AX action only when the element's advertised action list
+/// either includes it or was unavailable. A present list that omits the
+/// action is a refusal before any native call starts.
+fn perform_declared_action(
+    source: &mut dyn AxSource,
+    element: u64,
+    action_name: &str,
+) -> Result<(), AxError> {
+    if let Some(actions) = source.actions(element)? {
+        if !actions
+            .iter()
+            .any(|declared| declared.eq_ignore_ascii_case(action_name))
+        {
+            return Err(AxError::Api(AX_ERROR_ACTION_UNSUPPORTED));
+        }
+    }
+    source.perform_action(element, action_name)
+}
+
 pub fn perform_action_from_source(
     source: &mut dyn AxSource,
     app_name: Option<&str>,
@@ -1234,19 +1253,19 @@ pub fn perform_action_from_source(
     let (app, element, _) = resolve_and_validate(source, app_name, app_pid, path, expected)?;
     let message = match action {
         AxAction::Press | AxAction::Invoke | AxAction::Toggle => {
-            source.perform_action(element, "AXPress")?;
+            perform_declared_action(source, element, "AXPress")?;
             "pressed the accessibility element".to_string()
         }
         AxAction::Increment => {
-            source.perform_action(element, "AXIncrement")?;
+            perform_declared_action(source, element, "AXIncrement")?;
             "incremented the accessibility element".to_string()
         }
         AxAction::Decrement => {
-            source.perform_action(element, "AXDecrement")?;
+            perform_declared_action(source, element, "AXDecrement")?;
             "decremented the accessibility element".to_string()
         }
         AxAction::ShowMenu => {
-            source.perform_action(element, "AXShowMenu")?;
+            perform_declared_action(source, element, "AXShowMenu")?;
             "opened the accessibility element's menu".to_string()
         }
         AxAction::SetValue { value } => {
@@ -1296,7 +1315,7 @@ pub fn perform_action_from_source(
                 crate::types::ScrollDirection::Left => "AXScrollLeftByPage",
                 crate::types::ScrollDirection::Right => "AXScrollRightByPage",
             };
-            source.perform_action(element, action_name)?;
+            perform_declared_action(source, element, action_name)?;
             format!("scrolled the accessibility element {direction:?}")
         }
     };
@@ -1917,6 +1936,15 @@ mod tests {
     #[test]
     fn native_extended_semantic_actions_map_or_refuse() {
         let mut fake = sample_app();
+        fake.node(12, "AXButton", Some("Save")).actions = Some(vec![
+            "AXIncrement".to_string(),
+            "AXDecrement".to_string(),
+            "AXShowMenu".to_string(),
+            "AXScrollUpByPage".to_string(),
+            "AXScrollDownByPage".to_string(),
+            "AXScrollLeftByPage".to_string(),
+            "AXScrollRightByPage".to_string(),
+        ]);
         let path = [0usize, 0, 0];
         for (action, expected) in [
             (AxAction::Increment, "AXIncrement"),
@@ -2071,6 +2099,33 @@ mod tests {
         .unwrap_err();
         assert_eq!(err, AxError::Api(AX_ERROR_ACTION_UNSUPPORTED));
         assert!(fake.set_values.is_empty());
+    }
+
+    #[test]
+    fn native_action_not_in_advertised_ax_actions_is_refused_before_dispatch() {
+        let mut fake = sample_app();
+        let path = [0usize, 0, 0];
+        let err =
+            perform_action_from_source(&mut fake, None, None, &path, None, &AxAction::Increment)
+                .unwrap_err();
+        assert_eq!(err, AxError::Api(AX_ERROR_ACTION_UNSUPPORTED));
+        assert!(fake.performed.is_empty());
+
+        fake.node(12, "AXButton", Some("Save")).actions =
+            Some(vec!["AXScrollUpByPage".to_string()]);
+        let err = perform_action_from_source(
+            &mut fake,
+            None,
+            None,
+            &path,
+            None,
+            &AxAction::Scroll {
+                direction: crate::types::ScrollDirection::Down,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err, AxError::Api(AX_ERROR_ACTION_UNSUPPORTED));
+        assert!(fake.performed.is_empty());
     }
 
     #[test]
