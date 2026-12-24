@@ -1,0 +1,101 @@
+name: OSWorld Weekly
+
+# Continuous OSWorld evidence on a self-hosted runner that owns the VM
+# infrastructure. Disabled unless OSWORLD_RUNNER_ENABLED=true is set in the
+# repository variables, so repositories without such a runner do not queue a
+# job that can never start. This is not a PR gate.
+
+on:
+  schedule:
+    - cron: '17 3 * * 1' # Mondays, off the :00/:30 rush
+  workflow_dispatch:
+    inputs:
+      split:
+        description: 'OSWorld split'
+        type: choice
+        default: test_small
+        options:
+          - test_small
+          - test_all
+      mode:
+        description: 'syscity agent mode'
+        type: choice
+        default: step
+        options:
+          - step
+          - replay
+      baseline:
+        description: 'Path on the runner to a previous syscity.json (optional)'
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: osworld-weekly
+  cancel-in-progress: false
+
+jobs:
+  osworld:
+    name: OSWorld (${{ inputs.split || 'test_small' }})
+    if: vars.OSWORLD_RUNNER_ENABLED == 'true'
+    runs-on: [self-hosted, linux, x64, osworld]
+    timeout-minutes: 360
+    env:
+      OSWORLD_ROOT: ${{ vars.OSWORLD_ROOT }}
+      OSWORLD_PROVIDER_NAME: ${{ vars.OSWORLD_PROVIDER_NAME || 'vmware' }}
+      OSWORLD_PATH_TO_VM: ${{ vars.OSWORLD_PATH_TO_VM }}
+      OSWORLD_RESULT_DIR: ${{ vars.OSWORLD_RESULT_DIR }}
+      OSWORLD_PROVIDER: ${{ vars.OSWORLD_PROVIDER }}
+      OSWORLD_MODEL: ${{ vars.OSWORLD_MODEL }}
+      OSWORLD_BASE_URL: ${{ vars.OSWORLD_BASE_URL }}
+      # build_provider accepts OPENAI_API_KEY as its fallback credential for
+      # every provider preset, so one secret works across model providers.
+      OPENAI_API_KEY: ${{ secrets.OSWORLD_API_KEY }}
+      # Never accept a masked/empty baseline path as a real file.
+      BASELINE_PATH: ${{ inputs.baseline }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Validate runner configuration
+        run: |
+          set -euo pipefail
+          [ -n "$OSWORLD_ROOT" ] || { echo "OSWORLD_ROOT is unset" >&2; exit 1; }
+          [ -n "$OSWORLD_RESULT_DIR" ] || { echo "OSWORLD_RESULT_DIR is unset" >&2; exit 1; }
+          test -f "$OSWORLD_ROOT/lib_run_single.py"
+
+      - name: Build syscity release binary
+        # Same lean feature set as the nightly eval runner: enough for the
+        # benchmark agent and providers without the slow local-embeddings or
+        # multi-channel builds.
+        run: cargo build --release --locked --no-default-features --features plugins,sqlite-vec
+
+      - name: Run OSWorld
+        env:
+          SPLIT: ${{ inputs.split || 'test_small' }}
+          MODE: ${{ inputs.mode || 'step' }}
+        run: |
+          set -euo pipefail
+          args=(
+            --osworld-root "$OSWORLD_ROOT"
+            --mode "$MODE"
+            --split "$SPLIT"
+            --provider-name "$OSWORLD_PROVIDER_NAME"
+            --syscity "$PWD/target/release/syscity"
+            --result-dir "$OSWORLD_RESULT_DIR"
+          )
+          [ -n "$OSWORLD_PATH_TO_VM" ] && args+=(--path-to-vm "$OSWORLD_PATH_TO_VM")
+          [ -n "$OSWORLD_PROVIDER" ] && args+=(--provider "$OSWORLD_PROVIDER")
+          [ -n "$OSWORLD_MODEL" ] && args+=(--model "$OSWORLD_MODEL")
+          [ -n "$OSWORLD_BASE_URL" ] && args+=(--base-url "$OSWORLD_BASE_URL")
+          [ -n "$BASELINE_PATH" ] && args+=(--baseline "$BASELINE_PATH")
+          python3 bench/osworld/run.py "${args[@]}"
+
+      - name: Upload OSWorld report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: osworld-${{ inputs.split || 'test_small' }}-${{ github.run_number }}
+          path: |
+            ${{ vars.OSWORLD_RESULT_DIR }}/summary/syscity.json
+          if-no-files-found: warn

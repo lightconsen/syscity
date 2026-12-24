@@ -55,6 +55,29 @@ python /path/to/syscity/bench/osworld/run.py \
 split. Keep the selected ids and run directory with the report when comparing
 runs.
 
+## Baseline and trend
+
+Pass a previous `summary/syscity.json` with `--baseline` to compare the new run
+against it. The report gains a `task_results` list and a `comparison` object:
+
+```bash
+python /path/to/syscity/bench/osworld/run.py ... \
+  --baseline ./results/syscity-previous/summary/syscity.json
+```
+
+`comparison` carries the success-rate and pass-count deltas, plus `regressed`
+(`baseline passed`, now not passed — an infrastructure error counts as not
+passed), `fixed`, and tasks that exist only in one side. Reports written before
+`task_results` existed still compare at the aggregate level.
+
+The weekly self-hosted workflow (`.github/workflows/osworld-weekly.yml`) is
+gated by the repository variable `OSWORLD_RUNNER_ENABLED=true`, so it does not
+queue on repositories without an OSWorld runner. It expects a self-hosted
+runner labeled `osworld`, `OSWORLD_ROOT` pointing at an OSWorld checkout, VM
+provider/image settings, and the model credentials in repository variables and
+secrets. Each run keeps `summary/syscity.json` as an artifact; point the next
+run at the previous artifact when you want a trend delta.
+
 ## Full run
 
 Use the same command without `--ids` and with the intended split, for example

@@ -238,6 +238,70 @@ class ReplayTest(unittest.TestCase):
         self.assertEqual(report["source_commit"], "abc123")
         self.assertNotIn("never-in-report", json.dumps(report))
 
+    def test_report_compares_against_a_baseline_with_task_level_regressions(self):
+        args = SimpleNamespace(
+            split="test_small",
+            meta=None,
+            domain="all",
+            syscity="/opt/syscity",
+            mode="step",
+            provider="deepseek",
+            model="deepseek-v4-flash",
+            max_steps=60,
+            provider_name="docker",
+        )
+        baseline = {
+            "schema": 1,
+            "scored": 4,
+            "passed": 3,
+            "success_rate": 0.75,
+            "source_commit": "old",
+            "started_at": "2026-01-01T00:00:00Z",
+            "task_results": [
+                {"task": "demo/a", "passed": True},
+                {"task": "demo/b", "passed": True},
+                {"task": "demo/c", "passed": False},
+                {"task": "demo/gone", "passed": True},
+            ],
+        }
+        started = datetime(2026, 1, 8, 3, 4, 5, tzinfo=timezone.utc)
+        report = osworld_run.build_report(
+            args,
+            ["p/a/result.txt", "p/b/result.txt", "p/c/result.txt", "p/new/result.txt"],
+            [1.0, 0.0, 1.0, 0.0],
+            [],
+            5,
+            started,
+            started + timedelta(seconds=10),
+            "new",
+            task_results=[
+                {"task": "demo/a", "passed": True},
+                {"task": "demo/b", "passed": False},
+                {"task": "demo/c", "passed": True},
+                {"task": "demo/new", "passed": False},
+            ],
+            baseline=baseline,
+        )
+        comparison = report["comparison"]
+        self.assertEqual(comparison["baseline_success_rate"], 0.75)
+        self.assertEqual(comparison["success_rate_delta"], -0.25)
+        self.assertEqual(comparison["scored_delta"], 0)
+        self.assertEqual(comparison["passed_delta"], -1)
+        self.assertEqual(comparison["tasks_compared"], 3)
+        self.assertEqual(comparison["regressed"], ["demo/b"])
+        self.assertEqual(comparison["fixed"], ["demo/c"])
+        self.assertEqual(comparison["baseline_only"], ["demo/gone"])
+        self.assertEqual(comparison["current_only"], ["demo/new"])
+        self.assertEqual(comparison["baseline_commit"], "old")
+
+    def test_load_baseline_rejects_a_file_that_is_not_a_summary(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "not-a-summary.json")
+            with open(path, "w", encoding="utf-8") as handle:
+                json.dump({"hello": "world"}, handle)
+            with self.assertRaises(SystemExit):
+                osworld_run.load_baseline(path)
+
 
 CLICK = "import pyautogui\npyautogui.click(1, 2, button='left')\n"
 TYPE = "import pyautogui\npyautogui.write('hi')\n"
@@ -552,6 +616,12 @@ class DesktopEnv:
             self.assertEqual(report["vm_provider"], "docker")
             self.assertEqual(report["source_commit"], "abc123")
             self.assertEqual(len(report["result_paths"]), 2)
+            outcomes = {item["task"]: item for item in report["task_results"]}
+            self.assertTrue(outcomes["demo/pass1"]["passed"])
+            self.assertFalse(outcomes["demo/fail1"]["passed"])
+            self.assertFalse(outcomes["demo/infra1"]["passed"])
+            self.assertTrue(outcomes["demo/infra1"]["infra_error"])
+            self.assertFalse(outcomes["demo/boom1"]["passed"])
 
             with open(run_log, "r", encoding="utf-8") as handle:
                 events = [json.loads(line) for line in handle if line.strip()]
