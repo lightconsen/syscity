@@ -405,6 +405,11 @@ jobs:
           # interactive desktop/per-monitor DPI is unavailable.
           cargo test -p syscity-computer --all-features live_windows_desktop_qualification_probe -- --nocapture
 
+      - name: Run Windows read-only visual qualification probe
+        shell: pwsh
+        run: |
+          cargo run --quiet -p syscity-computer --all-features --bin syscity-windows-qualify
+
       - name: Run Windows fixture qualification
         shell: pwsh
         run: |
