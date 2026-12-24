@@ -424,6 +424,8 @@ async fn live_wayland_native_wlroots_capture_and_pointer() {
         .execute(DesktopAction::Drag {
             from: ClickTarget::Coordinate(center),
             to: ClickTarget::Coordinate(Point::new(center.x + 40, center.y + 10)),
+            duration_ms: None,
+            steps: None,
         })
         .await
         .expect("native Wayland drag GTK fixture");
@@ -1167,6 +1169,8 @@ async fn live_gtk_fixture_actions_atspi_and_occlusion() {
         .execute(DesktopAction::Type {
             text: "xyz".to_string(),
             target: None,
+            replace: false,
+            interval_ms: None,
         })
         .await
         .expect("XTest type");
@@ -1181,6 +1185,8 @@ async fn live_gtk_fixture_actions_atspi_and_occlusion() {
         .execute(DesktopAction::Drag {
             from: ClickTarget::Coordinate(drag_center),
             to: ClickTarget::Coordinate(Point::new(drag_center.x + 60, drag_center.y + 5)),
+            duration_ms: None,
+            steps: None,
         })
         .await
         .expect("XTest drag");

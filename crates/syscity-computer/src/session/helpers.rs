@@ -666,7 +666,7 @@ pub(super) fn click_targets(action: &DesktopAction) -> Vec<&ClickTarget> {
         | DesktopAction::Scroll { target, .. }
         | DesktopAction::Semantic { target, .. } => vec![target],
         DesktopAction::Type { target: Some(target), .. } => vec![target],
-        DesktopAction::Drag { from, to } => vec![from, to],
+        DesktopAction::Drag { from, to, .. } => vec![from, to],
         _ => Vec::new(),
     }
 }

@@ -563,14 +563,43 @@ impl VirtualPointer {
         to_y: i32,
         button: u32,
     ) -> Result<(), String> {
+        self.drag_with_options(from_x, from_y, to_x, to_y, button, None, None)
+    }
+
+    /// Drag with optional duration and intermediate steps; the button is
+    /// released on every path after a successful press.
+    pub fn drag_with_options(
+        &self,
+        from_x: i32,
+        from_y: i32,
+        to_x: i32,
+        to_y: i32,
+        button: u32,
+        duration_ms: Option<u64>,
+        steps: Option<u32>,
+    ) -> Result<(), String> {
         self.motion_absolute(from_x, from_y)?;
         self.button(button, true)?;
-        for step in 1..=8 {
-            let x = from_x + (to_x - from_x) * step / 8;
-            let y = from_y + (to_y - from_y) * step / 8;
-            self.motion_absolute(x, y)?;
+        let steps = steps.unwrap_or(8).clamp(1, crate::types::MAX_DRAG_STEPS);
+        let delay = duration_ms
+            .map(|ms| {
+                Duration::from_millis(ms.min(crate::types::MAX_DRAG_DURATION_MS) / u64::from(steps))
+            })
+            .unwrap_or_default();
+        let mut motion = Ok(());
+        for step in 1..=steps {
+            let x = from_x + (to_x - from_x) * step as i32 / steps as i32;
+            let y = from_y + (to_y - from_y) * step as i32 / steps as i32;
+            if let Err(error) = self.motion_absolute(x, y) {
+                motion = Err(error);
+                break;
+            }
+            if !delay.is_zero() {
+                std::thread::sleep(delay);
+            }
         }
-        self.button(button, false)
+        let release = self.button(button, false);
+        motion.and(release)
     }
 }
 

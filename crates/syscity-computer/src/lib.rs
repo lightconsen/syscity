@@ -470,6 +470,8 @@ pub trait ComputerAdapter: Send + Sync {
         self.execute(DesktopAction::Type {
             text: text.to_string(),
             target: None,
+            replace: false,
+            interval_ms: None,
         })
         .await
     }

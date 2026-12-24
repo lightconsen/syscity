@@ -192,8 +192,13 @@ impl ComputerAdapter for LadderAdapter {
                 self.record(format!("click:{target:?}")).await;
                 Ok(ActionResult::success("clicked"))
             }
-            DesktopAction::Type { text, .. } => {
-                self.record(format!("type:{text}")).await;
+            DesktopAction::Type { text, replace, interval_ms, .. } => {
+                let entry = if !replace && interval_ms.is_none() {
+                    format!("type:{text}")
+                } else {
+                    format!("type:{text}:replace={replace}:interval={interval_ms:?}")
+                };
+                self.record(entry).await;
                 Ok(ActionResult::success("typed"))
             }
             DesktopAction::KeyPress { keys } => {

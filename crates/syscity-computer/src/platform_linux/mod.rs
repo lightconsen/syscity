@@ -64,6 +64,8 @@ enum NativeInputOp {
     Drag {
         from: Point,
         to: Point,
+        duration_ms: Option<u64>,
+        steps: Option<u32>,
     },
     Scroll {
         x: i32,
@@ -73,6 +75,8 @@ enum NativeInputOp {
     },
     Type {
         text: String,
+        replace: bool,
+        interval_ms: Option<u64>,
     },
     Key {
         keys: Vec<String>,
@@ -108,9 +112,13 @@ fn run_native_input(
     match op {
         NativeInputOp::Move { x, y } => input.move_pointer(x, y),
         NativeInputOp::Click { x, y, button, count } => input.click(x, y, button, count),
-        NativeInputOp::Drag { from, to } => input.drag(from, to),
+        NativeInputOp::Drag { from, to, duration_ms, steps } => {
+            input.drag_with_options(from, to, duration_ms, steps)
+        }
         NativeInputOp::Scroll { x, y, direction, amount } => input.scroll(x, y, direction, amount),
-        NativeInputOp::Type { text } => input.type_text(&text),
+        NativeInputOp::Type { text, replace, interval_ms } => {
+            input.type_text_with_options(&text, replace, interval_ms)
+        }
         NativeInputOp::Key { keys } => input.key_press(&keys),
     }
 }
@@ -741,7 +749,7 @@ impl X11ComputerAdapter {
                     amount: *amount,
                 }
             }
-            DesktopAction::Drag { from, to } => {
+            DesktopAction::Drag { from, to, duration_ms, steps } => {
                 let (from_x, from_y) = match self.resolve_click_point(from.clone()).await {
                     Ok(point) => point,
                     Err(e) => return Some(Err(e)),
@@ -753,6 +761,8 @@ impl X11ComputerAdapter {
                 NativeInputOp::Drag {
                     from: self.native.desktop_to_raw(Point::new(from_x, from_y)),
                     to: self.native.desktop_to_raw(Point::new(to_x, to_y)),
+                    duration_ms: *duration_ms,
+                    steps: *steps,
                 }
             }
             DesktopAction::Hover { target } => {
@@ -767,7 +777,11 @@ impl X11ComputerAdapter {
                 let raw = self.native.desktop_to_raw(*to);
                 NativeInputOp::Move { x: raw.x, y: raw.y }
             }
-            DesktopAction::Type { text, .. } => NativeInputOp::Type { text: text.clone() },
+            DesktopAction::Type { text, replace, interval_ms, .. } => NativeInputOp::Type {
+                text: text.clone(),
+                replace: *replace,
+                interval_ms: *interval_ms,
+            },
             DesktopAction::KeyPress { keys } => NativeInputOp::Key { keys: keys.clone() },
             _ => return None,
         };
@@ -869,7 +883,7 @@ impl X11ComputerAdapter {
                         format!("Clicked at {}, {}", x, y)
                     }
                     (NativeInputOp::Drag { .. }, _) => match &op {
-                        NativeInputOp::Drag { from, to } => {
+                        NativeInputOp::Drag { from, to, .. } => {
                             format!("Dragged from {},{} to {},{}", from.x, from.y, to.x, to.y)
                         }
                         _ => "Dragged".to_string(),
@@ -880,7 +894,7 @@ impl X11ComputerAdapter {
                         } => format!("Scrolled {:?} {} times at {}, {}", direction, amount, x, y),
                         _ => "Scrolled".to_string(),
                     },
-                    (NativeInputOp::Type { text }, _) => format!("Typed: {}", text),
+                    (NativeInputOp::Type { text, .. }, _) => format!("Typed: {}", text),
                     (NativeInputOp::Key { keys }, _) => {
                         let key_str = keys
                             .iter()
@@ -1346,11 +1360,17 @@ impl ComputerAdapter for X11ComputerAdapter {
                 )
                 .await
             }
-            DesktopAction::Drag { from, to } => {
+            DesktopAction::Drag {
+                from,
+                to,
+                duration_ms,
+                steps,
+            } => {
                 let (from_x, from_y) = self.resolve_click_point(from).await?;
                 let (to_x, to_y) = self.resolve_click_point(to).await?;
                 let args = serde_json::json!({
                     "action": "drag", "from_x": from_x, "from_y": from_y, "to_x": to_x, "to_y": to_y,
+                    "duration_ms": duration_ms, "steps": steps,
                 });
                 let result = self
                     .backend
@@ -1408,8 +1428,15 @@ impl ComputerAdapter for X11ComputerAdapter {
                 )
                 .await
             }
-            DesktopAction::Type { text, .. } => {
-                let args = serde_json::json!({ "action": "type", "text": text });
+            DesktopAction::Type {
+                text,
+                replace,
+                interval_ms,
+                ..
+            } => {
+                let args = serde_json::json!({
+                    "action": "type", "text": text, "replace": replace, "interval_ms": interval_ms,
+                });
                 crate::platform_common::run_action_tool(
                     self.backend.as_ref(),
                     PlatformTool::X11DesktopControl,
@@ -2021,25 +2048,28 @@ impl WaylandComputerAdapter {
         }
     }
 
-    async fn native_pointer_drag(
+    #[allow(clippy::too_many_arguments)]
+    async fn native_pointer_drag_with_options(
         &self,
         from_x: i32,
         from_y: i32,
         to_x: i32,
         to_y: i32,
         button: u32,
+        duration_ms: Option<u64>,
+        steps: Option<u32>,
     ) -> Result<ActionResult> {
         #[cfg(target_os = "linux")]
         {
             self.native_pointer_call(move |pointer| {
-                pointer.drag(from_x, from_y, to_x, to_y, button)
+                pointer.drag_with_options(from_x, from_y, to_x, to_y, button, duration_ms, steps)
             })
             .await?;
             Ok(ActionResult::success("native Wayland drag delivered"))
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = (from_x, from_y, to_x, to_y, button);
+            let _ = (from_x, from_y, to_x, to_y, button, duration_ms, steps);
             Err(ComputerError::UnsupportedPlatform(
                 "native wlr virtual pointer is only available on Linux".to_string(),
             ))
@@ -2303,16 +2333,30 @@ impl ComputerAdapter for WaylandComputerAdapter {
                 )
                 .await
             }
-            DesktopAction::Drag { from, to } => {
+            DesktopAction::Drag {
+                from,
+                to,
+                duration_ms,
+                steps,
+            } => {
                 let (from_x, from_y) = self.resolve_click_point(from).await?;
                 let (to_x, to_y) = self.resolve_click_point(to).await?;
                 if Self::native_pointer_backend() {
                     return self
-                        .native_pointer_drag(from_x, from_y, to_x, to_y, WAYLAND_BTN_LEFT)
+                        .native_pointer_drag_with_options(
+                            from_x,
+                            from_y,
+                            to_x,
+                            to_y,
+                            WAYLAND_BTN_LEFT,
+                            duration_ms,
+                            steps,
+                        )
                         .await;
                 }
                 let args = serde_json::json!({
                     "action": "drag", "from_x": from_x, "from_y": from_y, "to_x": to_x, "to_y": to_y,
+                    "duration_ms": duration_ms, "steps": steps,
                 });
                 crate::platform_common::run_action_tool(
                     self.backend.as_ref(),
@@ -2339,8 +2383,15 @@ impl ComputerAdapter for WaylandComputerAdapter {
                 )
                 .await
             }
-            DesktopAction::Type { text, .. } => {
-                let args = serde_json::json!({ "action": "type", "text": text });
+            DesktopAction::Type {
+                text,
+                replace,
+                interval_ms,
+                ..
+            } => {
+                let args = serde_json::json!({
+                    "action": "type", "text": text, "replace": replace, "interval_ms": interval_ms,
+                });
                 crate::platform_common::run_action_tool(
                     self.backend.as_ref(),
                     PlatformTool::WaylandDesktopControl,
@@ -2736,6 +2787,8 @@ mod tests {
             DesktopAction::Drag {
                 from: ClickTarget::Coordinate(Point::new(1, 2)),
                 to: ClickTarget::Coordinate(Point::new(3, 4)),
+                duration_ms: None,
+                steps: None,
             },
             DesktopAction::Hover {
                 target: ClickTarget::Coordinate(Point::new(1, 2)),
@@ -2744,6 +2797,8 @@ mod tests {
             DesktopAction::Type {
                 text: "hello".to_string(),
                 target: None,
+                replace: false,
+                interval_ms: None,
             },
             DesktopAction::KeyPress {
                 keys: vec!["Return".to_string()],

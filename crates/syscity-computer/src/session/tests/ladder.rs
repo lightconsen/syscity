@@ -56,6 +56,8 @@ async fn typing_pushes_the_value_through_accessibility_when_it_can() {
         .execute(DesktopAction::Type {
             text: "42".to_string(),
             target: Some(ClickTarget::ElementId("e1".to_string())),
+            replace: false,
+            interval_ms: None,
         })
         .await
         .expect("typed");
@@ -75,6 +77,8 @@ async fn typing_falls_back_to_focusing_the_field_then_typing() {
         .execute(DesktopAction::Type {
             text: "42".to_string(),
             target: Some(ClickTarget::ElementId("e1".to_string())),
+            replace: false,
+            interval_ms: None,
         })
         .await
         .expect("typed");
@@ -95,6 +99,8 @@ async fn typing_without_a_target_types_into_the_current_focus() {
         .execute(DesktopAction::Type {
             text: "42".to_string(),
             target: None,
+            replace: false,
+            interval_ms: None,
         })
         .await
         .expect("typed");
@@ -103,6 +109,55 @@ async fn typing_without_a_target_types_into_the_current_focus() {
         vec!["type:42".to_string()],
         "no target means no click and no set_value"
     );
+}
+
+#[tokio::test]
+async fn typing_options_reach_the_adapter_on_blind_and_pixel_rungs() {
+    let adapter = Arc::new(LadderAdapter::new("text field", false));
+    let session = ladder_session(&adapter);
+    session
+        .execute(DesktopAction::Type {
+            text: "hi".to_string(),
+            target: None,
+            replace: true,
+            interval_ms: Some(25),
+        })
+        .await
+        .expect("blind type with options");
+    assert_eq!(
+        adapter.recorded().await,
+        vec!["type:hi:replace=true:interval=Some(25)".to_string()]
+    );
+
+    session
+        .execute(DesktopAction::Type {
+            text: "pow".to_string(),
+            target: Some(ClickTarget::ElementId("e1".to_string())),
+            replace: true,
+            interval_ms: Some(10),
+        })
+        .await
+        .expect("field type with options");
+    let log = adapter.recorded().await;
+    assert!(log.iter().any(|entry| entry.starts_with("click:")), "{log:?}");
+    assert_eq!(log.last().map(String::as_str), Some("type:pow:replace=true:interval=Some(10)"));
+}
+
+#[tokio::test]
+async fn invalid_timing_options_are_refused_before_dispatch() {
+    let adapter = Arc::new(LadderAdapter::new("text field", true));
+    let session = ladder_session(&adapter);
+    let error = session
+        .execute(DesktopAction::Type {
+            text: "x".to_string(),
+            target: None,
+            replace: false,
+            interval_ms: Some(crate::types::MAX_TYPE_INTERVAL_MS + 1),
+        })
+        .await
+        .expect_err("out-of-range interval is refused");
+    assert!(error.to_string().contains("interval_ms"), "{error}");
+    assert!(adapter.recorded().await.is_empty(), "nothing reached the adapter");
 }
 
 #[tokio::test]
@@ -397,6 +452,8 @@ async fn a_drag_aims_at_the_span_between_its_ends() {
             &DesktopAction::Drag {
                 from: ClickTarget::Coordinate(crate::Point::new(100, 100)),
                 to: ClickTarget::Coordinate(crate::Point::new(400, 100)),
+                duration_ms: None,
+                steps: None,
             },
             &shot,
         )
@@ -438,6 +495,8 @@ async fn an_aim_without_a_mapping_is_refused() {
             &DesktopAction::Drag {
                 from: ClickTarget::Coordinate(crate::Point::new(100, 100)),
                 to: ClickTarget::Coordinate(crate::Point::new(400, 100)),
+                duration_ms: None,
+                steps: None,
             },
             &shot,
         )
@@ -537,6 +596,8 @@ async fn the_page_rung_hands_the_page_a_name_not_a_coordinate() {
             &DesktopAction::Type {
                 text: "hello".to_string(),
                 target: Some(ClickTarget::ElementId("e1".to_string())),
+                replace: false,
+                interval_ms: None,
             },
             Rung::Page,
             &StepBudget::unlimited(),

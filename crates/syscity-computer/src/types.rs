@@ -825,6 +825,11 @@ pub fn base64_bytes(base64: &str) -> Option<Vec<u8>> {
         .ok()
 }
 
+/// Serde helper: skip serializing default-false flags.
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// Serde helper: default value for `#[serde(skip)]` timestamp fields.
 fn instant_now() -> std::time::Instant {
     std::time::Instant::now()
@@ -930,6 +935,13 @@ pub enum DesktopAction {
         text: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         target: Option<ClickTarget>,
+        /// Select the field's existing contents before typing, so the new
+        /// text replaces the value instead of appending to it.
+        #[serde(default, skip_serializing_if = "is_false")]
+        replace: bool,
+        /// Optional delay between typed characters, in milliseconds.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        interval_ms: Option<u64>,
     },
     /// Perform one explicit accessibility action on an element.
     ///
@@ -949,7 +961,18 @@ pub enum DesktopAction {
         amount: i32,
     },
     /// Drag from one point to another.
-    Drag { from: ClickTarget, to: ClickTarget },
+    ///
+    /// `duration_ms` spreads the gesture over time and `steps` asks for that
+    /// many intermediate motion events. Both are optional; without them the
+    /// adapter performs its default drag.
+    Drag {
+        from: ClickTarget,
+        to: ClickTarget,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        steps: Option<u32>,
+    },
     /// Read the accessibility UI tree of the active (or named) app.
     ReadUiTree { app: Option<String> },
     /// Launch an application.
@@ -1019,7 +1042,49 @@ pub enum DesktopAction {
     },
 }
 
+/// Upper bounds for model-supplied gesture timing. They keep a single step
+/// from turning into an unbounded sleep while leaving room for slow human-like
+/// drags and deliberate inter-key delays.
+pub const MAX_DRAG_DURATION_MS: u64 = 60_000;
+pub const MAX_DRAG_STEPS: u32 = 500;
+pub const MAX_TYPE_INTERVAL_MS: u64 = 5_000;
+
 impl DesktopAction {
+    /// Reject timing options that are negative-like (zero steps) or outside
+    /// the bounded ranges, before any platform process is started.
+    pub fn option_error(&self) -> Option<String> {
+        match self {
+            DesktopAction::Drag { duration_ms, steps, .. } => {
+                if let Some(ms) = duration_ms {
+                    if *ms > MAX_DRAG_DURATION_MS {
+                        return Some(format!(
+                            "drag duration_ms {ms} exceeds the {MAX_DRAG_DURATION_MS} ms bound"
+                        ));
+                    }
+                }
+                if let Some(steps) = steps {
+                    if *steps == 0 || *steps > MAX_DRAG_STEPS {
+                        return Some(format!(
+                            "drag steps {steps} must be between 1 and {MAX_DRAG_STEPS}"
+                        ));
+                    }
+                }
+                None
+            }
+            DesktopAction::Type { interval_ms, .. } => {
+                if let Some(ms) = interval_ms {
+                    if *ms > MAX_TYPE_INTERVAL_MS {
+                        return Some(format!(
+                            "type interval_ms {ms} exceeds the {MAX_TYPE_INTERVAL_MS} ms bound"
+                        ));
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
     /// Whether acting on this needs the one input handle a display has.
     ///
     /// A machine has one pointer and one focus. Two tasks injecting input at
@@ -3119,6 +3184,8 @@ mod tests {
             DesktopAction::Type {
                 text: "x".to_string(),
                 target: None,
+                replace: false,
+                interval_ms: None,
             },
             DesktopAction::KeyPress {
                 keys: vec!["cmd".to_string(), "s".to_string()],
@@ -3126,6 +3193,8 @@ mod tests {
             DesktopAction::Drag {
                 from: ClickTarget::Coordinate(Point::new(1, 2)),
                 to: ClickTarget::Coordinate(Point::new(3, 4)),
+                duration_ms: None,
+                steps: None,
             },
             DesktopAction::Scroll {
                 target: ClickTarget::Coordinate(Point::new(1, 2)),
@@ -3171,6 +3240,40 @@ mod tests {
         ] {
             assert!(!action.needs_input_lock(), "{action:?} must not serialise the batch");
         }
+    }
+
+    #[test]
+    fn drag_and_type_option_bounds_are_enforced() {
+        let base_from = ClickTarget::Coordinate(Point::new(1, 2));
+        let base_to = ClickTarget::Coordinate(Point::new(3, 4));
+        let ok = DesktopAction::Drag {
+            from: base_from.clone(),
+            to: base_to.clone(),
+            duration_ms: Some(500),
+            steps: Some(10),
+        };
+        assert!(ok.option_error().is_none());
+        let too_long = DesktopAction::Drag {
+            from: base_from.clone(),
+            to: base_to.clone(),
+            duration_ms: Some(MAX_DRAG_DURATION_MS + 1),
+            steps: Some(1),
+        };
+        assert!(too_long.option_error().is_some());
+        let zero_steps = DesktopAction::Drag {
+            from: base_from,
+            to: base_to,
+            duration_ms: None,
+            steps: Some(0),
+        };
+        assert!(zero_steps.option_error().is_some());
+        let fast = DesktopAction::Type {
+            text: "x".into(),
+            target: None,
+            replace: true,
+            interval_ms: Some(MAX_TYPE_INTERVAL_MS + 1),
+        };
+        assert!(fast.option_error().is_some());
     }
 
     #[test]

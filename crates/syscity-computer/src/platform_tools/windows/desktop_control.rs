@@ -387,8 +387,13 @@ try {{
                 let to_y = Self::coordinate_arg(args, "to_y")?;
                 let from = Point::new(from_x, from_y);
                 let to = Point::new(to_x, to_y);
+                let duration_ms = args.get("duration_ms").and_then(Value::as_u64);
+                let steps = args
+                    .get("steps")
+                    .and_then(Value::as_u64)
+                    .and_then(|value| u32::try_from(value).ok());
                 let batch = InputBatch::new()
-                    .drag(desktop, from, to, MouseButton::Left)
+                    .drag_with_options(desktop, from, to, MouseButton::Left, duration_ms, steps)
                     .map_err(invalid_batch)?;
                 Ok(NativeInputPlan {
                     action: "drag",
@@ -415,9 +420,16 @@ try {{
                         .as_str()
                         .ok_or_else(|| "argument 'text' must be a string".to_string())?,
                 };
+                let replace = args
+                    .get("replace")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let interval_ms = args.get("interval_ms").and_then(Value::as_u64);
                 // Native text is literal Unicode code units: SendKeys syntax
                 // characters such as `+ ^ % ~ ( ) { }` are ordinary text here.
-                let batch = InputBatch::new().text(text).map_err(invalid_batch)?;
+                let batch = InputBatch::new()
+                    .text_with_options(text, replace, interval_ms)
+                    .map_err(invalid_batch)?;
                 Ok(NativeInputPlan {
                     action: "type",
                     semantic_action: "type",
@@ -634,10 +646,14 @@ try {{
             "drag" => crate::DesktopAction::Drag {
                 from: crate::ClickTarget::Coordinate(point),
                 to: crate::ClickTarget::Coordinate(point),
+                duration_ms: None,
+                steps: None,
             },
             "type" => crate::DesktopAction::Type {
                 text: String::new(),
                 target: None,
+                replace: false,
+                interval_ms: None,
             },
             "key_press" => crate::DesktopAction::KeyPress { keys: Vec::new() },
             _ => crate::DesktopAction::ReadUiTree { app: None },
@@ -881,6 +897,15 @@ impl Tool for DesktopControlTool {
                     "type": "string",
                     "description": "Text to type"
                 },
+                "replace": {
+                    "type": "boolean",
+                    "description": "Select existing text before typing (replace, not append)",
+                    "default": false
+                },
+                "interval_ms": {
+                    "type": "integer",
+                    "description": "Delay between typed characters in milliseconds"
+                },
                 "keys": {
                     "type": "array",
                     "items": { "type": "string" },
@@ -911,6 +936,14 @@ impl Tool for DesktopControlTool {
                 "to_y": {
                     "type": "integer",
                     "description": "End Y for drag"
+                },
+                "duration_ms": {
+                    "type": "integer",
+                    "description": "Optional total drag duration in milliseconds"
+                },
+                "steps": {
+                    "type": "integer",
+                    "description": "Optional number of intermediate drag motion steps"
                 },
                 "name": {
                     "type": "string",

@@ -200,6 +200,8 @@ async fn live_remote_ssh_loopback_capture_and_input() {
         .execute(DesktopAction::Type {
             text: "ssh".to_string(),
             target: None,
+            replace: false,
+            interval_ms: None,
         })
         .await
         .expect("remote xdotool type");

@@ -163,17 +163,26 @@ impl WindowsComputerAdapter {
                 };
                 (InputBatch::new().scroll_pointer(&desktop, point, delta, horizontal), "scroll")
             }
-            DesktopAction::Drag { from, to } => {
+            DesktopAction::Drag { from, to, duration_ms, steps } => {
                 let from_target = self.resolve_target(&from).await?;
                 let to_target = self.resolve_target(&to).await?;
                 let from_point = from_target.coordinates()?;
                 let to_point = to_target.coordinates()?;
                 (
-                    InputBatch::new().drag(&desktop, from_point, to_point, MouseButton::Left),
+                    InputBatch::new().drag_with_options(
+                        &desktop,
+                        from_point,
+                        to_point,
+                        MouseButton::Left,
+                        duration_ms,
+                        steps,
+                    ),
                     "drag",
                 )
             }
-            DesktopAction::Type { text, .. } => (InputBatch::new().text(&text), "type"),
+            DesktopAction::Type { text, replace, interval_ms, .. } => {
+                (InputBatch::new().text_with_options(&text, replace, interval_ms), "type")
+            }
             DesktopAction::KeyPress { keys } => {
                 let batch = if keys.len() == 1 {
                     InputBatch::new().key(&keys[0])
@@ -540,11 +549,21 @@ impl ComputerAdapter for WindowsComputerAdapter {
                 )
                 .await
             }
-            DesktopAction::Drag { from, to } => {
+            DesktopAction::Drag { from, to, duration_ms, steps } => {
                 if self.switches.native_input {
                     return self
-                        .native_input_action(DesktopAction::Drag { from, to }, Rung::Pixel)
+                        .native_input_action(
+                            DesktopAction::Drag { from, to, duration_ms, steps },
+                            Rung::Pixel,
+                        )
                         .await;
+                }
+                if duration_ms.is_some() || steps.is_some() {
+                    return Err(ComputerError::UnsupportedPlatform(
+                        "drag duration_ms/steps require native Windows input (enable it or clear \
+                         SYSCITY_WINDOWS_NATIVE_INPUT=0)"
+                            .to_string(),
+                    ));
                 }
                 let (from_x, from_y) = self.resolve_click_point(from).await?;
                 let (to_x, to_y) = self.resolve_click_point(to).await?;
@@ -619,14 +638,26 @@ impl ComputerAdapter for WindowsComputerAdapter {
                 )
                 .await
             }
-            DesktopAction::Type { text, .. } => {
+            DesktopAction::Type { text, replace, interval_ms, .. } => {
                 if self.switches.native_input {
                     return self
                         .native_input_action(
-                            DesktopAction::Type { text, target: None },
+                            DesktopAction::Type {
+                                text,
+                                target: None,
+                                replace,
+                                interval_ms,
+                            },
                             Rung::Keyboard,
                         )
                         .await;
+                }
+                if replace || interval_ms.is_some() {
+                    return Err(ComputerError::UnsupportedPlatform(
+                        "type replace/interval_ms require native Windows input (enable it or clear \
+                         SYSCITY_WINDOWS_NATIVE_INPUT=0)"
+                            .to_string(),
+                    ));
                 }
                 let args = serde_json::json!({ "action": "type", "text": text });
                 crate::platform_common::run_action_tool(

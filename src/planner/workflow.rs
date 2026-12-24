@@ -185,7 +185,8 @@ impl Workflow {
     pub fn parameterize(&mut self) {
         let mut chosen: Vec<(String, String)> = Vec::new();
         for step in &self.steps {
-            let WorkflowAction::Desktop(DesktopAction::Type { text, target }) = &step.action else {
+            let WorkflowAction::Desktop(DesktopAction::Type { text, target, .. }) = &step.action
+            else {
                 continue;
             };
             // A single value name. Multi-line text is a document, not a field
@@ -442,7 +443,7 @@ pub fn stable_target(action: &DesktopAction, resolved: Option<&ResolvedElement>)
         | DesktopAction::Hover { target }
         | DesktopAction::Scroll { target, .. }
         | DesktopAction::Semantic { target, .. } => rewrite(target),
-        DesktopAction::Drag { from, to } => {
+        DesktopAction::Drag { from, to, .. } => {
             rewrite(from);
             rewrite(to);
         }
@@ -467,7 +468,7 @@ pub async fn stabilize(action: &DesktopAction, adapter: &dyn ComputerAdapter) ->
         | DesktopAction::Hover { target }
         | DesktopAction::Scroll { target, .. }
         | DesktopAction::Semantic { target, .. } => targets.push(target.clone()),
-        DesktopAction::Drag { from, to } => {
+        DesktopAction::Drag { from, to, .. } => {
             targets.push(from.clone());
             targets.push(to.clone());
         }
@@ -517,7 +518,7 @@ pub async fn stabilize(action: &DesktopAction, adapter: &dyn ComputerAdapter) ->
         | DesktopAction::Hover { target }
         | DesktopAction::Scroll { target, .. }
         | DesktopAction::Semantic { target, .. } => rewrite(target),
-        DesktopAction::Drag { from, to } => {
+        DesktopAction::Drag { from, to, .. } => {
             rewrite(from);
             rewrite(to);
         }
@@ -1335,7 +1336,12 @@ mod tests {
     fn typed(text: &str, target: Option<ClickTarget>) -> RecordedStep {
         RecordedStep {
             delay_before: Duration::ZERO,
-            action: WorkflowAction::Desktop(DesktopAction::Type { text: text.to_string(), target }),
+            action: WorkflowAction::Desktop(DesktopAction::Type {
+                text: text.to_string(),
+                target,
+                replace: false,
+                interval_ms: None,
+            }),
             description: format!("type {text}"),
             sensitive: false,
         }

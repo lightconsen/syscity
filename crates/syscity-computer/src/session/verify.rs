@@ -508,7 +508,7 @@ impl ComputerSession {
             DesktopAction::Click { target, .. }
             | DesktopAction::DoubleClick { target, .. }
             | DesktopAction::Type { target: Some(target), .. } => vec![target],
-            DesktopAction::Drag { from, to } => vec![from, to],
+            DesktopAction::Drag { from, to, .. } => vec![from, to],
             _ => return None,
         };
         // The changed regions are in image pixels, so the aim must be too.
