@@ -613,10 +613,15 @@ jobs:
             sleep 0.2
           done
           for _ in $(seq 1 50); do
-            grep -q "drag_origin" "$ssh_dir/gtk.log" 2>/dev/null && break
+            if grep -q "ready covered=false" "$ssh_dir/gtk.log" 2>/dev/null \
+              && grep -q "drag_origin x=" "$ssh_dir/gtk.log" 2>/dev/null \
+              && grep -q "window_origin x=" "$ssh_dir/gtk.log" 2>/dev/null; then
+              break
+            fi
             sleep 0.2
           done
           grep -q "ready covered=false" "$ssh_dir/gtk.log"
+          grep -q "drag_origin x=" "$ssh_dir/gtk.log"
           grep -q "window_origin x=" "$ssh_dir/gtk.log"
           SYSCITY_REQUIRE_LIVE_SSH=1 \
           SYSCITY_SSH_PORT="$port" \
