@@ -102,6 +102,11 @@ def parse_args(argv=None):
     parser.add_argument(
         "--resume", action="store_true", help="skip tasks that already have a result.txt"
     )
+    parser.add_argument(
+        "--baseline",
+        default=None,
+        help="previous syscity.json summary to compare with (writes comparison into the report)",
+    )
     return parser.parse_args(argv)
 
 
@@ -167,6 +172,74 @@ def _source_commit():
     return commit or None
 
 
+def load_baseline(path):
+    """Read a previous summary; fail clearly before a VM or model is touched."""
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError) as error:
+        raise SystemExit("cannot read baseline {0}: {1}".format(path, error))
+    if not isinstance(data, dict) or "success_rate" not in data:
+        raise SystemExit(
+            "{0} is not a syscity summary: success_rate is missing".format(path)
+        )
+    return data
+
+
+def _task_results(report):
+    """Map task key to pass/fail when a report carries per-task results."""
+    tasks = report.get("task_results")
+    if not isinstance(tasks, list):
+        return {}
+    return {
+        item["task"]: bool(item.get("passed"))
+        for item in tasks
+        if isinstance(item, dict) and isinstance(item.get("task"), str)
+    }
+
+
+def compare_reports(current, baseline):
+    """Aggregate and per-task deltas against a previous run.
+
+    The comparison is descriptive: a regression is a task that passed in the
+    baseline and did not pass now (including one that became an infrastructure
+    error). No new scoring happens here; values come only from the reports.
+    """
+    current_rate = current.get("success_rate")
+    baseline_rate = baseline.get("success_rate")
+    delta = None
+    if isinstance(current_rate, (int, float)) and isinstance(baseline_rate, (int, float)):
+        delta = round(current_rate - baseline_rate, 6)
+    current_tasks = _task_results(current)
+    baseline_tasks = _task_results(baseline)
+    common = sorted(set(current_tasks) & set(baseline_tasks))
+    return {
+        "baseline_success_rate": baseline_rate,
+        "success_rate_delta": delta,
+        "baseline_scored": baseline.get("scored"),
+        "scored_delta": _number_delta(current.get("scored"), baseline.get("scored")),
+        "baseline_passed": baseline.get("passed"),
+        "passed_delta": _number_delta(current.get("passed"), baseline.get("passed")),
+        "baseline_commit": baseline.get("source_commit"),
+        "baseline_started_at": baseline.get("started_at"),
+        "tasks_compared": len(common),
+        "regressed": [
+            task for task in common if baseline_tasks[task] and not current_tasks[task]
+        ],
+        "fixed": [
+            task for task in common if current_tasks[task] and not baseline_tasks[task]
+        ],
+        "baseline_only": sorted(set(baseline_tasks) - set(current_tasks)),
+        "current_only": sorted(set(current_tasks) - set(baseline_tasks)),
+    }
+
+
+def _number_delta(current, baseline):
+    if isinstance(current, (int, float)) and isinstance(baseline, (int, float)):
+        return current - baseline
+    return None
+
+
 def build_report(
     args,
     result_paths,
@@ -176,6 +249,8 @@ def build_report(
     started_at,
     finished_at,
     source_commit,
+    task_results=None,
+    baseline=None,
 ):
     """The benchmark report: official scores plus reproducible run metadata."""
     from sycity_agent import summarize
@@ -200,7 +275,21 @@ def build_report(
             "source_commit": source_commit,
         }
     )
+    if task_results is not None:
+        report["task_results"] = task_results
+    if baseline is not None:
+        report["comparison"] = compare_reports(report, baseline)
     return report
+
+
+def _read_result_passed(path, scores):
+    """Read the official result file; fall back to the last reported score."""
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            value = handle.read().strip().splitlines()[0].strip()
+        return float(value) > 0
+    except (OSError, ValueError, IndexError):
+        return bool(scores and scores[-1] and scores[-1] > 0)
 
 
 def main(argv=None):
@@ -209,6 +298,7 @@ def main(argv=None):
         level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
     )
 
+    baseline = load_baseline(args.baseline) if args.baseline else None
     lib_run_single, DesktopEnv = load_upstream(args.osworld_root)
 
     # Imported after sys.path is set, and from this file's own directory.
@@ -271,6 +361,7 @@ def main(argv=None):
     scores = []
     result_paths = []
     infra_errors = []
+    task_results = []
     try:
         for domain, example_id, config_path in examples:
             example_result_dir = os.path.join(args.result_dir, domain, example_id)
@@ -299,11 +390,27 @@ def main(argv=None):
                     scores,
                 )
                 result_paths.append(result_file)
+                passed = _read_result_passed(result_file, scores)
+                task_results.append(
+                    {
+                        "task": "{0}/{1}".format(domain, example_id),
+                        "passed": passed,
+                    }
+                )
             except SyscityUnavailable:
                 raise
             except SyscityRunFailed as error:
-                # syscity never got a turn: not a model failure.
+                # syscity never got a turn: not a model failure. It is still
+                # a task that did not pass in this run, so comparison with a
+                # baseline counts it as a regression instead of dropping it.
                 infra_errors.append("{0}/{1}: {2}".format(domain, example_id, error))
+                task_results.append(
+                    {
+                        "task": "{0}/{1}".format(domain, example_id),
+                        "passed": False,
+                        "infra_error": True,
+                    }
+                )
                 logger.error("infra error on %s/%s: %s", domain, example_id, error)
                 lib_run_single.record_example_error(
                     example, domain, example_id, error, env, example_result_dir, args
@@ -311,6 +418,13 @@ def main(argv=None):
             except Exception as error:  # noqa: BLE001 - the harness's own per-task boundary
                 infra_errors.append(
                     "{0}/{1}: {2}: {3}".format(domain, example_id, type(error).__name__, error)
+                )
+                task_results.append(
+                    {
+                        "task": "{0}/{1}".format(domain, example_id),
+                        "passed": False,
+                        "infra_error": True,
+                    }
                 )
                 logger.error(
                     "exception on %s/%s:\n%s", domain, example_id, traceback.format_exc()
@@ -341,6 +455,8 @@ def main(argv=None):
         started_at,
         datetime.now(timezone.utc),
         _source_commit(),
+        task_results=task_results,
+        baseline=baseline,
     )
 
     summary_dir = os.path.join(args.result_dir, "summary")

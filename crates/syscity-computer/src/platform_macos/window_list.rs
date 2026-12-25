@@ -97,6 +97,9 @@ impl WindowBounds {
 pub(crate) struct WindowRecord {
     pub window_number: u64,
     pub owner_pid: Option<i32>,
+    /// Process start time for `owner_pid`, preventing PID reuse from
+    /// masquerading as the same window owner.
+    pub process_generation: Option<u64>,
     pub owner_name: Option<String>,
     pub title: Option<String>,
     pub bounds: Option<WindowBounds>,
@@ -256,6 +259,7 @@ pub(crate) fn on_screen_windows() -> Result<Vec<WindowRecord>, String> {
             windows.push(WindowRecord {
                 window_number: window_number as u64,
                 owner_pid,
+                process_generation: None,
                 owner_name,
                 title,
                 bounds,
@@ -264,8 +268,35 @@ pub(crate) fn on_screen_windows() -> Result<Vec<WindowRecord>, String> {
             });
         }
         CFRelease(array);
+        let system = sysinfo::System::new_with_specifics(sysinfo::RefreshKind::everything()).ok();
+        if let Some(system) = system.as_ref() {
+            for window in &mut windows {
+                if let Some(pid) = window.owner_pid {
+                    window.process_generation = pid_generation(system, pid);
+                }
+            }
+        }
         Ok(windows)
     }
+}
+
+fn pid_generation(system: &sysinfo::System, pid: i32) -> Option<u64> {
+    if pid <= 0 {
+        return None;
+    }
+    system
+        .process(sysinfo::Pid::from_u32(pid as u32))
+        .map(|process| process.start_time())
+        .filter(|generation| *generation > 0)
+}
+
+/// Process start generation for one PID, when the process exists.
+pub(crate) fn process_generation(pid: i32) -> Option<u64> {
+    if pid <= 0 {
+        return None;
+    }
+    let system = sysinfo::System::new_with_specifics(sysinfo::RefreshKind::everything()).ok()?;
+    pid_generation(&system, pid)
 }
 
 unsafe fn cf_string(text: &str) -> CFStringRef {
@@ -621,6 +652,7 @@ mod tests {
         WindowRecord {
             window_number: id,
             owner_pid: Some(100 + id as i32),
+            process_generation: Some(1_700_000_000),
             owner_name: Some("TestApp".to_string()),
             title: title.map(str::to_string),
             bounds: Some(WindowBounds { x, y, width, height }),

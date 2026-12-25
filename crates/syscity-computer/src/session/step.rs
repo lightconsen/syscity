@@ -75,6 +75,13 @@ impl ComputerSession {
         budget: Option<StepBudget>,
         observed: bool,
     ) -> crate::Result<StepOutcome> {
+        if let Some(problem) = action.option_error() {
+            return Err(ComputerError::Other(format!("invalid action options: {problem}")));
+        }
+        let reaped = self.reap_expired_held_input().await;
+        if reaped != crate::types::CleanupState::NotNeeded {
+            tracing::debug!(?reaped, "held-input max-age cleanup attempt finished");
+        }
         let budget = match budget {
             Some(budget) => budget,
             None => self.step_budget(),

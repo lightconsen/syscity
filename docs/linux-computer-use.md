@@ -357,9 +357,11 @@ with `at-spi-bus-launcher`, `openbox`, `python3-gi`, `gir1.2-atspi-2.0` and
 `SYSCITY_REQUIRE_LIVE_ATSPI=1`; with those flags a missing prerequisite fails
 the test instead of turning into a green skip. The suite launches a controlled
 GTK3 fixture (`tests/fixtures/gtk_fixture.py`) and exercises real XTest
-click/type/drag, AT-SPI tree read/Press/protected-control refusal (the fixture
-must record no `password_changed` state) and a separate-process cover window
-that must be refused as `occluded`.
+click/rename, double/right/middle click, vertical and horizontal wheel, Ctrl+A
+hotkey, click/type/drag, AT-SPI tree read/Press/Toggle/SetValue,
+protected-control refusal (the fixture must record no `password_changed`
+state), AT-SPI worker restart/generation bump and a separate-process cover
+window that must be refused as `occluded`.
 
 On a Linux host with a real X11 session:
 

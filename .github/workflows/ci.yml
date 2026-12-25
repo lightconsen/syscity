@@ -96,6 +96,8 @@ jobs:
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          cache-on-failure: true
 
       - name: Check formatting
         run: cargo fmt -- --check
@@ -190,7 +192,6 @@ jobs:
   windows-cross-check:
     name: Windows Cross Check
     runs-on: ubuntu-latest
-    needs: check
     # Drafts skip the expensive half; the cheap jobs below still run.
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     timeout-minutes: 30
@@ -217,6 +218,8 @@ jobs:
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          cache-on-failure: true
 
       # Until `windows` below was added, this was the only job that compiled
       # the `cfg(target_os = "windows")` modules under the `gnu` target. The
@@ -230,6 +233,11 @@ jobs:
       # pointed at. Neither is needed to compile the Windows modules.
       - name: Check the Windows target
         run: |
+          # Pre-create the zig-spelled target symlink once before parallel C
+          # builds; the wrapper also maintains it idempotently.
+          mkdir -p target
+          rm -rf target/x86_64-windows-gnu
+          ln -s x86_64-pc-windows-gnu target/x86_64-windows-gnu
           cargo check --target x86_64-pc-windows-gnu --lib \
             --no-default-features \
             --features "simplex,sqlite-vec,plugins,browser"
@@ -241,14 +249,22 @@ jobs:
     # target) and never runs a Windows toolchain. This job is the real MSVC
     # target, on a Windows host — the same target the release pipeline ships.
     #
-    # `--all-features` to match the Linux `Check` job. That pulls llama-cpp-2,
-    # which is the slow part; if this job's wall clock ever needs cutting,
-    # drop `local-embeddings` first — it has nothing to do with Windows.
+    # Tests run with every feature except `local-embeddings`: llama-cpp-2 is
+    # the slowest dependency to build on Windows and has nothing to do with
+    # Windows-specific behavior; the Linux `Check` job still covers
+    # `--all-features`.
     runs-on: windows-latest
-    needs: check
     # Drafts skip the expensive half; the cheap jobs below still run.
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     timeout-minutes: 180
+    env:
+      # Keep these profile settings at job level so every test step shares the
+      # same build artifacts. Debuginfo is off to shrink PDBs and link
+      # time/memory; 3 parallel jobs is safe with debug=0.
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_BUILD_JOBS: "3"
+      WINDOWS_TEST_FEATURES: "all-channels,mobile,web,cloud,browser,plugins,hot-reload,vision,pgvector,sqlite-vec,embedded-assets,keyring"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
@@ -288,6 +304,8 @@ jobs:
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          cache-on-failure: true
 
       - name: Ensure ffmpeg is available
         shell: pwsh
@@ -296,12 +314,9 @@ jobs:
             choco install ffmpeg -y --no-progress
           }
 
-      - name: Check
-        run: cargo check --all-features
-
       - name: Run unit and integration tests
         shell: bash
-        run: "cargo test --all-features -- --skip e2e:: --nocapture"
+        run: "cargo test --no-default-features --features \"$WINDOWS_TEST_FEATURES\" -- --skip e2e:: --nocapture"
 
       - name: Run syscity-computer crate tests
         shell: bash
@@ -309,7 +324,7 @@ jobs:
 
       - name: Run doc tests
         shell: bash
-        run: cargo test --doc --all-features
+        run: "cargo test --doc --no-default-features --features \"$WINDOWS_TEST_FEATURES\""
 
       - name: Run portable E2E tests (mock + no-provider)
         shell: bash
@@ -318,7 +333,7 @@ jobs:
         # required steps below. Hooks/goals run through the platform shell
         # (PowerShell on Windows); all tool/file/MCP/spill fixtures are portable.
         run: |
-          cargo test --all-features --test e2e_test -- \
+          cargo test --no-default-features --features "$WINDOWS_TEST_FEATURES" --test e2e_test -- \
             --skip browser_chat_tests \
             --skip computer_calculator_tests \
             --skip computer_tests \
@@ -329,18 +344,17 @@ jobs:
         shell: bash
         env:
           SYSCITY_REQUIRE_CHROME: "1"
-        run: "cargo test --all-features --test e2e_test -- e2e::browser_chat_tests:: --test-threads=1"
+        run: "cargo test --no-default-features --features \"$WINDOWS_TEST_FEATURES\" --test e2e_test -- e2e::browser_chat_tests:: --test-threads=1"
 
       - name: Run screen recorder tests (ffmpeg required)
         shell: bash
-        run: "cargo test --all-features --test e2e_test -- e2e::screen_recorder_tests:: --ignored --test-threads=1"
+        run: "cargo test --no-default-features --features \"$WINDOWS_TEST_FEATURES\" --test e2e_test -- e2e::screen_recorder_tests:: --ignored --test-threads=1"
 
   windows-qualification:
     name: Windows Live Qualification
     # Native Win32/UIA/SendInput checks stay separate from the portable test
     # matrix above: they need the worker binary and an interactive desktop.
     runs-on: windows-latest
-    needs: check
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     timeout-minutes: 90
     steps:
@@ -356,6 +370,8 @@ jobs:
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          cache-on-failure: true
 
       - name: Verify Windows UIA worker sidecar config
         shell: pwsh
@@ -389,10 +405,43 @@ jobs:
           # interactive desktop/per-monitor DPI is unavailable.
           cargo test -p syscity-computer --all-features live_windows_desktop_qualification_probe -- --nocapture
 
+      - name: Run Windows read-only visual qualification probe
+        shell: pwsh
+        run: |
+          cargo run --quiet -p syscity-computer --all-features --bin syscity-windows-qualify
+
       - name: Run Windows fixture qualification
         shell: pwsh
         run: |
-          cargo test -p syscity-computer --all-features --test windows_fixture_live -- --ignored --nocapture --test-threads=1
+          cargo test -p syscity-computer --all-features --test windows_fixture_live `
+            live_windows_fixture_actions_uia_and_worker_restart -- --ignored --nocapture --test-threads=1
+
+      - name: Run Windows WPF semantic action qualification
+        shell: pwsh
+        run: |
+          cargo test -p syscity-computer --all-features --test windows_fixture_live `
+            live_windows_wpf_fixture_semantic_actions -- --ignored --nocapture --test-threads=1
+
+      - name: Run Windows forced capture backend qualification
+        shell: pwsh
+        run: |
+          foreach ($backend in @("gdi", "dxgi", "wgc")) {
+            $env:SYSCITY_WINDOWS_CAPTURE = $backend
+            Write-Host "Qualifying forced capture backend: $backend"
+            cargo test -p syscity-computer --all-features --test windows_fixture_live `
+              live_windows_forced_capture_backend_selection -- --ignored --nocapture --test-threads=1
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          Remove-Item Env:SYSCITY_WINDOWS_CAPTURE -ErrorAction SilentlyContinue
+          Write-Host "Qualifying default capture backend ladder"
+          cargo test -p syscity-computer --all-features --test windows_fixture_live `
+            live_windows_forced_capture_backend_selection -- --ignored --nocapture --test-threads=1
+
+      - name: Run Windows native frame stream qualification
+        shell: pwsh
+        run: |
+          cargo test -p syscity-computer --all-features --test windows_fixture_live `
+            live_windows_native_frame_stream -- --ignored --nocapture --test-threads=1
 
   linux-qualification:
     name: Linux Live Qualification
@@ -408,7 +457,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y protobuf-compiler pkg-config libasound2-dev libdbus-1-dev \
             xvfb dbus-x11 at-spi2-core python3-gi gir1.2-atspi-2.0 \
-            openbox gir1.2-gtk-3.0
+            openbox gir1.2-gtk-3.0 python3-pyqt5 weston sway \
+            openssh-server xdotool scrot x11-xserver-utils x11-utils
+          sudo apt-get install -y python3-pyqt6 || true
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
@@ -417,6 +468,8 @@ jobs:
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          cache-on-failure: true
 
       - name: Run Linux native live qualification (Xvfb + AT-SPI + GTK fixture)
         # Real gate: missing Xvfb/RandR/AT-SPI/GTK prerequisites fail instead
@@ -436,8 +489,153 @@ jobs:
             sleep 1
             SYSCITY_REQUIRE_LIVE_X11=1 \
             SYSCITY_REQUIRE_LIVE_ATSPI=1 \
+            SYSCITY_REQUIRE_LIVE_QT=1 \
               cargo test -p syscity-computer --all-features --test linux_live -- --nocapture --test-threads=1
           '
+
+      - name: Run Linux Wayland capability probe (headless Weston)
+        run: |
+          set -euo pipefail
+          runtime_dir="$(mktemp -d)"
+          chmod 700 "$runtime_dir"
+          XDG_RUNTIME_DIR="$runtime_dir" weston --backend=headless-backend.so \
+            --socket=wayland-test --no-config --idle-time=0 \
+            >"$runtime_dir/weston.log" 2>&1 &
+          weston_pid=$!
+          trap 'kill "$weston_pid" 2>/dev/null || true; wait "$weston_pid" 2>/dev/null || true; rm -rf "$runtime_dir"' EXIT
+          for _ in $(seq 1 50); do
+            [ -S "$runtime_dir/wayland-test" ] && break
+            if ! kill -0 "$weston_pid" 2>/dev/null; then
+              cat "$runtime_dir/weston.log" >&2
+              exit 1
+            fi
+            sleep 0.2
+          done
+          test -S "$runtime_dir/wayland-test"
+          XDG_RUNTIME_DIR="$runtime_dir" WAYLAND_DISPLAY=wayland-test \
+            SYSCITY_REQUIRE_LIVE_WAYLAND=1 \
+            cargo test -p syscity-computer --all-features --test linux_live \
+              live_wayland_probe_reports_honest_capabilities_when_available -- --nocapture
+
+      - name: Run Linux native wlroots Wayland qualification (headless Sway)
+        run: |
+          dbus-run-session -- bash -euo pipefail -c '
+            runtime_dir="$(mktemp -d)"
+            chmod 700 "$runtime_dir"
+            printf '%s\n' \
+              "# minimal headless sway config" \
+              "default_border none" \
+              "default_floating_border none" \
+              "gaps inner 0" \
+              "gaps outer 0" \
+              "hide_edge_borders both" > "$runtime_dir/sway.conf"
+            export XDG_RUNTIME_DIR="$runtime_dir"
+            WLR_BACKENDS=headless \
+            WLR_HEADLESS_OUTPUTS=1 \
+            WLR_LIBINPUT_NO_DEVICES=1 \
+            WLR_RENDERER=pixman \
+              sway -c "$runtime_dir/sway.conf" >"$runtime_dir/sway.log" 2>&1 &
+            sway_pid=$!
+            trap "kill $sway_pid 2>/dev/null || true; wait $sway_pid 2>/dev/null || true; rm -rf $runtime_dir" EXIT
+            socket_name=""
+            for _ in $(seq 1 150); do
+              socket="$(find "$runtime_dir" -maxdepth 1 -type s -name "wayland-*" | head -n1 || true)"
+              if [ -n "$socket" ]; then
+                socket_name="$(basename "$socket")"
+                break
+              fi
+              if ! kill -0 "$sway_pid" 2>/dev/null; then
+                cat "$runtime_dir/sway.log" >&2
+                exit 1
+              fi
+              sleep 0.2
+            done
+            test -n "$socket_name"
+            export WAYLAND_DISPLAY="$socket_name"
+            SYSCITY_REQUIRE_LIVE_WAYLAND=1 \
+              cargo test -p syscity-computer --all-features --test linux_live \
+                live_wayland_native_wlroots_capture_and_pointer -- --nocapture
+          '
+
+      - name: Run Linux loopback SSH qualification
+        run: |
+          set -euo pipefail
+          ssh_dir="$(mktemp -d)"
+          chmod 700 "$ssh_dir"
+          ssh-keygen -q -t ed25519 -N "" -f "$ssh_dir/id"
+          ssh-keygen -q -t ed25519 -N "" -f "$ssh_dir/host_key"
+          cp "$ssh_dir/id.pub" "$ssh_dir/authorized_keys"
+          chmod 600 "$ssh_dir/authorized_keys" "$ssh_dir/id" "$ssh_dir/host_key"
+          mkdir -p "$HOME/.ssh"
+          chmod 700 "$HOME/.ssh"
+          # OpenSSH with UsePAM=no refuses a shadow-locked account; the hosted
+          # runner's password field is not needed for key-only loopback auth.
+          sudo usermod -p "*" "$(whoami)"
+          sudo mkdir -p /run/sshd
+          port="$((20000 + RANDOM % 20000))"
+          cat > "$ssh_dir/sshd_config" <<EOF
+          Port $port
+          ListenAddress 127.0.0.1
+          HostKey $ssh_dir/host_key
+          PidFile $ssh_dir/sshd.pid
+          AuthorizedKeysFile $ssh_dir/authorized_keys
+          PubkeyAuthentication yes
+          PasswordAuthentication no
+          KbdInteractiveAuthentication no
+          UsePAM no
+          PermitRootLogin no
+          StrictModes no
+          LogLevel VERBOSE
+          EOF
+          : > "$ssh_dir/sshd.log"
+          chmod 644 "$ssh_dir/sshd.log"
+          sudo /usr/sbin/sshd -f "$ssh_dir/sshd_config" -E "$ssh_dir/sshd.log"
+          display=":97"
+          Xvfb "$display" -screen 0 1024x768x24 +extension RANDR -ac -nolisten tcp \
+            >"$ssh_dir/xvfb.log" 2>&1 &
+          xvfb_pid=$!
+          DISPLAY="$display" openbox >"$ssh_dir/openbox.log" 2>&1 &
+          openbox_pid=$!
+          DISPLAY="$display" python3 crates/syscity-computer/tests/fixtures/gtk_fixture.py \
+            --state "$ssh_dir/gtk.log" --undecorated >"$ssh_dir/gtk.out" 2>&1 &
+          gtk_pid=$!
+          cleanup() {
+            kill "$gtk_pid" "$openbox_pid" "$xvfb_pid" 2>/dev/null || true
+            if [ -f "$ssh_dir/sshd.pid" ]; then
+              sudo kill "$(cat "$ssh_dir/sshd.pid")" 2>/dev/null || true
+            fi
+            wait 2>/dev/null || true
+            rm -rf "$ssh_dir"
+          }
+          trap cleanup EXIT
+          for _ in $(seq 1 50); do
+            grep -q "Server listening" "$ssh_dir/sshd.log" 2>/dev/null && break
+            sleep 0.2
+          done
+          grep -q "Server listening" "$ssh_dir/sshd.log" || { cat "$ssh_dir/sshd.log" >&2; exit 1; }
+          for _ in $(seq 1 50); do
+            [ -S "/tmp/.X11-unix/X97" ] && break
+            sleep 0.2
+          done
+          for _ in $(seq 1 50); do
+            if grep -q "ready covered=false" "$ssh_dir/gtk.log" 2>/dev/null \
+              && grep -q "drag_origin x=" "$ssh_dir/gtk.log" 2>/dev/null \
+              && grep -q "window_origin x=" "$ssh_dir/gtk.log" 2>/dev/null; then
+              break
+            fi
+            sleep 0.2
+          done
+          grep -q "ready covered=false" "$ssh_dir/gtk.log"
+          grep -q "drag_origin x=" "$ssh_dir/gtk.log"
+          grep -q "window_origin x=" "$ssh_dir/gtk.log"
+          SYSCITY_REQUIRE_LIVE_SSH=1 \
+          SYSCITY_SSH_PORT="$port" \
+          SYSCITY_SSH_USER="$(whoami)" \
+          SYSCITY_SSH_KEY="$ssh_dir/id" \
+          SYSCITY_SSH_DISPLAY="$display" \
+          SYSCITY_SSH_FIXTURE_STATE="$ssh_dir/gtk.log" \
+            cargo test -p syscity-computer --all-features --test remote_ssh_loopback_live \
+              live_remote_ssh_loopback_capture_and_input -- --nocapture
 
   release-link:
     name: Release Link (macOS)
@@ -454,7 +652,12 @@ jobs:
     # Verified locally that this exact feature set still reproduces the
     # original link error on a tree without the build.rs fix.
     if: github.event_name == 'push'
-    needs: check
+    # Chain this behind ios-unsigned so two macOS jobs run at once at most.
+    # GitHub-hosted arm64 capacity can delay a queued job long enough for
+    # GitHub to cancel it ("not acquired by Runner ... after multiple
+    # attempts"); with test-macos and ios-unsigned filling the two slots this
+    # job starts when the first one frees instead of expiring in the queue.
+    needs: [check, ios-unsigned]
     runs-on: macos-latest
     timeout-minutes: 90
     steps:
@@ -473,6 +676,8 @@ jobs:
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          cache-on-failure: true
 
       - name: Link the release binary
         run: |
@@ -531,6 +736,8 @@ jobs:
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          cache-on-failure: true
 
       - name: Verify python3 (for MCP E2E tests)
         run: python3 --version
@@ -632,6 +839,8 @@ jobs:
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          cache-on-failure: true
 
       - name: Run tests
         run: "cargo test --all-features -- --skip e2e:: --nocapture"
@@ -665,8 +874,9 @@ jobs:
   build:
     name: Build
     # The one combination nothing else covers: **default** features on Linux.
-    # `check` compiles all-features on Ubuntu, `windows` does the same on
-    # Windows, and `test-macos` does it on macOS after a merge.
+    # `check` compiles all-features on Ubuntu, `windows` does all features
+    # except `local-embeddings` on Windows, and `test-macos` does all-features
+    # on macOS after a merge.
     #
     # The macOS arm was dropped here rather than kept as a default-features
     # compile check: it would re-verify a feature set `test-macos` already
@@ -720,6 +930,8 @@ jobs:
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          cache-on-failure: true
 
       - name: Check
         run: cargo check
@@ -799,6 +1011,8 @@ jobs:
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          cache-on-failure: true
 
       # Both the wrapper warm-up below and `cargo tauri android build` start
       # Gradle from `JAVA_HOME`/`PATH`, so this must come first.
@@ -944,6 +1158,8 @@ jobs:
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          cache-on-failure: true
 
       - name: Install Tauri CLI
         # See the android job's note: `--locked` pins minisign 0.10.0.
@@ -1029,6 +1245,8 @@ jobs:
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          cache-on-failure: true
 
       - name: Run cargo audit
         uses: actions-rust-lang/audit@72c09e02f132669d52284a3323acdb503cfc1a24 # v1

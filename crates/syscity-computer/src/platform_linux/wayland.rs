@@ -272,15 +272,10 @@ pub fn evaluate_probe(probe: &WaylandProbe) -> WaylandCapabilities {
     let wtype_usable = probe.wtype_usable();
     let pointer = if !session_ok {
         Capability::unavailable(session_reason)
+    } else if probe.protocols.wlr_virtual_pointer.available {
+        Capability::available("wlr-virtual-pointer")
     } else if let Err(reason) = &ydotool {
-        if probe.protocols.wlr_virtual_pointer.available {
-            Capability::unavailable(format!(
-                "wlr virtual pointer protocol is advertised but no virtual-pointer backend is \
-                 implemented ({reason})"
-            ))
-        } else {
-            Capability::unavailable(format!("{reason}; wlr virtual pointer protocol not available"))
-        }
+        Capability::unavailable(format!("{reason}; wlr virtual pointer protocol not available"))
     } else {
         Capability::available("ydotool")
     };
@@ -326,8 +321,8 @@ pub fn evaluate_probe(probe: &WaylandProbe) -> WaylandCapabilities {
 
     let screenshot = if !session_ok {
         Capability::unavailable(session_reason)
-    } else if probe.has_tool("grim") && probe.protocols.wlr_screencopy.available {
-        Capability::available("grim")
+    } else if probe.protocols.wlr_screencopy.available {
+        Capability::available("wlr-screencopy-native")
     } else if probe.has_tool("spectacle") {
         Capability::available("spectacle")
     } else if probe.has_tool("gnome-screenshot") {
@@ -392,12 +387,32 @@ pub fn evaluate_probe(probe: &WaylandProbe) -> WaylandCapabilities {
     };
     if probe.cli_tools_disabled {
         let reason = "SYSCITY_LINUX_WAYLAND_CLI=0 disables the Wayland external CLI tools";
-        caps.screenshot = Capability::unavailable(reason);
-        caps.pointer = Capability::unavailable(reason);
-        caps.keyboard = Capability::unavailable(reason);
-        caps.type_text = Capability::unavailable(reason);
-        caps.clipboard_read = Capability::unavailable(reason);
-        caps.clipboard_write = Capability::unavailable(reason);
+        let is_cli_backend = |cap: &Capability| {
+            cap.backend.as_deref().is_some_and(|backend| {
+                matches!(
+                    backend,
+                    "ydotool"
+                        | "wtype"
+                        | "grim"
+                        | "spectacle"
+                        | "gnome-screenshot"
+                        | "wl-copy"
+                        | "wl-paste"
+                )
+            })
+        };
+        for cap in [
+            &mut caps.screenshot,
+            &mut caps.pointer,
+            &mut caps.keyboard,
+            &mut caps.type_text,
+            &mut caps.clipboard_read,
+            &mut caps.clipboard_write,
+        ] {
+            if is_cli_backend(cap) {
+                *cap = Capability::unavailable(reason);
+            }
+        }
     }
     caps
 }
@@ -572,6 +587,13 @@ fn parse_wayland_info_protocols(output: &str) -> Vec<String> {
 /// when it is installed. Without it the registry is unknown and stays
 /// unavailable — a compositor's name is not evidence of its protocols.
 fn detect_protocols(tools: &BTreeMap<String, bool>) -> WaylandProtocols {
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("WAYLAND_SOCKET").is_some()
+    {
+        if let Some(names) = super::wayland_native::advertised_protocols() {
+            return WaylandProtocols::from_names(&names);
+        }
+    }
     if !tools.get("wayland-info").copied().unwrap_or(false) {
         return WaylandProtocols::default();
     }
@@ -680,8 +702,8 @@ mod tests {
     fn full_wlroots_probe_reports_available_capabilities_separately() {
         let caps = evaluate_probe(&wl_probe());
         assert!(caps.screenshot.available);
-        assert_eq!(caps.screenshot.backend.as_deref(), Some("grim"));
-        assert_eq!(caps.pointer.backend.as_deref(), Some("ydotool"));
+        assert_eq!(caps.screenshot.backend.as_deref(), Some("wlr-screencopy-native"));
+        assert_eq!(caps.pointer.backend.as_deref(), Some("wlr-virtual-pointer"));
         assert_eq!(caps.keyboard.backend.as_deref(), Some("ydotool"));
         assert_eq!(caps.type_text.backend.as_deref(), Some("ydotool"));
         assert!(caps.clipboard_read.available);
@@ -704,6 +726,7 @@ mod tests {
     #[test]
     fn ydotool_without_uinput_or_daemon_is_unavailable_with_reason() {
         let mut p = wl_probe();
+        p.protocols.wlr_virtual_pointer = Capability::unavailable("test: no wlr pointer");
         p.uinput_writable = Some(false);
         let caps = evaluate_probe(&p);
         assert!(!caps.pointer.available);
@@ -713,6 +736,7 @@ mod tests {
         assert_eq!(caps.keyboard.backend.as_deref(), Some("wtype"));
 
         let mut p = wl_probe();
+        p.protocols.wlr_virtual_pointer = Capability::unavailable("test: no wlr pointer");
         p.ydotool_daemon_socket = false;
         let caps = evaluate_probe(&p);
         assert!(!caps.pointer.available);
@@ -722,6 +746,7 @@ mod tests {
     #[test]
     fn missing_tools_are_reported_not_guessed() {
         let mut p = wl_probe();
+        p.protocols = WaylandProtocols::default();
         p.tools.clear();
         p.uinput_writable = None;
         p.ydotool_daemon_socket = false;
@@ -843,15 +868,15 @@ interface: 'zwp_virtual_keyboard_manager_v1'
         let mut probe = wl_probe();
         probe.cli_tools_disabled = true;
         let caps = evaluate_probe(&probe);
-        assert!(!caps.screenshot.available);
-        assert!(!caps.pointer.available);
+        // Native wlroots protocols remain usable; only CLI-backed capabilities
+        // are disabled by the CLI switch.
+        assert_eq!(caps.screenshot.backend.as_deref(), Some("wlr-screencopy-native"));
+        assert_eq!(caps.pointer.backend.as_deref(), Some("wlr-virtual-pointer"));
         assert!(!caps.keyboard.available);
         assert!(!caps.type_text.available);
         assert!(!caps.clipboard_read.available);
         assert!(!caps.clipboard_write.available);
         for capability in [
-            &caps.screenshot,
-            &caps.pointer,
             &caps.keyboard,
             &caps.type_text,
             &caps.clipboard_read,

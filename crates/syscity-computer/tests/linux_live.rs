@@ -30,7 +30,7 @@ use syscity_computer::platform_linux::X11ComputerAdapter;
 use syscity_computer::{
     ActionEffect, AxAction, ClickTarget, ComputerAdapter, DeliveryMode, DesktopAction,
     HitTestResult, IsolationTarget, MouseButton, Point, PreflightRequest, PreflightVerdict, Rung,
-    UiElement,
+    ScrollDirection, UiElement,
 };
 
 fn command_on_path(name: &str) -> bool {
@@ -340,6 +340,232 @@ fn live_wayland_probe_reports_honest_capabilities_when_available() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn live_wayland_native_wlroots_capture_and_pointer() {
+    use base64::Engine as _;
+    use syscity_computer::platform_linux::WaylandComputerAdapter;
+
+    let caps = wayland::probe();
+    let has_display = caps
+        .wayland_display
+        .as_deref()
+        .is_some_and(|display| !display.trim().is_empty());
+    if !has_display {
+        skip_live(
+            "SYSCITY_REQUIRE_LIVE_WAYLAND",
+            "live wlroots Wayland test: WAYLAND_DISPLAY is not set. Run under Sway or another              wlroots compositor that advertises wlr-screencopy and wlr-virtual-pointer."
+                .to_string(),
+        );
+        return;
+    }
+    if caps.screenshot.backend.as_deref() != Some("wlr-screencopy-native")
+        || caps.pointer.backend.as_deref() != Some("wlr-virtual-pointer")
+    {
+        skip_live(
+            "SYSCITY_REQUIRE_LIVE_WAYLAND",
+            format!(
+                "live wlroots Wayland test: compositor did not advertise the native wlroots                  protocols ({})",
+                caps.diagnostics()
+            ),
+        );
+        return;
+    }
+
+    let dir = tempfile::tempdir().expect("Wayland live temp dir");
+    let adapter = WaylandComputerAdapter::new(Arc::new(NativePlatformBackend::new(dir.path())));
+    // Map a real Wayland client before capturing: a headless compositor with
+    // no committed window may have produced no output frame yet, which would
+    // leave wlr-screencopy waiting for damage.
+    let state_dir = tempfile::tempdir().expect("Wayland fixture state dir");
+    let state_path = state_dir.path().join("wayland-gtk.log");
+    let _fixture = spawn_gtk_wayland_fixture(&state_path);
+    wait_state(&state_path, "ready covered=false", Duration::from_secs(10));
+
+    let shot = adapter
+        .screenshot(None)
+        .await
+        .expect("native wlroots screencopy");
+    assert!(shot.width > 0 && shot.height > 0, "{shot:?}");
+    let png = base64::engine::general_purpose::STANDARD
+        .decode(&shot.base64)
+        .expect("native screenshot base64");
+    assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"), "native screenshot must be PNG");
+    println!("[LIVE WAYLAND] native screencopy {}x{}", shot.width, shot.height);
+    // The fixture overlay fills the whole client surface; the output centre
+    // stays inside it even if the compositor adds a small tile border/titlebar.
+    let center = Point::new((shot.width / 2) as i32, (shot.height / 2) as i32);
+
+    let region = adapter
+        .screenshot(Some(syscity_computer::Rect::new(0, 0, 32, 24)))
+        .await
+        .expect("native wlroots screencopy region");
+    assert_eq!((region.width, region.height), (32, 24));
+
+    let moved = adapter
+        .execute(DesktopAction::PointerMove { to: Point::new(20, 20) })
+        .await
+        .expect("native virtual pointer move");
+    assert!(moved.success, "native virtual pointer move failed: {moved:?}");
+    println!("[LIVE WAYLAND] native virtual pointer move ok");
+
+    let observable_click = adapter
+        .execute(DesktopAction::Click {
+            target: ClickTarget::Coordinate(center),
+            button: MouseButton::Left,
+        })
+        .await
+        .expect("native Wayland click GTK fixture");
+    assert!(observable_click.success, "native Wayland click failed: {observable_click:?}");
+    wait_state(&state_path, "mouse_down", Duration::from_secs(3));
+    wait_state(&state_path, "mouse_up", Duration::from_secs(3));
+
+    let observable_drag = adapter
+        .execute(DesktopAction::Drag {
+            from: ClickTarget::Coordinate(center),
+            to: ClickTarget::Coordinate(Point::new(center.x + 40, center.y + 10)),
+            duration_ms: None,
+            steps: None,
+        })
+        .await
+        .expect("native Wayland drag GTK fixture");
+    assert!(observable_drag.success, "native Wayland drag failed: {observable_drag:?}");
+    wait_state(&state_path, "mouse_dragged", Duration::from_secs(3));
+
+    let observable_scroll = adapter
+        .execute(DesktopAction::Scroll {
+            target: ClickTarget::Coordinate(center),
+            direction: ScrollDirection::Down,
+            amount: 1,
+        })
+        .await
+        .expect("native Wayland scroll GTK fixture");
+    assert!(observable_scroll.success, "native Wayland scroll failed: {observable_scroll:?}");
+    println!("[LIVE WAYLAND] observable native GTK pointer click/drag and scroll delivery ok");
+}
+
+/// Live multi-toolkit isolation: GTK and Qt fixtures run at the same time and
+/// each PID-scoped read/action reaches only its own application tree.
+#[tokio::test]
+async fn live_linux_multi_app_atspi_isolation() {
+    if !cfg!(target_os = "linux") {
+        skip_live(
+            "SYSCITY_REQUIRE_LIVE_X11",
+            format!("multi-app AT-SPI live test needs Linux, host is {}", std::env::consts::OS),
+        );
+        return;
+    }
+    if std::env::var("DISPLAY")
+        .ok()
+        .filter(|d| !d.trim().is_empty())
+        .is_none()
+    {
+        skip_live(
+            "SYSCITY_REQUIRE_LIVE_X11",
+            "multi-app AT-SPI test: DISPLAY is not set".to_string(),
+        );
+        return;
+    }
+    let atspi_problems = AtspiEnvironment::from_env().problems();
+    if !atspi_problems.is_empty() {
+        skip_live(
+            "SYSCITY_REQUIRE_LIVE_ATSPI",
+            format!("multi-app AT-SPI prerequisites missing: {}", atspi_problems.join("; ")),
+        );
+        return;
+    }
+    if !command_on_path("python3") || !python_has_qt() {
+        skip_live(
+            "SYSCITY_REQUIRE_LIVE_QT",
+            "multi-app AT-SPI test: python3 cannot import PyQt5/PyQt6".to_string(),
+        );
+        return;
+    }
+    let native = LinuxNativeBackend::connect();
+    if !native.is_available() {
+        skip_live(
+            "SYSCITY_REQUIRE_LIVE_X11",
+            format!(
+                "multi-app AT-SPI test: native X11 backend unavailable: {}",
+                native
+                    .diagnostics()
+                    .error
+                    .as_deref()
+                    .unwrap_or("no reason reported")
+            ),
+        );
+        return;
+    }
+    let workspace = tempfile::tempdir().expect("multi-app adapter workspace");
+    let adapter = X11ComputerAdapter::with_native(
+        Arc::new(NativePlatformBackend::new(workspace.path())),
+        Arc::new(native),
+        Arc::new(ObservationTracker::new()),
+    );
+    let state_dir = tempfile::tempdir().expect("multi-app state dir");
+    let gtk_state = state_dir.path().join("gtk.log");
+    let qt_state = state_dir.path().join("qt.log");
+    let gtk_fixture = spawn_gtk_fixture(&gtk_state, false);
+    let qt_fixture = spawn_qt_fixture(&qt_state);
+    let gtk_pid = gtk_fixture.0.id().to_string();
+    let qt_pid = qt_fixture.0.id().to_string();
+    wait_state(&gtk_state, "ready covered=false", Duration::from_secs(10));
+    wait_state(&qt_state, "ready pid=", Duration::from_secs(10));
+    let (_, _, worker_ready) = restart_shared_atspi_worker();
+    assert!(worker_ready, "replacement AT-SPI worker did not become ready");
+
+    let gtk_selectors = [gtk_pid.clone()];
+    let qt_selectors = [qt_pid.clone(), "SyscityQtFixture".to_string()];
+    let gtk_tree = wait_app_label(&adapter, &gtk_selectors, "Press Me", &gtk_state).await;
+    assert!(find_label(&gtk_tree, "Press Me").is_some());
+    assert!(
+        find_label(&gtk_tree, "Qt Press Me").is_none(),
+        "GTK root leaked Qt controls: {}",
+        describe_tree(&gtk_tree, 0)
+    );
+    let qt_tree = wait_app_label(&adapter, &qt_selectors, "Qt Press Me", &qt_state).await;
+    assert!(find_label(&qt_tree, "Qt Press Me").is_some());
+    assert!(
+        find_label(&qt_tree, "Press Me").is_none(),
+        "Qt root leaked GTK controls: {}",
+        describe_tree(&qt_tree, 0)
+    );
+
+    let qt_button = find_label(&qt_tree, "Qt Press Me").expect("Qt button");
+    let qt_target = adapter
+        .resolve_target(&ClickTarget::ElementId(qt_button.id.clone()))
+        .await
+        .expect("resolve Qt button in multi-app tree");
+    let qt_pressed = adapter
+        .perform_ax_action(&qt_target, AxAction::Press)
+        .await
+        .expect("Qt AT-SPI Press in multi-app test");
+    assert!(qt_pressed.success, "Qt Press failed: {qt_pressed:?}");
+    wait_state(&qt_state, "qt_press count=1", Duration::from_secs(3));
+    assert!(
+        !gtk_state.exists() || !read_state(&gtk_state).contains("press count="),
+        "Qt action must not reach the GTK application"
+    );
+
+    let gtk_tree = wait_app_label(&adapter, &gtk_selectors, "Press Me", &gtk_state).await;
+    let gtk_button = find_label(&gtk_tree, "Press Me").expect("GTK button");
+    let gtk_target = adapter
+        .resolve_target(&ClickTarget::ElementId(gtk_button.id.clone()))
+        .await
+        .expect("resolve GTK button in multi-app tree");
+    let gtk_pressed = adapter
+        .perform_ax_action(&gtk_target, AxAction::Press)
+        .await
+        .expect("GTK AT-SPI Press in multi-app test");
+    assert!(gtk_pressed.success, "GTK Press failed: {gtk_pressed:?}");
+    wait_state(&gtk_state, "press count=1", Duration::from_secs(3));
+    assert!(
+        !read_state(&qt_state).contains("qt_press count=2"),
+        "GTK action must not reach the Qt application"
+    );
+    println!("[LIVE LINUX] multi-app GTK/Qt AT-SPI isolation ok");
+}
+
 #[test]
 fn live_atspi_worker_handshakes_or_reports_skip_reason() {
     let env = syscity_computer::platform_linux::atspi_worker::AtspiEnvironment::from_env();
@@ -373,6 +599,7 @@ fn live_atspi_worker_handshakes_or_reports_skip_reason() {
 }
 
 const GTK_FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/gtk_fixture.py");
+const QT_FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/qt_fixture.py");
 
 struct FixtureProcess(Child);
 
@@ -400,6 +627,36 @@ fn python_has_gtk() -> bool {
         .is_ok_and(|status| status.success())
 }
 
+fn python_has_qt() -> bool {
+    Command::new("python3")
+        .args([
+            "-c",
+            "try:\n    from PyQt6 import QtWidgets\nexcept ImportError:\n    from PyQt5 import QtWidgets",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+fn spawn_qt_fixture(state: &Path) -> FixtureProcess {
+    let mut command = Command::new("python3");
+    command
+        .arg(QT_FIXTURE)
+        .arg("--state")
+        .arg(state)
+        .env_remove("NO_AT_BRIDGE")
+        .env("QT_LINUX_ACCESSIBILITY_ALWAYS_ON", "1")
+        .env("QT_ACCESSIBILITY", "1")
+        .env("QT_LOGGING_RULES", "qt.accessibility*=true")
+        .env("GNOME_ACCESSIBILITY", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit());
+    FixtureProcess(command.spawn().expect("spawn Qt fixture"))
+}
+
 fn spawn_gtk_fixture(state: &Path, cover: bool) -> FixtureProcess {
     let mut command = Command::new("python3");
     command
@@ -417,6 +674,61 @@ fn spawn_gtk_fixture(state: &Path, cover: bool) -> FixtureProcess {
     FixtureProcess(command.spawn().expect("spawn GTK fixture"))
 }
 
+#[cfg(target_os = "linux")]
+fn spawn_gtk_wayland_fixture(state: &Path) -> FixtureProcess {
+    let mut command = Command::new("python3");
+    command
+        .arg(GTK_FIXTURE)
+        .arg("--state")
+        .arg(state)
+        .arg("--undecorated")
+        .arg("--pointer-overlay")
+        .env("GDK_BACKEND", "wayland")
+        .env_remove("DISPLAY")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit());
+    FixtureProcess(command.spawn().expect("spawn Wayland GTK fixture"))
+}
+
+fn has_truncated(roots: &[UiElement]) -> bool {
+    roots
+        .iter()
+        .any(|element| element.truncated || has_truncated(&element.children))
+}
+
+async fn wait_app_label(
+    adapter: &X11ComputerAdapter,
+    selectors: &[String],
+    label: &str,
+    state_path: &Path,
+) -> Vec<UiElement> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut errors: Vec<String> = Vec::new();
+    loop {
+        for selector in selectors {
+            match adapter.read_ui_tree(Some(selector)).await {
+                Ok(roots) if find_label(&roots, label).is_some() => return roots,
+                Ok(roots) => {
+                    errors.push(format!("{selector}: label missing: {}", describe_tree(&roots, 0)))
+                }
+                Err(error) => errors.push(format!("{selector}: {error}")),
+            }
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "fixture tree/label {label:?} did not appear: {}; state={:?}",
+                errors
+                    .last()
+                    .map(String::as_str)
+                    .unwrap_or("no read attempt"),
+                read_state(state_path)
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+}
+
 fn read_state(path: &Path) -> String {
     fs::read_to_string(path).unwrap_or_default()
 }
@@ -430,6 +742,36 @@ fn wait_state(path: &Path, needle: &str, timeout: Duration) -> String {
         }
         if Instant::now() >= deadline {
             panic!("timed out waiting for fixture state {needle:?}; state={text:?}");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn restart_shared_atspi_worker() -> (u64, u64, bool) {
+    use syscity_computer::platform_linux::atspi_worker::ProcessWorkerTransport;
+
+    let before = shared_service().generation();
+    let transport = ProcessWorkerTransport::spawn().expect("spawn replacement AT-SPI worker");
+    let readiness = shared_service().restart(Box::new(transport));
+    let after = shared_service().generation();
+    (before, after, readiness.ready)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn restart_shared_atspi_worker() -> (u64, u64, bool) {
+    unreachable!("AT-SPI worker restart is only called on Linux")
+}
+
+fn wait_state_count(path: &Path, needle: &str, expected: usize, timeout: Duration) -> String {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let text = read_state(path);
+        if text.matches(needle).count() >= expected {
+            return text;
+        }
+        if Instant::now() >= deadline {
+            panic!("timed out waiting for {expected} occurrence(s) of {needle:?}; state={text:?}");
         }
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -592,6 +934,84 @@ async fn live_gtk_fixture_actions_atspi_and_occlusion() {
     wait_state(&state_path, "press count=1", Duration::from_secs(2));
     println!("[LIVE GTK] AT-SPI Press ok");
 
+    let roots = wait_fixture_label(&adapter, &target_pid, "Input Field", &state_path).await;
+    let input_field = find_label(&roots, "Input Field").expect("Input Field for focus");
+    let focus_target = adapter
+        .resolve_target(&ClickTarget::ElementId(input_field.id.clone()))
+        .await
+        .expect("resolve AT-SPI focus target");
+    let focused = adapter
+        .perform_ax_action(&focus_target, AxAction::Focus)
+        .await
+        .expect("AT-SPI Focus result");
+    assert!(focused.success, "AT-SPI Focus failed: {focused:?}");
+    wait_state(&state_path, "focus input", Duration::from_secs(2));
+    println!("[LIVE GTK] AT-SPI Focus ok");
+
+    let roots = wait_fixture_label(&adapter, &target_pid, "Deep Press", &state_path).await;
+    let deep_button = find_label(&roots, "Deep Press").expect("Deep Press button");
+    let deep_target = adapter
+        .resolve_target(&ClickTarget::ElementId(deep_button.id.clone()))
+        .await
+        .expect("resolve deep AT-SPI button");
+    let deep_pressed = adapter
+        .perform_ax_action(&deep_target, AxAction::Press)
+        .await
+        .expect("AT-SPI deep Press result");
+    assert!(deep_pressed.success, "AT-SPI deep Press failed: {deep_pressed:?}");
+    wait_state(&state_path, "deep press", Duration::from_secs(2));
+    println!("[LIVE GTK] deep tree readback/Press ok");
+
+    let roots = wait_fixture_label(&adapter, &target_pid, "Deep Truncated Tree", &state_path).await;
+    assert!(
+        has_truncated(&roots),
+        "bounded AT-SPI tree must mark the depth cut: {}",
+        describe_tree(&roots, 0)
+    );
+    assert!(
+        find_label(&roots, "Too Deep").is_none(),
+        "bounded AT-SPI tree must not include nodes below max_depth: {}",
+        describe_tree(&roots, 0)
+    );
+    println!("[LIVE GTK] bounded depth truncation marking ok");
+
+    let roots = wait_fixture_label(&adapter, &target_pid, "Select One", &state_path).await;
+    let select_one = find_label(&roots, "Select One").expect("Select One row");
+    let select_one_target = adapter
+        .resolve_target(&ClickTarget::ElementId(select_one.id.clone()))
+        .await
+        .expect("resolve Select One row");
+    let selected = adapter
+        .perform_ax_action(&select_one_target, AxAction::Select)
+        .await
+        .expect("AT-SPI Select result");
+    assert!(selected.success, "AT-SPI Select failed: {selected:?}");
+
+    let roots = wait_fixture_label(&adapter, &target_pid, "Select Two", &state_path).await;
+    let select_two = find_label(&roots, "Select Two").expect("Select Two row");
+    let select_two_target = adapter
+        .resolve_target(&ClickTarget::ElementId(select_two.id.clone()))
+        .await
+        .expect("resolve Select Two row");
+    let added = adapter
+        .perform_ax_action(&select_two_target, AxAction::AddToSelection)
+        .await
+        .expect("AT-SPI AddToSelection result");
+    assert!(added.success, "AT-SPI AddToSelection failed: {added:?}");
+
+    let roots = wait_fixture_label(&adapter, &target_pid, "Select One", &state_path).await;
+    let select_one = find_label(&roots, "Select One").expect("Select One row for remove");
+    let select_one_target = adapter
+        .resolve_target(&ClickTarget::ElementId(select_one.id.clone()))
+        .await
+        .expect("resolve Select One row for remove");
+    let removed = adapter
+        .perform_ax_action(&select_one_target, AxAction::RemoveFromSelection)
+        .await
+        .expect("AT-SPI RemoveFromSelection result");
+    assert!(removed.success, "AT-SPI RemoveFromSelection failed: {removed:?}");
+    println!("[LIVE GTK] AT-SPI selection actions ok");
+
     let password = find_protected(&roots).expect("protected password entry in AT-SPI tree");
     let password_target = adapter
         .resolve_target(&ClickTarget::ElementId(password.id.clone()))
@@ -613,6 +1033,34 @@ async fn live_gtk_fixture_actions_atspi_and_occlusion() {
         read_state(&state_path)
     );
     println!("[LIVE GTK] protected control refused");
+
+    let roots = wait_fixture_label(&adapter, &target_pid, "Toggle Option", &state_path).await;
+    let toggle = find_label(&roots, "Toggle Option").expect("Toggle Option check box");
+    let toggle_target = adapter
+        .resolve_target(&ClickTarget::ElementId(toggle.id.clone()))
+        .await
+        .expect("resolve AT-SPI toggle target");
+    let toggled = adapter
+        .perform_ax_action(&toggle_target, AxAction::Toggle)
+        .await
+        .expect("AT-SPI Toggle result");
+    assert!(toggled.success, "AT-SPI Toggle failed: {toggled:?}");
+    wait_state(&state_path, "toggle active=true", Duration::from_secs(2));
+    println!("[LIVE GTK] AT-SPI Toggle ok");
+
+    let roots = wait_fixture_label(&adapter, &target_pid, "Input Field", &state_path).await;
+    let input_field = find_label(&roots, "Input Field").expect("Input Field entry");
+    let input_target = adapter
+        .resolve_target(&ClickTarget::ElementId(input_field.id.clone()))
+        .await
+        .expect("resolve AT-SPI input target");
+    let set_value = adapter
+        .perform_ax_action(&input_target, AxAction::SetValue { value: "semantic".to_string() })
+        .await
+        .expect("AT-SPI SetValue result");
+    assert!(set_value.success, "AT-SPI SetValue failed: {set_value:?}");
+    wait_state(&state_path, "text=semantic", Duration::from_secs(2));
+    println!("[LIVE GTK] AT-SPI SetValue ok");
 
     let rename = find_label(&roots, "Rename Target").expect("Rename Target button");
     let rename_center = rename.center().expect("rename center");
@@ -640,6 +1088,72 @@ async fn live_gtk_fixture_actions_atspi_and_occlusion() {
     assert!(clicked.success, "renamed button click failed: {clicked:?}");
     wait_state(&state_path, "press count=2", Duration::from_secs(2));
 
+    let roots = wait_fixture_label(&adapter, &target_pid, "Drag Area", &state_path).await;
+    let interaction = find_label(&roots, "Drag Area").expect("Drag Area control");
+    let interaction_center = interaction.center().expect("interaction center");
+
+    let left_presses = read_state(&state_path)
+        .matches("mouse_down button=1")
+        .count();
+    let double = adapter
+        .execute(DesktopAction::DoubleClick {
+            target: ClickTarget::Coordinate(interaction_center),
+            button: MouseButton::Left,
+        })
+        .await
+        .expect("XTest double click Interaction Area");
+    assert!(double.success, "double click failed: {double:?}");
+    // GTK may coalesce the second press into a GDK double-click event rather
+    // than delivering two ordinary button-press callbacks. The XTest backend's
+    // two click pairs are asserted in x11_input::tests; the live check only
+    // requires that the double-click dispatch reached the fixture.
+    wait_state_count(&state_path, "mouse_down button=1", left_presses + 1, Duration::from_secs(3));
+    println!("[LIVE GTK] XTest double click ok");
+
+    let right = adapter
+        .execute(DesktopAction::Click {
+            target: ClickTarget::Coordinate(interaction_center),
+            button: MouseButton::Right,
+        })
+        .await
+        .expect("XTest right click Interaction Area");
+    assert!(right.success, "right click failed: {right:?}");
+    wait_state(&state_path, "mouse_down button=3", Duration::from_secs(3));
+
+    let middle = adapter
+        .execute(DesktopAction::Click {
+            target: ClickTarget::Coordinate(interaction_center),
+            button: MouseButton::Middle,
+        })
+        .await
+        .expect("XTest middle click Interaction Area");
+    assert!(middle.success, "middle click failed: {middle:?}");
+    wait_state(&state_path, "mouse_down button=2", Duration::from_secs(3));
+    println!("[LIVE GTK] XTest right/middle click ok");
+
+    let scrolled = adapter
+        .execute(DesktopAction::Scroll {
+            target: ClickTarget::Coordinate(interaction_center),
+            direction: ScrollDirection::Down,
+            amount: 2,
+        })
+        .await
+        .expect("XTest scroll Interaction Area");
+    assert!(scrolled.success, "scroll failed: {scrolled:?}");
+    wait_state_count(&state_path, "scroll direction=down", 2, Duration::from_secs(3));
+    println!("[LIVE GTK] XTest wheel ok");
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let hotkey = adapter
+        .execute(DesktopAction::KeyPress {
+            keys: vec!["ctrl".to_string(), "a".to_string()],
+        })
+        .await
+        .expect("XTest ctrl+a");
+    assert!(hotkey.success, "hotkey failed: {hotkey:?}");
+    wait_state(&state_path, "key name=a ctrl=true", Duration::from_secs(3));
+    println!("[LIVE GTK] XTest hotkey ok");
+
     let entry = find_label(&roots, "Input Field").expect("Input Field entry");
     let entry_center = entry.center().expect("entry center");
     let focused = adapter
@@ -655,6 +1169,8 @@ async fn live_gtk_fixture_actions_atspi_and_occlusion() {
         .execute(DesktopAction::Type {
             text: "xyz".to_string(),
             target: None,
+            replace: false,
+            interval_ms: None,
         })
         .await
         .expect("XTest type");
@@ -664,18 +1180,42 @@ async fn live_gtk_fixture_actions_atspi_and_occlusion() {
 
     let drag = find_label(&roots, "Drag Area").expect("Drag Area control");
     let drag_center = drag.center().expect("drag center");
+    let mouse_ups = read_state(&state_path).matches("mouse_up").count();
     let dragged = adapter
         .execute(DesktopAction::Drag {
             from: ClickTarget::Coordinate(drag_center),
             to: ClickTarget::Coordinate(Point::new(drag_center.x + 60, drag_center.y + 5)),
+            duration_ms: None,
+            steps: None,
         })
         .await
         .expect("XTest drag");
     assert!(dragged.success, "drag failed: {dragged:?}");
-    let drag_state = wait_state(&state_path, "mouse_up", Duration::from_secs(3));
+    let drag_state =
+        wait_state_count(&state_path, "mouse_up", mouse_ups + 1, Duration::from_secs(3));
     assert!(drag_state.contains("mouse_down"), "missing mouse_down: {drag_state:?}");
     assert!(drag_state.contains("mouse_dragged"), "missing mouse_dragged: {drag_state:?}");
     println!("[LIVE GTK] XTest drag ok");
+
+    let (before_generation, after_generation, ready) = restart_shared_atspi_worker();
+    assert!(ready, "replacement AT-SPI worker did not become ready");
+    assert!(
+        after_generation > before_generation,
+        "AT-SPI worker restart must advance generation: {before_generation} -> {after_generation}"
+    );
+    let roots = wait_fixture_label(&adapter, &target_pid, "Press Me Changed", &state_path).await;
+    let button = find_label(&roots, "Press Me Changed").expect("button after AT-SPI restart");
+    let ax_target = adapter
+        .resolve_target(&ClickTarget::ElementId(button.id.clone()))
+        .await
+        .expect("resolve AT-SPI button after restart");
+    let pressed = adapter
+        .perform_ax_action(&ax_target, AxAction::Press)
+        .await
+        .expect("AT-SPI Press after worker restart");
+    assert!(pressed.success, "AT-SPI Press after restart failed: {pressed:?}");
+    wait_state(&state_path, "press count=3", Duration::from_secs(3));
+    println!("[LIVE GTK] AT-SPI worker restart/generation ok");
     drop(target);
 
     // ── Separate cover process: real EWMH stacking occlusion refusal ──
@@ -704,7 +1244,7 @@ async fn live_gtk_fixture_actions_atspi_and_occlusion() {
     let binding = adapter.observation_binding().expect("observation binding");
     let button = find_label(&roots, "Press Me").expect("Press Me button");
     let center = button.center().expect("button center");
-    let target = adapter
+    let occluded_target = adapter
         .resolve_target(&ClickTarget::ElementId(button.id.clone()))
         .await
         .expect("resolve occluded target");
@@ -713,7 +1253,7 @@ async fn live_gtk_fixture_actions_atspi_and_occlusion() {
             target: ClickTarget::Coordinate(center),
             button: MouseButton::Left,
         },
-        target: Some(target),
+        target: Some(occluded_target),
         binding: Some(binding.clone()),
         expected_epoch: adapter.mutation_epoch(),
         current_epoch: Some(adapter.mutation_epoch()),
@@ -743,4 +1283,105 @@ async fn live_gtk_fixture_actions_atspi_and_occlusion() {
         "preflight refusal must not dispatch input"
     );
     println!("[LIVE GTK] separate-process occlusion refused");
+}
+
+/// Live Qt5 AT-SPI qualification: a non-GTK toolkit's accessible tree and
+/// semantic Press action must work through the same adapter path.
+#[tokio::test]
+async fn live_qt_fixture_atspi_tree_and_press() {
+    if !cfg!(target_os = "linux") {
+        skip_live(
+            "SYSCITY_REQUIRE_LIVE_X11",
+            format!("Qt fixture live test needs Linux, host is {}", std::env::consts::OS),
+        );
+        return;
+    }
+    if std::env::var("DISPLAY")
+        .ok()
+        .filter(|d| !d.trim().is_empty())
+        .is_none()
+    {
+        skip_live("SYSCITY_REQUIRE_LIVE_X11", "Qt fixture test: DISPLAY is not set".to_string());
+        return;
+    }
+    let atspi_env = AtspiEnvironment::from_env();
+    let atspi_problems = atspi_env.problems();
+    if !atspi_problems.is_empty() {
+        skip_live(
+            "SYSCITY_REQUIRE_LIVE_ATSPI",
+            format!("Qt fixture test: AT-SPI prerequisites missing: {}", atspi_problems.join("; ")),
+        );
+        return;
+    }
+    if !command_on_path("python3") || !python_has_qt() {
+        skip_live(
+            "SYSCITY_REQUIRE_LIVE_QT",
+            "Qt fixture test: python3 cannot import PyQt5".to_string(),
+        );
+        return;
+    }
+    let native = LinuxNativeBackend::connect();
+    if !native.is_available() {
+        skip_live(
+            "SYSCITY_REQUIRE_LIVE_X11",
+            format!(
+                "Qt fixture test: native X11 backend unavailable: {}",
+                native
+                    .diagnostics()
+                    .error
+                    .as_deref()
+                    .unwrap_or("no reason reported")
+            ),
+        );
+        return;
+    }
+    let workspace = tempfile::tempdir().expect("Qt fixture adapter workspace");
+    let adapter = X11ComputerAdapter::with_native(
+        Arc::new(NativePlatformBackend::new(workspace.path())),
+        Arc::new(native),
+        Arc::new(ObservationTracker::new()),
+    );
+    let state_dir = tempfile::tempdir().expect("Qt fixture state dir");
+    let state_path = state_dir.path().join("qt.log");
+    let fixture = spawn_qt_fixture(&state_path);
+    let fixture_pid = fixture.0.id().to_string();
+    wait_state(&state_path, "ready pid=", Duration::from_secs(10));
+    let (_, _, worker_ready) = restart_shared_atspi_worker();
+    assert!(worker_ready, "replacement AT-SPI worker did not become ready");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut errors: Vec<String> = Vec::new();
+    let roots = 'roots: loop {
+        for selector in [fixture_pid.as_str(), "SyscityQtFixture", "python3"] {
+            match adapter.read_ui_tree(Some(selector)).await {
+                Ok(roots) if find_label(&roots, "Qt Press Me").is_some() => break 'roots roots,
+                Ok(roots) => {
+                    errors.push(format!("{selector}: label missing: {}", describe_tree(&roots, 0)))
+                }
+                Err(error) => errors.push(format!("{selector}: {error}")),
+            }
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "Qt fixture tree/label did not appear: {}; state={:?}",
+                errors
+                    .last()
+                    .map(String::as_str)
+                    .unwrap_or("no read attempt"),
+                read_state(&state_path)
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    };
+    let button = find_label(&roots, "Qt Press Me").expect("Qt Press Me button");
+    let target = adapter
+        .resolve_target(&ClickTarget::ElementId(button.id.clone()))
+        .await
+        .expect("resolve Qt AT-SPI button");
+    let pressed = adapter
+        .perform_ax_action(&target, AxAction::Press)
+        .await
+        .expect("Qt AT-SPI Press result");
+    assert!(pressed.success, "Qt AT-SPI Press failed: {pressed:?}");
+    wait_state(&state_path, "qt_press count=1", Duration::from_secs(3));
+    println!("[LIVE QT] AT-SPI tree readback and Press ok");
 }

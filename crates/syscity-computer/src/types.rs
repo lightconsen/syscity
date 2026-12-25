@@ -825,6 +825,11 @@ pub fn base64_bytes(base64: &str) -> Option<Vec<u8>> {
         .ok()
 }
 
+/// Serde helper: skip serializing default-false flags.
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// Serde helper: default value for `#[serde(skip)]` timestamp fields.
 fn instant_now() -> std::time::Instant {
     std::time::Instant::now()
@@ -861,6 +866,24 @@ pub enum ClickTarget {
     ElementLabel(String),
     /// Find element by role, then by label.
     ElementRoleLabel { role: String, label: String },
+}
+
+/// Active IME composition state for the focused window.
+///
+/// On Windows this is read through IMM32 (`ImmGetCompositionStringW`) so a
+/// model can see the in-progress composition string, its cursor position, and
+/// the most recently committed result before deciding whether to accept,
+/// cancel, or keep typing. Platforms without an IME reader return `None`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ImeComposition {
+    /// Whether an IME is open for the focused window.
+    pub open: bool,
+    /// The in-progress composition string, if any.
+    pub composition: String,
+    /// Cursor position within `composition`, in UTF-16 code units.
+    pub cursor: u32,
+    /// The most recently committed IME result string, if any.
+    pub result: String,
 }
 
 /// A desktop action the agent wants to perform.
@@ -912,6 +935,22 @@ pub enum DesktopAction {
         text: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         target: Option<ClickTarget>,
+        /// Select the field's existing contents before typing, so the new
+        /// text replaces the value instead of appending to it.
+        #[serde(default, skip_serializing_if = "is_false")]
+        replace: bool,
+        /// Optional delay between typed characters, in milliseconds.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        interval_ms: Option<u64>,
+    },
+    /// Perform one explicit accessibility action on an element.
+    ///
+    /// Unlike a click or a typed value this does not walk a pixel/keyboard
+    /// fallback ladder: the caller asked for a semantic control action, so an
+    /// unsupported platform refuses instead of simulating something nearby.
+    Semantic {
+        target: ClickTarget,
+        action: AxAction,
     },
     /// Press key combination (e.g. ["ctrl", "c"]).
     KeyPress { keys: Vec<String> },
@@ -922,7 +961,18 @@ pub enum DesktopAction {
         amount: i32,
     },
     /// Drag from one point to another.
-    Drag { from: ClickTarget, to: ClickTarget },
+    ///
+    /// `duration_ms` spreads the gesture over time and `steps` asks for that
+    /// many intermediate motion events. Both are optional; without them the
+    /// adapter performs its default drag.
+    Drag {
+        from: ClickTarget,
+        to: ClickTarget,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        steps: Option<u32>,
+    },
     /// Read the accessibility UI tree of the active (or named) app.
     ReadUiTree { app: Option<String> },
     /// Launch an application.
@@ -992,7 +1042,49 @@ pub enum DesktopAction {
     },
 }
 
+/// Upper bounds for model-supplied gesture timing. They keep a single step
+/// from turning into an unbounded sleep while leaving room for slow human-like
+/// drags and deliberate inter-key delays.
+pub const MAX_DRAG_DURATION_MS: u64 = 60_000;
+pub const MAX_DRAG_STEPS: u32 = 500;
+pub const MAX_TYPE_INTERVAL_MS: u64 = 5_000;
+
 impl DesktopAction {
+    /// Reject timing options that are negative-like (zero steps) or outside
+    /// the bounded ranges, before any platform process is started.
+    pub fn option_error(&self) -> Option<String> {
+        match self {
+            DesktopAction::Drag { duration_ms, steps, .. } => {
+                if let Some(ms) = duration_ms {
+                    if *ms > MAX_DRAG_DURATION_MS {
+                        return Some(format!(
+                            "drag duration_ms {ms} exceeds the {MAX_DRAG_DURATION_MS} ms bound"
+                        ));
+                    }
+                }
+                if let Some(steps) = steps {
+                    if *steps == 0 || *steps > MAX_DRAG_STEPS {
+                        return Some(format!(
+                            "drag steps {steps} must be between 1 and {MAX_DRAG_STEPS}"
+                        ));
+                    }
+                }
+                None
+            }
+            DesktopAction::Type { interval_ms, .. } => {
+                if let Some(ms) = interval_ms {
+                    if *ms > MAX_TYPE_INTERVAL_MS {
+                        return Some(format!(
+                            "type interval_ms {ms} exceeds the {MAX_TYPE_INTERVAL_MS} ms bound"
+                        ));
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
     /// Whether acting on this needs the one input handle a display has.
     ///
     /// A machine has one pointer and one focus. Two tasks injecting input at
@@ -1067,15 +1159,41 @@ impl Rung {
 
 /// A native accessibility action to perform on an element.
 ///
-/// These map onto the platform's own action vocabulary: `AXPress` /
-/// UIA `Invoke` / AT-SPI `doAction("click")`, and the value-setting action
-/// that lets a text field be filled without keystrokes.
+/// These map onto the platform's own action vocabulary rather than guessed
+/// pointer gestures. A provider advertises the actions it can actually carry;
+/// an unsupported action is refused, never simulated with a nearby click.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AxAction {
     /// Press the element as its control type understands it.
     Press,
-    /// Set the element's value (text fields, editable combos).
+    /// Invoke the element's primary action where the platform distinguishes it.
+    Invoke,
+    /// Toggle a checkable/openable control.
+    Toggle,
+    /// Select an item.
+    Select,
+    /// Add an item to a multi-selection.
+    AddToSelection,
+    /// Remove an item from a multi-selection.
+    RemoveFromSelection,
+    /// Expand an expandable control.
+    Expand,
+    /// Collapse a collapsible control.
+    Collapse,
+    /// Increment a range or spin control.
+    Increment,
+    /// Decrement a range or spin control.
+    Decrement,
+    /// Open a control's context/menu action.
+    ShowMenu,
+    /// Scroll the element through its native scroll action.
+    ///
+    /// Direction-specific provider actions map to `scroll_up`, `scroll_down`,
+    /// `scroll_left` and `scroll_right`; a platform that exposes no semantic
+    /// scroll action refuses instead of injecting wheel input.
+    Scroll { direction: ScrollDirection },
+    /// Set the element's value (text fields, editable combos, range values).
     SetValue { value: String },
     /// Give the element keyboard focus.
     Focus,
@@ -1086,8 +1204,73 @@ impl AxAction {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Press => "press",
+            Self::Invoke => "invoke",
+            Self::Toggle => "toggle",
+            Self::Select => "select",
+            Self::AddToSelection => "add_to_selection",
+            Self::RemoveFromSelection => "remove_from_selection",
+            Self::Expand => "expand",
+            Self::Collapse => "collapse",
+            Self::Increment => "increment",
+            Self::Decrement => "decrement",
+            Self::ShowMenu => "show_menu",
+            Self::Scroll { direction: ScrollDirection::Up } => "scroll_up",
+            Self::Scroll {
+                direction: ScrollDirection::Down,
+            } => "scroll_down",
+            Self::Scroll {
+                direction: ScrollDirection::Left,
+            } => "scroll_left",
+            Self::Scroll {
+                direction: ScrollDirection::Right,
+            } => "scroll_right",
             Self::SetValue { .. } => "set_value",
             Self::Focus => "focus",
+        }
+    }
+
+    /// Parse a wire action name plus optional value.
+    pub fn from_name(name: &str, value: Option<String>) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+            "press" => Some(Self::Press),
+            "invoke" => Some(Self::Invoke),
+            "toggle" => Some(Self::Toggle),
+            "select" => Some(Self::Select),
+            "add_to_selection" | "add_selection" => Some(Self::AddToSelection),
+            "remove_from_selection" | "remove_selection" => Some(Self::RemoveFromSelection),
+            "expand" => Some(Self::Expand),
+            "collapse" => Some(Self::Collapse),
+            "increment" => Some(Self::Increment),
+            "decrement" => Some(Self::Decrement),
+            "show_menu" | "showmenu" | "menu" => Some(Self::ShowMenu),
+            "scroll_up" | "scrollup" => Some(Self::Scroll { direction: ScrollDirection::Up }),
+            "scroll_down" | "scrolldown" => Some(Self::Scroll {
+                direction: ScrollDirection::Down,
+            }),
+            "scroll_left" | "scrollleft" => Some(Self::Scroll {
+                direction: ScrollDirection::Left,
+            }),
+            "scroll_right" | "scrollright" => Some(Self::Scroll {
+                direction: ScrollDirection::Right,
+            }),
+            "scroll" => {
+                value.and_then(|direction| match direction.trim().to_ascii_lowercase().as_str() {
+                    "up" => Some(Self::Scroll { direction: ScrollDirection::Up }),
+                    "down" => Some(Self::Scroll {
+                        direction: ScrollDirection::Down,
+                    }),
+                    "left" => Some(Self::Scroll {
+                        direction: ScrollDirection::Left,
+                    }),
+                    "right" => Some(Self::Scroll {
+                        direction: ScrollDirection::Right,
+                    }),
+                    _ => None,
+                })
+            }
+            "set_value" | "set_text" => value.map(|value| Self::SetValue { value }),
+            "focus" => Some(Self::Focus),
+            _ => None,
         }
     }
 
@@ -1114,12 +1297,36 @@ impl AxAction {
                 "activate",
                 "toggle",
             ],
+            Self::Invoke => &["AXPress", "Invoke", "activate", "invoke"],
+            Self::Toggle => &["AXPress", "Toggle", "check", "toggle"],
+            Self::Select => &["SelectionItem", "select"],
+            Self::AddToSelection => &["SelectionItem", "add_to_selection", "add-selection"],
+            Self::RemoveFromSelection => {
+                &["SelectionItem", "remove_from_selection", "remove-selection"]
+            }
+            Self::Expand => &["ExpandCollapse", "expand"],
+            Self::Collapse => &["ExpandCollapse", "collapse"],
+            Self::Increment => &["AXIncrement", "increment"],
+            Self::Decrement => &["AXDecrement", "decrement"],
+            Self::ShowMenu => &["AXShowMenu", "show-menu", "show_menu", "showmenu"],
+            Self::Scroll { .. } => &[
+                "Scroll",
+                "scroll_up",
+                "scroll-up",
+                "scroll_down",
+                "scroll-down",
+                "scroll_left",
+                "scroll-left",
+                "scroll_right",
+                "scroll-right",
+            ],
             Self::SetValue { .. } => &[
                 // macOS
                 "AXValueChanged",
                 "AXConfirm",
                 // UIA patterns
                 "Value",
+                "RangeValue",
                 "ExpandCollapse",
                 "Text",
                 // AT-SPI
@@ -2017,6 +2224,9 @@ pub struct HeldInputState {
     /// Human-readable cleanup reason carried by legacy checkpoints.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// Wall-clock time the held record was last reserved, in Unix milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded_at_ms: Option<u64>,
 }
 
 impl HeldInputState {
@@ -2051,6 +2261,7 @@ impl HeldInputState {
         self.owner = owner;
         self.backend = backend;
         self.cleanup = CleanupState::Pending;
+        self.recorded_at_ms = Some(ObservationBinding::now_ms());
         if let Some(key) = key {
             if !self.keys.contains(&key) {
                 self.keys.push(key);
@@ -2068,6 +2279,13 @@ impl HeldInputState {
         self.keys.clear();
         self.buttons.clear();
         self.cleanup = CleanupState::Completed;
+        self.recorded_at_ms = None;
+    }
+
+    /// Age of this held record at `now_ms`, when it carries a timestamp.
+    pub fn age_ms(&self, now_ms: u64) -> Option<u64> {
+        self.recorded_at_ms
+            .map(|recorded| now_ms.saturating_sub(recorded))
     }
 
     /// Mark a cleanup attempt failed or unknown; input stays blocked.
@@ -2966,6 +3184,8 @@ mod tests {
             DesktopAction::Type {
                 text: "x".to_string(),
                 target: None,
+                replace: false,
+                interval_ms: None,
             },
             DesktopAction::KeyPress {
                 keys: vec!["cmd".to_string(), "s".to_string()],
@@ -2973,6 +3193,8 @@ mod tests {
             DesktopAction::Drag {
                 from: ClickTarget::Coordinate(Point::new(1, 2)),
                 to: ClickTarget::Coordinate(Point::new(3, 4)),
+                duration_ms: None,
+                steps: None,
             },
             DesktopAction::Scroll {
                 target: ClickTarget::Coordinate(Point::new(1, 2)),
@@ -3018,6 +3240,63 @@ mod tests {
         ] {
             assert!(!action.needs_input_lock(), "{action:?} must not serialise the batch");
         }
+    }
+
+    #[test]
+    fn drag_and_type_option_bounds_are_enforced() {
+        let base_from = ClickTarget::Coordinate(Point::new(1, 2));
+        let base_to = ClickTarget::Coordinate(Point::new(3, 4));
+        let ok = DesktopAction::Drag {
+            from: base_from.clone(),
+            to: base_to.clone(),
+            duration_ms: Some(500),
+            steps: Some(10),
+        };
+        assert!(ok.option_error().is_none());
+        let too_long = DesktopAction::Drag {
+            from: base_from.clone(),
+            to: base_to.clone(),
+            duration_ms: Some(MAX_DRAG_DURATION_MS + 1),
+            steps: Some(1),
+        };
+        assert!(too_long.option_error().is_some());
+        let zero_steps = DesktopAction::Drag {
+            from: base_from,
+            to: base_to,
+            duration_ms: None,
+            steps: Some(0),
+        };
+        assert!(zero_steps.option_error().is_some());
+        let fast = DesktopAction::Type {
+            text: "x".into(),
+            target: None,
+            replace: true,
+            interval_ms: Some(MAX_TYPE_INTERVAL_MS + 1),
+        };
+        assert!(fast.option_error().is_some());
+    }
+
+    #[test]
+    fn semantic_scroll_parses_all_direction_spellings() {
+        for (name, value, expected) in [
+            ("scroll_up", None, ScrollDirection::Up),
+            ("scroll-down", None, ScrollDirection::Down),
+            ("scroll_left", None, ScrollDirection::Left),
+            ("scroll_right", None, ScrollDirection::Right),
+            ("scroll", Some("up".to_string()), ScrollDirection::Up),
+            ("scroll", Some("DOWN".to_string()), ScrollDirection::Down),
+            ("scroll", Some("left".to_string()), ScrollDirection::Left),
+            ("scroll", Some("right".to_string()), ScrollDirection::Right),
+        ] {
+            assert_eq!(
+                AxAction::from_name(name, value),
+                Some(AxAction::Scroll { direction: expected }),
+                "{name}"
+            );
+        }
+        assert_eq!(AxAction::from_name("scroll", None), None);
+        assert_eq!(AxAction::from_name("scroll", Some("sideways".to_string())), None);
+        assert_eq!(AxAction::Scroll { direction: ScrollDirection::Up }.as_str(), "scroll_up");
     }
 
     #[test]

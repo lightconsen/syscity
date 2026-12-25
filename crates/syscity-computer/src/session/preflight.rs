@@ -86,6 +86,7 @@ pub(super) fn action_needs_fresh_observation(action: &DesktopAction) -> bool {
         action,
         DesktopAction::Click { .. }
             | DesktopAction::DoubleClick { .. }
+            | DesktopAction::Semantic { .. }
             | DesktopAction::Hover { .. }
             | DesktopAction::PointerMove { .. }
             | DesktopAction::Type { .. }
@@ -504,6 +505,7 @@ impl ComputerSession {
             | DesktopAction::DoubleClick { target, .. }
             | DesktopAction::Type { target: Some(target), .. }
             | DesktopAction::Scroll { target, .. }
+            | DesktopAction::Semantic { target, .. }
             | DesktopAction::Drag { from: target, .. } => {
                 self.adapter.resolve_target(target).await.ok()
             }
@@ -1038,6 +1040,7 @@ fn action_name(action: &DesktopAction) -> &'static str {
         DesktopAction::ClipboardSet { .. } => "clipboard_set",
         DesktopAction::PointerMove { .. } => "pointer_move",
         DesktopAction::ReadUiTree { .. } => "read_ui_tree",
+        DesktopAction::Semantic { .. } => "semantic",
         DesktopAction::LaunchApp { .. } => "launch_app",
         DesktopAction::ActivateWindow { .. } => "activate_window",
         DesktopAction::Wait { .. } => "wait",
@@ -1108,6 +1111,7 @@ pub fn batch_lane(action: &DesktopAction) -> Option<&'static str> {
         | DesktopAction::Type { .. }
         | DesktopAction::KeyPress { .. }
         | DesktopAction::Scroll { .. }
+        | DesktopAction::Semantic { .. }
         | DesktopAction::Drag { .. } => Some("desktop-input"),
         _ => None,
     }

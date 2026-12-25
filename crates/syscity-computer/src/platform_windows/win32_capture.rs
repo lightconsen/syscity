@@ -30,7 +30,10 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_SDK_VERSION,
     D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
 };
-use windows::Win32::Graphics::Dxgi::Common::DXGI_MODE_ROTATION_IDENTITY;
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_MODE_ROTATION_IDENTITY, DXGI_MODE_ROTATION_ROTATE180, DXGI_MODE_ROTATION_ROTATE270,
+    DXGI_MODE_ROTATION_ROTATE90,
+};
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, IDXGIAdapter, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput, IDXGIOutput1,
     IDXGIOutputDuplication, IDXGIResource, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_SESSION_DISCONNECTED,
@@ -44,13 +47,14 @@ use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemIntero
 use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
 
 use crate::platform_windows::capture::{
-    bgra_to_rgba, composite_capture_tiles, now_unix_ms, plan_capture_tiles, BackendStatus,
-    CaptureBackendKind, CaptureError, CaptureProvider, CaptureRequest, CaptureTilePlan,
-    CursorCapture, RawCapture, VirtualDesktop, MAX_CAPTURE_PIXELS,
+    bgra_to_rgba, composite_capture_tiles, encode_png_rgba, now_unix_ms, plan_capture_tiles,
+    BackendStatus, CaptureBackendKind, CaptureError, CaptureProvider, CaptureRequest,
+    CaptureTilePlan, CursorCapture, RawCapture, VirtualDesktop, MAX_CAPTURE_PIXELS,
 };
 use crate::platform_windows::win32::{
     display_for_region, monitor_handle_for_rect, probe_cursor, GdiCaptureProvider,
 };
+use crate::types::Screenshot;
 
 /// How long WGC waits for a first frame from a freshly started session.
 const WGC_FRAME_DEADLINE: Duration = Duration::from_millis(1500);
@@ -593,15 +597,18 @@ fn dxgi_capture_sync(
         })?;
         // SAFETY: duplication is live.
         let duplication_desc = unsafe { duplication.GetDesc() };
-        if duplication_desc.Rotation != DXGI_MODE_ROTATION_IDENTITY {
-            return Err(backend_failed(
-                backend,
-                format!(
-                    "DXGI output {} is rotated (rotation {:?}); refusing unrotated pixels",
-                    plan.display_id, duplication_desc.Rotation
-                ),
-            ));
-        }
+        let rotation_degrees = match duplication_desc.Rotation {
+            DXGI_MODE_ROTATION_IDENTITY => 0u16,
+            DXGI_MODE_ROTATION_ROTATE90 => 90,
+            DXGI_MODE_ROTATION_ROTATE180 => 180,
+            DXGI_MODE_ROTATION_ROTATE270 => 270,
+            other => {
+                return Err(backend_failed(
+                    backend,
+                    format!("DXGI output {} has unknown rotation {other:?}", plan.display_id),
+                ))
+            }
+        };
         let frame_result = acquire_dxgi_frame(&duplication, device, context);
         // Always release the acquired frame before returning, including on
         // copy/map failures.
@@ -611,6 +618,9 @@ fn dxgi_capture_sync(
         release.map_err(|error| {
             backend_failed(backend, win_error("IDXGIOutputDuplication::ReleaseFrame failed", error))
         })?;
+        let (width, height, rgba) =
+            super::capture::rotate_rgba_clockwise(width, height, &rgba, rotation_degrees)
+                .map_err(|detail| backend_failed(backend, detail))?;
         tiles.push((plan, width, height, rgba));
     }
     let rgba = composite_capture_tiles(region, &tiles)?;
@@ -680,6 +690,227 @@ fn acquire_dxgi_frame(
         .cast()
         .map_err(|error| win_error("IDXGIResource->ID3D11Texture2D failed", error))?;
     read_texture_rgba(device, context, &texture)
+}
+
+fn try_acquire_dxgi_frame(
+    duplication: &IDXGIOutputDuplication,
+    device: &ID3D11Device,
+    context: &ID3D11DeviceContext,
+    timeout_ms: u32,
+) -> Result<Option<(u32, u32, Vec<u8>)>, String> {
+    let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
+    let mut acquired: Option<IDXGIResource> = None;
+    // SAFETY: info and acquired are valid out pointers for the live
+    // duplication interface.
+    match unsafe { duplication.AcquireNextFrame(timeout_ms, &mut info, &mut acquired) } {
+        Ok(()) => {}
+        Err(error) if error.code() == DXGI_ERROR_WAIT_TIMEOUT => return Ok(None),
+        Err(error)
+            if error.code() == DXGI_ERROR_ACCESS_LOST
+                || error.code() == DXGI_ERROR_SESSION_DISCONNECTED =>
+        {
+            return Err(win_error("AcquireNextFrame lost desktop access", error));
+        }
+        Err(error) => return Err(win_error("AcquireNextFrame failed", error)),
+    }
+    let frame_result = (|| -> Result<(u32, u32, Vec<u8>), String> {
+        let Some(resource) = acquired else {
+            // SAFETY: duplication is live and the frame has been acquired.
+            let mapped = unsafe { duplication.MapDesktopSurface() }
+                .map_err(|error| win_error("MapDesktopSurface failed", error))?;
+            let copy = {
+                // SAFETY: duplication is live.
+                let desc = unsafe { duplication.GetDesc() };
+                map_desktop_surface(&mapped, desc.ModeDesc.Width, desc.ModeDesc.Height)
+            };
+            // SAFETY: paired with the successful MapDesktopSurface above.
+            let unmap = unsafe { duplication.UnMapDesktopSurface() };
+            let frame = copy?;
+            unmap.map_err(|error| win_error("UnMapDesktopSurface failed", error))?;
+            return Ok(frame);
+        };
+        resource
+            .cast::<ID3D11Texture2D>()
+            .map_err(|error| win_error("IDXGIResource->ID3D11Texture2D failed", error))
+            .and_then(|texture| read_texture_rgba(device, context, &texture))
+    })();
+    // SAFETY: duplication is live and the frame was acquired above.
+    let release = unsafe { duplication.ReleaseFrame() };
+    release.map_err(|error| win_error("IDXGIOutputDuplication::ReleaseFrame failed", error))?;
+    frame_result.map(Some)
+}
+
+struct DxgiStreamTile {
+    plan: CaptureTilePlan,
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    duplication: IDXGIOutputDuplication,
+    rotation_degrees: u16,
+    last: Option<(u32, u32, Vec<u8>)>,
+}
+
+fn dxgi_stream_setup(
+    desktop: VirtualDesktop,
+) -> Result<(crate::types::Rect, Vec<DxgiStreamTile>), String> {
+    let region = desktop.capture_rect(None);
+    let plans = plan_capture_tiles(&desktop, region).map_err(|error| error.detail())?;
+    let available = dxgi_enumerate_outputs()?;
+    if available.is_empty() {
+        return Err("no desktop-attached DXGI outputs are available".to_string());
+    }
+    let mut devices = DxgiDevices::new();
+    let mut tiles = Vec::with_capacity(plans.len());
+    for plan in plans {
+        let handle = monitor_handle_for_rect(plan.display_rect).ok_or_else(|| {
+            format!("no live HMONITOR matches display rect {:?}", plan.display_rect)
+        })?;
+        let entry = available
+            .iter()
+            .find(|entry| entry.monitor == handle)
+            .ok_or_else(|| format!("no DXGI output matches monitor 0x{handle:x}"))?;
+        let (device, context) = devices.for_adapter(&entry.adapter)?;
+        // SAFETY: device was created on the adapter that owns this output.
+        let duplication: IDXGIOutputDuplication =
+            unsafe { entry.output.DuplicateOutput(device) }
+                .map_err(|error| win_error("IDXGIOutput1::DuplicateOutput failed", error))?;
+        // SAFETY: duplication is live.
+        let desc = unsafe { duplication.GetDesc() };
+        let rotation_degrees = match desc.Rotation {
+            DXGI_MODE_ROTATION_IDENTITY => 0u16,
+            DXGI_MODE_ROTATION_ROTATE90 => 90,
+            DXGI_MODE_ROTATION_ROTATE180 => 180,
+            DXGI_MODE_ROTATION_ROTATE270 => 270,
+            other => return Err(format!("unknown DXGI rotation {other:?}")),
+        };
+        let initial = try_acquire_dxgi_frame(&duplication, device, context, 500)?;
+        let last = initial
+            .map(|(width, height, rgba)| {
+                super::capture::rotate_rgba_clockwise(width, height, &rgba, rotation_degrees)
+                    .map(|(w, h, rotated)| (w, h, rotated))
+            })
+            .transpose()?;
+        tiles.push(DxgiStreamTile {
+            plan,
+            device: device.clone(),
+            context: context.clone(),
+            duplication,
+            rotation_degrees,
+            last,
+        });
+    }
+    Ok((region, tiles))
+}
+
+fn dxgi_stream_run(
+    region: crate::types::Rect,
+    tiles: &mut [DxgiStreamTile],
+    tx: &tokio::sync::mpsc::Sender<Screenshot>,
+) -> Result<(), String> {
+    let interval = Duration::from_millis(120);
+    let mut last_emit = Instant::now() - interval;
+    let mut changed = true;
+    loop {
+        if tx.is_closed() {
+            break;
+        }
+        for tile in tiles.iter_mut() {
+            match try_acquire_dxgi_frame(&tile.duplication, &tile.device, &tile.context, 0)? {
+                Some((width, height, rgba)) => {
+                    let (width, height, rgba) = super::capture::rotate_rgba_clockwise(
+                        width,
+                        height,
+                        &rgba,
+                        tile.rotation_degrees,
+                    )?;
+                    tile.last = Some((width, height, rgba));
+                    changed = true;
+                }
+                None => {}
+            }
+        }
+        let now = Instant::now();
+        if changed || now.duration_since(last_emit) >= interval {
+            let frame_tiles: Vec<(CaptureTilePlan, u32, u32, Vec<u8>)> = tiles
+                .iter()
+                .filter_map(|tile| {
+                    tile.last
+                        .as_ref()
+                        .map(|(w, h, rgba)| (tile.plan.clone(), *w, *h, rgba.clone()))
+                })
+                .collect();
+            if !frame_tiles.is_empty() {
+                let rgba = composite_capture_tiles(region, &frame_tiles)
+                    .map_err(|error| error.detail())?;
+                let png = encode_png_rgba(region.width, region.height, &rgba)
+                    .map_err(|error| error.detail())?;
+                use base64::Engine as _;
+                let shot = Screenshot::new(
+                    base64::engine::general_purpose::STANDARD.encode(png),
+                    region.width,
+                    region.height,
+                );
+                if let Err(error) = tx.try_send(shot) {
+                    if !matches!(error, tokio::sync::mpsc::error::TrySendError::Closed(_)) {
+                        tracing::trace!("[computer] DXGI frame stream dropped a frame");
+                    }
+                }
+            }
+            last_emit = now;
+            changed = false;
+        }
+        thread::sleep(Duration::from_millis(16));
+    }
+    Ok(())
+}
+
+/// Start a continuous DXGI Desktop Duplication frame stream for the full
+/// virtual desktop. The receiver yields a new PNG frame when the desktop
+/// changes and at least every ~120 ms while idle.
+pub fn start_dxgi_frame_stream(
+    desktop: VirtualDesktop,
+) -> Result<tokio::sync::mpsc::Receiver<Screenshot>, String> {
+    let (tx, rx) = tokio::sync::mpsc::channel(2);
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+    let handle = thread::Builder::new()
+        .name("dxgi-frame-stream".to_string())
+        .spawn(move || match dxgi_stream_setup(desktop) {
+            Ok((region, mut tiles)) => {
+                if let Err(error) = ready_tx.send(Ok(())) {
+                    tracing::debug!("[computer] DXGI frame stream init receiver closed: {error}");
+                    return;
+                }
+                if let Err(error) = dxgi_stream_run(region, &mut tiles, &tx) {
+                    tracing::debug!("[computer] DXGI frame stream stopped: {error}");
+                }
+            }
+            Err(error) => {
+                tracing::debug!("[computer] DXGI frame stream setup failed: {error}");
+                if let Err(send_error) = ready_tx.send(Err(error)) {
+                    tracing::debug!(
+                        "[computer] DXGI frame stream error receiver closed: {send_error}"
+                    );
+                }
+            }
+        })
+        .map_err(|error| format!("failed to spawn DXGI frame stream thread: {error}"))?;
+    match ready_rx.recv() {
+        Ok(Ok(())) => {
+            drop(handle);
+            Ok(rx)
+        }
+        Ok(Err(error)) => {
+            if let Err(join_error) = handle.join() {
+                tracing::debug!(
+                    "[computer] DXGI frame stream setup thread panicked: {join_error:?}"
+                );
+            }
+            Err(error)
+        }
+        Err(error) => {
+            tracing::debug!("[computer] DXGI frame stream exited before setup: {error}");
+            Err("DXGI frame stream thread exited before initialization".to_string())
+        }
+    }
 }
 
 fn map_desktop_surface(

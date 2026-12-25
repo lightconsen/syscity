@@ -39,6 +39,7 @@ const PREFLIGHT_TIMEOUT: Duration = Duration::from_millis(4000);
 pub(crate) struct SnapshotMeta {
     pub app_pid: Option<i32>,
     pub window_number: Option<u64>,
+    pub process_generation: Option<u64>,
 }
 
 /// One window in the on-screen window list, in front-to-back order.
@@ -66,6 +67,7 @@ pub(crate) struct FocusedApp {
     pub pid: Option<i32>,
     pub name: Option<String>,
     pub window_number: Option<u64>,
+    pub process_generation: Option<u64>,
 }
 
 /// Platform queries the evaluation needs. The production implementation is
@@ -97,6 +99,7 @@ impl PreflightProbe for NativePreflightProbe {
                     pid: app.pid,
                     name: app.name,
                     window_number: app.window_number,
+                    process_generation: app.process_generation,
                 })
             })
             .map_err(ax_probe_error)
@@ -268,6 +271,39 @@ pub(crate) fn evaluate_preflight(
                     .to_string(),
             };
             return Ok(refuse("focus_changed", recovery, current_app, None));
+        }
+        let expected_generation = binding
+            .process_generation
+            .or_else(|| snapshot.and_then(|snapshot| snapshot.process_generation));
+        if let (Some(expected), Some(actual)) =
+            (expected_generation, current.as_ref().and_then(|app| app.process_generation))
+        {
+            if expected != actual {
+                return Ok(refuse(
+                    "focus_changed",
+                    "the frontmost process identity changed since this observation (the PID may                      have been reused); re-observe the screen before acting",
+                    current_app,
+                    None,
+                ));
+            }
+        }
+        let expected_window = binding
+            .window_number
+            .or_else(|| snapshot.and_then(|snapshot| snapshot.window_number));
+        if let (Some(expected), Some(actual)) =
+            (expected_window, current.as_ref().and_then(|app| app.window_number))
+        {
+            if expected != actual {
+                return Ok(refuse(
+                    "focus_changed",
+                    format!(
+                        "the focused window changed from #{expected} to #{actual} since this \
+                         observation — re-observe the screen before acting"
+                    ),
+                    current_app,
+                    None,
+                ));
+            }
         }
     }
 
@@ -793,6 +829,7 @@ mod tests {
                     pid: Some(100),
                     name: Some("Notes".to_string()),
                     window_number: Some(55),
+                    process_generation: Some(1_700_000_000),
                 })),
                 hit: Mutex::new(Some(ax::AxPointElement {
                     role: "AXButton".to_string(),
@@ -888,6 +925,7 @@ mod tests {
             Some(SnapshotMeta {
                 app_pid: Some(100),
                 window_number: Some(55),
+                process_generation: Some(1_700_000_000),
             }),
         )
         .unwrap();
@@ -963,6 +1001,7 @@ mod tests {
     fn focus_moving_to_another_app_is_refused_with_current_app() {
         let probe = FakeProbe::healthy();
         *probe.focused.lock().unwrap() = Some(FocusedApp {
+            process_generation: None,
             pid: Some(200),
             name: Some("Safari".to_string()),
             window_number: Some(77),
@@ -977,9 +1016,41 @@ mod tests {
     }
 
     #[test]
+    fn focused_window_change_and_process_reuse_are_refused() {
+        let probe = FakeProbe::healthy();
+        *probe.focused.lock().unwrap() = Some(FocusedApp {
+            pid: Some(100),
+            name: Some("Notes".to_string()),
+            window_number: Some(77),
+            process_generation: Some(1_700_000_000),
+        });
+        let refusal = assert_refused(
+            evaluate_preflight(&click_request(Rung::Pixel), &all_granted(), &probe, None).unwrap(),
+            "focus_changed",
+        );
+        assert!(refusal.recovery.contains("focused window"), "{}", refusal.recovery);
+
+        let probe = FakeProbe::healthy();
+        *probe.focused.lock().unwrap() = Some(FocusedApp {
+            pid: Some(100),
+            name: Some("Notes".to_string()),
+            window_number: Some(55),
+            process_generation: Some(1_700_000_001),
+        });
+        let mut req = click_request(Rung::Pixel);
+        req.binding.as_mut().unwrap().process_generation = Some(1_700_000_000);
+        let refusal = assert_refused(
+            evaluate_preflight(&req, &all_granted(), &probe, None).unwrap(),
+            "focus_changed",
+        );
+        assert!(refusal.recovery.contains("process identity"), "{}", refusal.recovery);
+    }
+
+    #[test]
     fn background_delivery_does_not_require_frontmost_focus() {
         let probe = FakeProbe::healthy();
         *probe.focused.lock().unwrap() = Some(FocusedApp {
+            process_generation: None,
             pid: Some(200),
             name: Some("Safari".to_string()),
             window_number: Some(77),

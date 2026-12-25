@@ -639,8 +639,10 @@ cargo test -p syscity-computer --all-features --test windows_fixture_live -- --i
 ```
 
 It launches `tests/fixtures/windows_fixture.ps1`, then exercises native capture
-+ `screenshot_fresh`, out-of-process UIA tree read/Press, protected password
-refusal, real `SendInput` click/type/drag, and killing/restarting
++ `screenshot_fresh`, out-of-process UIA tree read/Press/Toggle/SetValue,
+protected password refusal, real `SendInput` click/type/drag, native clipboard
+roundtrip, window move/resize/geometry, minimize/maximize/activate state,
+secondary-window activate/close, and killing/restarting
 `syscity-uia-worker.exe` before issuing a fresh UIA Press. The full
 scenario-to-test map is in
 [computer-use-test-matrix.md](computer-use-test-matrix.md). Hosted-runner

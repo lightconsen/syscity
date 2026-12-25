@@ -28,6 +28,14 @@ impl ComputerSession {
         if matches!(action, DesktopAction::Hover { .. } | DesktopAction::PointerMove { .. }) {
             return vec![Rung::Pixel];
         }
+        if let DesktopAction::Semantic { target, .. } = action {
+            if matches!(target, ClickTarget::Coordinate(_)) {
+                return Vec::new();
+            }
+            // Explicit semantic actions have no pixel/keyboard fallback: a
+            // caller that asked for Toggle/Expand must not get a nearby click.
+            return vec![Rung::AxAction];
+        }
         let target = match action {
             DesktopAction::Click { target, .. }
             | DesktopAction::DoubleClick { target, .. }
@@ -317,7 +325,8 @@ impl ComputerSession {
         let target = match action {
             DesktopAction::Click { target, .. }
             | DesktopAction::DoubleClick { target, .. }
-            | DesktopAction::Type { target: Some(target), .. } => target,
+            | DesktopAction::Type { target: Some(target), .. }
+            | DesktopAction::Semantic { target, .. } => target,
             _ => return None,
         };
         if matches!(target, ClickTarget::Coordinate(_)) {
@@ -408,12 +417,41 @@ impl ComputerSession {
             .unwrap_or_else(|_| Err(ComputerError::BudgetExhausted("dispatch".to_string())))
     }
 
+    /// Type through the adapter, preserving replace/interval options when
+    /// present. The plain path keeps the convenience method so adapters with
+    /// no option handling still answer the common case.
+    async fn type_with_options(
+        &self,
+        text: &str,
+        replace: bool,
+        interval_ms: Option<u64>,
+    ) -> crate::Result<ActionResult> {
+        if replace || interval_ms.is_some() {
+            return self
+                .adapter
+                .execute(DesktopAction::Type {
+                    text: text.to_string(),
+                    target: None,
+                    replace,
+                    interval_ms,
+                })
+                .await;
+        }
+        self.adapter.type_text(text).await
+    }
+
     pub(super) async fn dispatch_inner(
         &self,
         action: &DesktopAction,
         rung: Rung,
     ) -> crate::Result<ActionResult> {
         match (rung, action) {
+            (Rung::AxAction, DesktopAction::Semantic { target, action }) => {
+                let resolved = self.adapter.resolve_target(target).await?;
+                self.adapter
+                    .perform_ax_action(&resolved, action.clone())
+                    .await
+            }
             (Rung::AxAction, DesktopAction::Click { target, .. })
             | (Rung::AxAction, DesktopAction::DoubleClick { target, .. }) => {
                 let resolved = self.adapter.resolve_target(target).await?;
@@ -423,7 +461,7 @@ impl ComputerSession {
             }
             // Setting the value needs neither focus nor keystrokes, and it
             // cannot land in the wrong field.
-            (Rung::AxAction, DesktopAction::Type { text, target: Some(target) }) => {
+            (Rung::AxAction, DesktopAction::Type { text, target: Some(target), .. }) => {
                 let resolved = self.adapter.resolve_target(target).await?;
                 self.adapter
                     .perform_ax_action(&resolved, crate::AxAction::SetValue { value: text.clone() })
@@ -432,7 +470,15 @@ impl ComputerSession {
             // Click into the field, then type. The click is what makes the
             // keystrokes land in this field and nowhere else; if it fails, the
             // keyboard rung is not a safe answer, so stop the ladder here.
-            (Rung::Pixel, DesktopAction::Type { text, target: Some(target) }) => {
+            (
+                Rung::Pixel,
+                DesktopAction::Type {
+                    text,
+                    target: Some(target),
+                    replace,
+                    interval_ms,
+                },
+            ) => {
                 let resolved = self.adapter.resolve_target(target).await?;
                 let point = resolved.coordinates()?;
                 let focus = self
@@ -445,10 +491,10 @@ impl ComputerSession {
                         focus.message
                     )));
                 }
-                self.adapter.type_text(text).await
+                self.type_with_options(text, *replace, *interval_ms).await
             }
-            (Rung::Keyboard, DesktopAction::Type { text, .. }) => {
-                self.adapter.type_text(text).await
+            (Rung::Keyboard, DesktopAction::Type { text, replace, interval_ms, .. }) => {
+                self.type_with_options(text, *replace, *interval_ms).await
             }
             // The keyboard rung operates on whatever already has focus — the
             // pixel rung in front of it is what put focus there. Which key
@@ -490,7 +536,8 @@ impl ComputerSession {
             DesktopAction::Click { target, .. } | DesktopAction::DoubleClick { target, .. } => {
                 target
             }
-            DesktopAction::Type { target: Some(target), .. } => target,
+            DesktopAction::Type { target: Some(target), .. }
+            | DesktopAction::Semantic { target, .. } => target,
             _ => return None,
         };
         self.adapter.resolve_target(target).await.ok()
@@ -617,7 +664,8 @@ impl ComputerSession {
             | DesktopAction::DoubleClick { target, .. }
             | DesktopAction::Hover { target }
             | DesktopAction::Scroll { target, .. }
-            | DesktopAction::Type { target: Some(target), .. } => target,
+            | DesktopAction::Type { target: Some(target), .. }
+            | DesktopAction::Semantic { target, .. } => target,
             _ => return false,
         };
         let Ok(resolved) = self.adapter.resolve_target(target).await else {

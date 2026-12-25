@@ -727,28 +727,33 @@ mod tests {
     async fn test_save_jobs_fails_on_readonly_path() {
         let jobs: Arc<RwLock<HashMap<String, CronJob>>> = Arc::new(RwLock::new(HashMap::new()));
         let dir = tempfile::tempdir().expect("tempdir");
-        let subdir = dir.path().join("locked");
-        std::fs::create_dir(&subdir).unwrap();
-        let path = subdir.join("cron_jobs.json");
-
-        // Make the *parent directory* read-only so save_jobs cannot create the
-        // tmp file (atomic write writes to <path>.tmp first, then renames).
-        // We use the directory rather than just the file because rename(2)
-        // ignores the destination file's permissions and only checks the
-        // directory's write bit.
-        let mut perms = std::fs::metadata(&subdir).unwrap().permissions();
-        perms.set_readonly(true);
-        std::fs::set_permissions(&subdir, perms).unwrap();
+        let path = if cfg!(windows) {
+            // Windows ignores the read-only attribute for directory creation;
+            // make the parent a regular file so creating <path>.tmp fails.
+            let blocker = dir.path().join("not-a-directory");
+            std::fs::write(&blocker, "x").unwrap();
+            blocker.join("cron_jobs.json")
+        } else {
+            let subdir = dir.path().join("locked");
+            std::fs::create_dir(&subdir).unwrap();
+            let mut perms = std::fs::metadata(&subdir).unwrap().permissions();
+            perms.set_readonly(true);
+            std::fs::set_permissions(&subdir, perms).unwrap();
+            subdir.join("cron_jobs.json")
+        };
 
         let result = CronScheduler::save_jobs(&jobs, &path).await;
 
-        // Restore write perms so the tempdir can be cleaned up.
-        let mut perms = std::fs::metadata(&subdir).unwrap().permissions();
-        #[allow(clippy::permissions_set_readonly_false)]
-        perms.set_readonly(false);
-        let _ = std::fs::set_permissions(&subdir, perms);
+        #[cfg(not(windows))]
+        {
+            let subdir = path.parent().unwrap();
+            let mut perms = std::fs::metadata(subdir).unwrap().permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            perms.set_readonly(false);
+            let _ = std::fs::set_permissions(subdir, perms);
+        }
 
-        assert!(result.is_err(), "save_jobs should fail when the target directory is read-only");
+        assert!(result.is_err(), "save_jobs should fail when the target path cannot be created");
     }
 
     /// M3: save_jobs writes via a tmp file + rename, and on success leaves no

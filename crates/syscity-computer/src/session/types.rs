@@ -290,6 +290,10 @@ pub struct SessionConfig {
     /// `None` disables read-back even when `read_back` names installed models;
     /// the embedding application supplies its engine here.
     pub read_back_ocr: Option<Arc<dyn crate::ocr::ReadBackOcr>>,
+    /// Maximum age of a pending held-input record before the session attempts
+    /// a cleanup pass. `None` disables age-based reaping; `Some(120_000)`
+    /// bounds any uncertain hold to two minutes.
+    pub held_input_max_age_ms: Option<u64>,
 }
 
 impl Default for SessionConfig {
@@ -308,6 +312,7 @@ impl Default for SessionConfig {
             approved_by: String::new(),
             conversation_id: String::new(),
             read_back_ocr: None,
+            held_input_max_age_ms: Some(120_000),
         }
     }
 }

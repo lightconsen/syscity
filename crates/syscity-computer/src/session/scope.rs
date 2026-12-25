@@ -121,11 +121,12 @@ impl ComputerSession {
         action: &DesktopAction,
     ) -> Vec<(Option<String>, Option<crate::app_scope::AppTargetIdentity>)> {
         let targets: Vec<&ClickTarget> = match action {
-            DesktopAction::Drag { from, to } => vec![from, to],
+            DesktopAction::Drag { from, to, .. } => vec![from, to],
             DesktopAction::Click { target, .. }
             | DesktopAction::DoubleClick { target, .. }
             | DesktopAction::Hover { target }
-            | DesktopAction::Scroll { target, .. } => vec![target],
+            | DesktopAction::Scroll { target, .. }
+            | DesktopAction::Semantic { target, .. } => vec![target],
             DesktopAction::Type { target: Some(target), .. } => vec![target],
             _ => Vec::new(),
         };
@@ -161,7 +162,8 @@ impl ComputerSession {
             DesktopAction::Click { target, .. }
             | DesktopAction::DoubleClick { target, .. }
             | DesktopAction::Hover { target }
-            | DesktopAction::Scroll { target, .. } => {
+            | DesktopAction::Scroll { target, .. }
+            | DesktopAction::Semantic { target, .. } => {
                 if let ClickTarget::Coordinate(point) = target {
                     push_point(*point);
                 }
@@ -172,7 +174,7 @@ impl ComputerSession {
                 Some(_) => {}
             },
             DesktopAction::KeyPress { .. } => receivers.push(self.adapter.active_app_identity()),
-            DesktopAction::Drag { from, to } => {
+            DesktopAction::Drag { from, to, .. } => {
                 for target in [from, to] {
                     if let ClickTarget::Coordinate(point) = target {
                         push_point(*point);
@@ -194,11 +196,12 @@ impl ComputerSession {
     /// caller said where it meant to act, and nothing corroborated it.
     pub(super) async fn claimed_apps(&self, action: &DesktopAction) -> Vec<Claim> {
         let targets: Vec<&ClickTarget> = match action {
-            DesktopAction::Drag { from, to } => vec![from, to],
+            DesktopAction::Drag { from, to, .. } => vec![from, to],
             DesktopAction::Click { target, .. }
             | DesktopAction::DoubleClick { target, .. }
             | DesktopAction::Hover { target }
-            | DesktopAction::Scroll { target, .. } => vec![target],
+            | DesktopAction::Scroll { target, .. }
+            | DesktopAction::Semantic { target, .. } => vec![target],
             DesktopAction::Type { target: Some(target), .. } => vec![target],
             _ => Vec::new(),
         };
@@ -264,7 +267,8 @@ impl ComputerSession {
             DesktopAction::Click { target, .. }
             | DesktopAction::DoubleClick { target, .. }
             | DesktopAction::Hover { target }
-            | DesktopAction::Scroll { target, .. } => {
+            | DesktopAction::Scroll { target, .. }
+            | DesktopAction::Semantic { target, .. } => {
                 if let ClickTarget::Coordinate(point) = target {
                     unnamed_parts += 1;
                     receivers.push(self.adapter.application_at(*point).await);
@@ -288,7 +292,7 @@ impl ComputerSession {
                 unnamed_parts += 1;
                 receivers.push(self.adapter.active_app().await);
             }
-            DesktopAction::Drag { from, to } => {
+            DesktopAction::Drag { from, to, .. } => {
                 for target in [from, to] {
                     if let ClickTarget::Coordinate(point) = target {
                         unnamed_parts += 1;

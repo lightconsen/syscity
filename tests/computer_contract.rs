@@ -572,6 +572,28 @@ async fn a_protected_target_is_refused_without_leaking_its_value() {
     );
 }
 
+/// An explicit semantic action goes only through the accessibility rung: no
+/// pixel click or keyboard fallback may stand in for a control action.
+#[tokio::test]
+async fn a_semantic_action_uses_only_the_ax_rung() {
+    let adapter = Arc::new(ContractAdapter::new(ENABLED, true));
+    let outcome = session(adapter.clone())
+        .execute(DesktopAction::Semantic {
+            target: ClickTarget::ElementId("live-save".to_string()),
+            action: syscity::computer::AxAction::Toggle,
+        })
+        .await
+        .expect("semantic outcome");
+    assert_eq!(
+        adapter.delivered(),
+        vec![format!("ax:{:?}", syscity::computer::AxAction::Toggle)],
+        "only the accessibility call may run"
+    );
+    let evidence = outcome.evidence.expect("evidence");
+    assert_eq!(evidence.rung, syscity::computer::Rung::AxAction);
+    assert_eq!(evidence.effect, ActionEffect::Unverifiable);
+}
+
 /// An action the delivery mode cannot carry is refused, not escalated into the
 /// foreground: the caller asked for background delivery for a reason.
 #[tokio::test]
@@ -1158,6 +1180,8 @@ async fn an_allowed_apps_typing_step_is_not_aimed_at_another_apps_window() {
         .execute(DesktopAction::Type {
             text: "hunter2".to_string(),
             target: Some(ClickTarget::ElementId("live-save".to_string())),
+            replace: false,
+            interval_ms: None,
         })
         .await
         .expect("a refusal is an outcome");

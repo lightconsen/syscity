@@ -820,8 +820,7 @@ fn bearer_test_key() -> (String, serde_json::Value) {
     use rsa::pkcs8::EncodePrivateKey as _;
     use rsa::traits::PublicKeyParts as _;
 
-    let private =
-        rsa::RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048).expect("generate a test key");
+    let private = rsa::PrivateKey::new(&mut rand::rng(), 2048).expect("generate a test key");
     let public = private.to_public_key();
 
     let pem = private
@@ -836,8 +835,8 @@ fn bearer_test_key() -> (String, serde_json::Value) {
             "use": "sig",
             "alg": "RS256",
             "kid": "test-key-1",
-            "n": b64(&public.n().to_bytes_be()),
-            "e": b64(&public.e().to_bytes_be()),
+            "n": b64(&public.n().to_be_bytes_trimmed_vartime()),
+            "e": b64(&public.e().to_be_bytes_trimmed_vartime()),
         }]
     });
 

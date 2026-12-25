@@ -89,54 +89,59 @@ pub async fn assert_navigation_allowed(url: &str, policy: &NavigationPolicy) -> 
         host_raw
     };
 
-    // Check blocked hostnames (supports wildcard: *.example.com)
-    if policy
-        .blocked_hostnames
-        .iter()
-        .any(|h| hostname_matches(h, host))
-    {
-        return Err(crate::ComputerError::Other(format!("Hostname '{}' is blocked", host)));
-    }
-
-    // Check IP literal or resolve hostname and check resolved IPs.
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        if !policy.allow_private && is_private_ip(ip) {
-            return Err(crate::ComputerError::Other(format!(
-                "Navigation to private IP '{}' is not allowed",
-                ip
-            )));
-        }
-    } else if !policy.allow_private {
-        // Resolve hostname and verify no resolved address is private
-        // (basic DNS rebinding mitigation). Non-fatal if resolution fails:
-        // the hostname-based blocklist/allowlist checks above already applied.
-        if let Ok(addrs) = lookup_host(format!("{}:80", host)).await {
-            for addr in addrs {
-                if is_private_ip(addr.ip()) {
-                    return Err(crate::ComputerError::Other(format!(
-                        "Hostname '{}' resolves to private IP '{}'",
-                        host,
-                        addr.ip()
-                    )));
-                }
-            }
-        } else {
-            debug!("Could not resolve hostname '{}' for SSRF check", host);
-        }
-    }
-
-    // Check allowlist (if specified, only allowlisted hosts are permitted;
-    // supports wildcard: *.example.com)
-    if !policy.allowed_hostnames.is_empty()
-        && !policy
-            .allowed_hostnames
+    // `about:blank` and other hostless documents have no origin to resolve or
+    // block; running DNS on an empty host differs by platform and can resolve
+    // to loopback on Windows.
+    if !host.is_empty() {
+        // Check blocked hostnames (supports wildcard: *.example.com)
+        if policy
+            .blocked_hostnames
             .iter()
             .any(|h| hostname_matches(h, host))
-    {
-        return Err(crate::ComputerError::Other(format!(
-            "Hostname '{}' is not in the allowed list",
-            host
-        )));
+        {
+            return Err(crate::ComputerError::Other(format!("Hostname '{}' is blocked", host)));
+        }
+
+        // Check IP literal or resolve hostname and check resolved IPs.
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            if !policy.allow_private && is_private_ip(ip) {
+                return Err(crate::ComputerError::Other(format!(
+                    "Navigation to private IP '{}' is not allowed",
+                    ip
+                )));
+            }
+        } else if !policy.allow_private {
+            // Resolve hostname and verify no resolved address is private
+            // (basic DNS rebinding mitigation). Non-fatal if resolution fails:
+            // the hostname-based blocklist/allowlist checks above already applied.
+            if let Ok(addrs) = lookup_host(format!("{}:80", host)).await {
+                for addr in addrs {
+                    if is_private_ip(addr.ip()) {
+                        return Err(crate::ComputerError::Other(format!(
+                            "Hostname '{}' resolves to private IP '{}'",
+                            host,
+                            addr.ip()
+                        )));
+                    }
+                }
+            } else {
+                debug!("Could not resolve hostname '{}' for SSRF check", host);
+            }
+        }
+
+        // Check allowlist (if specified, only allowlisted hosts are permitted;
+        // supports wildcard: *.example.com)
+        if !policy.allowed_hostnames.is_empty()
+            && !policy
+                .allowed_hostnames
+                .iter()
+                .any(|h| hostname_matches(h, host))
+        {
+            return Err(crate::ComputerError::Other(format!(
+                "Hostname '{}' is not in the allowed list",
+                host
+            )));
+        }
     }
 
     Ok(())

@@ -352,6 +352,52 @@ async fn a_cancelled_dispatch_leaves_pending_cleanup_and_blocks_the_next_action(
     assert_eq!(adapter.executes(), 2);
 }
 
+/// A held-input record older than the configured maximum age gets a cleanup
+/// attempt before the next step, and stays blocked until cleanup is confirmed.
+#[tokio::test]
+async fn expired_held_input_attempts_cleanup_before_the_next_step() {
+    let mut adapter = Arc::try_unwrap(SafetyAdapter::new()).expect("unique");
+    adapter.execute_behavior = ExecuteBehavior::HangThenOk;
+    let adapter = Arc::new(adapter);
+    let mut session = fast_session(adapter.clone());
+    session.config.held_input_max_age_ms = Some(1_000);
+
+    {
+        let fut = session.execute(coordinate_click());
+        tokio::pin!(fut);
+        tokio::select! {
+            _ = adapter.started.notified() => {}
+            result = &mut fut => panic!("step finished while the adapter was hung: {result:?}"),
+        }
+    }
+    assert!(!session.input_ready().await);
+
+    // A fresh hold is below the age limit: no cleanup is attempted.
+    assert_eq!(session.reap_expired_held_input().await, CleanupState::NotNeeded);
+    assert_eq!(adapter.cleanups(), 0);
+
+    // Age the record past the configured bound.
+    {
+        let mut state = session.state.lock().await;
+        let recorded = state.held_input.recorded_at_ms.expect("record timestamp");
+        state.held_input.recorded_at_ms = Some(recorded.saturating_sub(5_000));
+    }
+
+    // Cleanup failure must leave the ledger blocked.
+    adapter.set_cleanup(CleanupBehavior::Error);
+    assert_eq!(session.reap_expired_held_input().await, CleanupState::Unknown);
+    assert!(!session.input_ready().await);
+    assert_eq!(adapter.cleanups(), 1);
+
+    // Confirmed cleanup releases input, and a second reap is a no-op.
+    adapter.set_cleanup(CleanupBehavior::Completed);
+    assert_eq!(session.reap_expired_held_input().await, CleanupState::Completed);
+    assert_eq!(adapter.cleanups(), 2);
+    assert!(session.input_ready().await);
+    assert_eq!(session.reap_expired_held_input().await, CleanupState::NotNeeded);
+    assert_eq!(adapter.cleanups(), 2);
+}
+
 /// Restoring a checkpoint posture forces a fresh observation and keeps a
 /// pending held-input record blocking across resume; no input is replayed.
 #[tokio::test]
@@ -462,6 +508,16 @@ async fn cancelled_dispatch_persists_pending_cleanup_and_resume_blocks_until_rel
         .await;
     assert!(!resumed.input_ready().await);
     assert!(resumed.pending_cleanup().await.is_some());
+    assert!(
+        resumed
+            .state
+            .lock()
+            .await
+            .held_input
+            .recorded_at_ms
+            .is_some(),
+        "a legacy resumed hold gets a max-age clock at resume"
+    );
 
     let refused = resumed
         .execute(coordinate_click())

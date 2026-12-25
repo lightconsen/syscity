@@ -117,6 +117,23 @@ pub(crate) fn shell_argv(command: &str) -> Vec<String> {
     }
 }
 
+/// Shell wrapper for the user-facing `shell` tool.
+///
+/// Windows uses `cmd /C` here: PowerShell refuses to start in a workspace it
+/// cannot resolve as its current location under an AppContainer token. Hooks
+/// and goal conditions still use [`shell_argv`] (PowerShell) because their
+/// commands are declared with PowerShell syntax.
+pub(crate) fn shell_tool_argv(command: &str) -> Vec<String> {
+    #[cfg(windows)]
+    {
+        vec!["cmd".to_string(), "/C".to_string(), command.to_string()]
+    }
+    #[cfg(not(windows))]
+    {
+        shell_argv(command)
+    }
+}
+
 /// A `tokio::process::Command` configured with the platform shell wrapper.
 pub(crate) fn shell_command(command: &str) -> tokio::process::Command {
     let mut argv = shell_argv(command);
@@ -277,12 +294,28 @@ impl Tool for ShellTool {
 
         let start_time = std::time::Instant::now();
 
+        // PowerShell needs the Windows system variables even when the child
+        // environment is otherwise cleared; they carry no user secrets.
+        let child_env = {
+            #[cfg(target_os = "windows")]
+            {
+                let mut env = context.environment().clone();
+                for (key, value) in crate::tools::process_runner::windows_essential_env() {
+                    env.entry(key).or_insert(value);
+                }
+                env
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                context.environment().clone()
+            }
+        };
         // Build the request with resource limits if sandboxed
         let mut req = ProcessRequest {
-            argv: shell_argv(command_str),
+            argv: shell_tool_argv(command_str),
             cwd: Some(working_dir),
             env_clear: true,
-            env: context.environment().clone(),
+            env: child_env,
             timeout: Some(context.timeout()),
             fence: context.workspace_only().then(|| {
                 WriteFence::new(
@@ -671,7 +704,11 @@ mod tests {
         });
 
         let result = tool.execute(args, &context).await.unwrap();
-        assert!(result.success);
+        assert!(
+            result.success,
+            "shell execution failed: output={:?} error={:?}",
+            result.output, result.error
+        );
         assert!(result.output.contains("hello"));
     }
 
@@ -684,9 +721,12 @@ mod tests {
             .with_workspace_root(dir.path().to_path_buf())
             .with_timeout(Duration::from_secs(1));
 
-        let args = serde_json::json!({
-            "command": "sleep 100"
-        });
+        let command = if cfg!(windows) {
+            "for /L %i in (1,1,200000000) do @rem"
+        } else {
+            "sleep 100"
+        };
+        let args = serde_json::json!({ "command": command });
 
         let start = Instant::now();
         let result = tool.execute(args, &context).await.unwrap();
@@ -713,9 +753,12 @@ mod tests {
             .with_workspace_root(dir.path().to_path_buf())
             .with_timeout(Duration::from_secs(1));
 
-        let args = serde_json::json!({
-            "command": "echo partial-out; sleep 100"
-        });
+        let command = if cfg!(windows) {
+            "echo partial-out & for /L %i in (1,1,200000000) do @rem"
+        } else {
+            "echo partial-out; sleep 100"
+        };
+        let args = serde_json::json!({ "command": command });
 
         let start = Instant::now();
         let result = tool.execute(args, &context).await.unwrap();
@@ -863,7 +906,11 @@ mod tests {
         });
 
         let result = tool.execute(args, &context).await.unwrap();
-        assert!(result.success);
+        assert!(
+            result.success,
+            "shell execution failed: output={:?} error={:?}",
+            result.output, result.error
+        );
         assert!(result.output.contains("hello"));
     }
 

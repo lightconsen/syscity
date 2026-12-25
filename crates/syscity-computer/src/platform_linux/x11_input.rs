@@ -1068,8 +1068,28 @@ impl NativeInputBackend {
     }
 
     pub fn drag(&self, from: Point, to: Point) -> Result<InputOutcome, InputError> {
+        self.drag_with_options(from, to, None, None)
+    }
+
+    /// Drag with optional duration and intermediate motion steps. The button
+    /// is released on every path after the press.
+    pub fn drag_with_options(
+        &self,
+        from: Point,
+        to: Point,
+        duration_ms: Option<u64>,
+        steps: Option<u32>,
+    ) -> Result<InputOutcome, InputError> {
         self.ensure_ready()?;
         let button = x11_button(MouseButton::Left);
+        let steps = steps
+            .unwrap_or(if duration_ms.is_some() { 12 } else { 1 })
+            .clamp(1, crate::types::MAX_DRAG_STEPS);
+        let step_delay = duration_ms
+            .map(|ms| {
+                Duration::from_millis(ms.min(crate::types::MAX_DRAG_DURATION_MS) / u64::from(steps))
+            })
+            .unwrap_or_default();
         let mut sink = self
             .sink
             .lock()
@@ -1087,14 +1107,25 @@ impl NativeInputBackend {
             InputEvent::Button { button, press: true },
         )?;
         Self::sync(&mut sink, &mut sent)?;
-        let motion = self.move_pointer_locked(&mut sink, &mut ledger, to.x, to.y, true);
-        let motion_ok = match motion {
-            Ok((n, pointer)) => {
-                sent += n;
-                Ok(pointer)
+        let mut motion_ok: Result<Option<Point>, InputError> = Ok(None);
+        for step in 1..=steps {
+            let progress = f64::from(step) / f64::from(steps);
+            let x = from.x + ((to.x - from.x) as f64 * progress).round() as i32;
+            let y = from.y + ((to.y - from.y) as f64 * progress).round() as i32;
+            match self.move_pointer_locked(&mut sink, &mut ledger, x, y, true) {
+                Ok((n, pointer)) => {
+                    sent += n;
+                    motion_ok = Ok(pointer);
+                    if !step_delay.is_zero() {
+                        std::thread::sleep(step_delay);
+                    }
+                }
+                Err(e) => {
+                    motion_ok = Err(e);
+                    break;
+                }
             }
-            Err(e) => Err(e),
-        };
+        }
         // Always attempt to release the button after a press. If the motion
         // failed, the release is still required; if the release also fails,
         // cleanup leaves the ledger pending.
@@ -1155,6 +1186,17 @@ impl NativeInputBackend {
 
     /// Type text after validating every character against the current keymap.
     pub fn type_text(&self, text: &str) -> Result<InputOutcome, InputError> {
+        self.type_text_with_options(text, false, None)
+    }
+
+    /// Type text, optionally selecting existing content first (`Ctrl+A`) and
+    /// waiting between characters.
+    pub fn type_text_with_options(
+        &self,
+        text: &str,
+        replace: bool,
+        interval_ms: Option<u64>,
+    ) -> Result<InputOutcome, InputError> {
         self.ensure_ready()?;
         let mut sink = self
             .sink
@@ -1162,17 +1204,77 @@ impl NativeInputBackend {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let keymap = sink.keyboard_mapping().map_err(InputError::Unavailable)?;
         let planned = plan_text(text, &keymap)?;
-        if planned.is_empty() {
-            return Ok(InputOutcome::ok(0, None));
-        }
-        let shift_code = keymap
-            .keycode_for(keysym::SHIFT_L)
-            .ok_or(TextMapError::NoKeymap)?;
+        let interval = Duration::from_millis(
+            interval_ms
+                .unwrap_or(0)
+                .min(crate::types::MAX_TYPE_INTERVAL_MS),
+        );
         let mut ledger = self
             .ledger
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut sent = 0usize;
+        if replace {
+            let ctrl_code = keymap
+                .keycode_for(keysym::CONTROL_L)
+                .ok_or(TextMapError::NoKeymap)?;
+            let a_code = keymap
+                .find(char_keysym('a'))
+                .map(|stroke| stroke.keycode)
+                .ok_or(TextMapError::UnmappableChar { ch: 'a', codepoint: 'a' as u32 })?;
+            Self::key_event_with_modifier(
+                &mut sink,
+                &mut ledger,
+                &mut sent,
+                ctrl_code,
+                true,
+                true,
+            )?;
+            Self::sync(&mut sink, &mut sent)?;
+            Self::key_event_with_modifier(&mut sink, &mut ledger, &mut sent, a_code, true, false)?;
+            Self::sync(&mut sink, &mut sent)?;
+            Self::key_event_with_modifier(&mut sink, &mut ledger, &mut sent, a_code, false, false)?;
+            Self::sync(&mut sink, &mut sent)?;
+            Self::key_event_with_modifier(
+                &mut sink,
+                &mut ledger,
+                &mut sent,
+                ctrl_code,
+                false,
+                true,
+            )?;
+            Self::sync(&mut sink, &mut sent)?;
+        }
+        if planned.is_empty() {
+            if replace {
+                let delete_code = keymap
+                    .keycode_for(keysym::BACKSPACE)
+                    .ok_or(TextMapError::NoKeymap)?;
+                Self::key_event_with_modifier(
+                    &mut sink,
+                    &mut ledger,
+                    &mut sent,
+                    delete_code,
+                    true,
+                    false,
+                )?;
+                Self::sync(&mut sink, &mut sent)?;
+                Self::key_event_with_modifier(
+                    &mut sink,
+                    &mut ledger,
+                    &mut sent,
+                    delete_code,
+                    false,
+                    false,
+                )?;
+                Self::sync(&mut sink, &mut sent)?;
+            }
+            let pointer = sink.pointer_position().ok().flatten();
+            return Ok(InputOutcome::ok(sent, pointer));
+        }
+        let shift_code = keymap
+            .keycode_for(keysym::SHIFT_L)
+            .ok_or(TextMapError::NoKeymap)?;
         let mut shift_held = false;
         let mut result: Result<(), InputError> = Ok(());
         for item in planned {
@@ -1231,6 +1333,9 @@ impl NativeInputBackend {
             {
                 result = Err(e);
                 break;
+            }
+            if !interval.is_zero() {
+                std::thread::sleep(interval);
             }
         }
         if shift_held {
@@ -1737,6 +1842,72 @@ mod tests {
             })
             .collect();
         assert_eq!(buttons, vec![(1, true), (1, false)]);
+    }
+
+    #[test]
+    fn type_replace_with_empty_text_clears_the_selection() {
+        let sink = FakeInputSink::new(us_keymap());
+        let backend = NativeInputBackend::new(Box::new(sink.clone()), "session-1")
+            .with_motion_delay(Duration::ZERO);
+        backend.type_text_with_options("", true, None).unwrap();
+        let keys: Vec<u8> = sink
+            .events()
+            .into_iter()
+            .filter_map(|e| match e {
+                InputEvent::Key { keycode, .. } => Some(keycode),
+                _ => None,
+            })
+            .collect();
+        let a = us_keymap().find(char_keysym('a')).unwrap().keycode;
+        let backspace = us_keymap().keycode_for(keysym::BACKSPACE).unwrap();
+        assert!(keys.contains(&a), "select-all was sent: {keys:?}");
+        assert!(keys.contains(&backspace), "backspace was sent: {keys:?}");
+        assert!(backend.input_ready());
+        assert!(backend.ledger_snapshot().is_clean());
+    }
+
+    #[test]
+    fn drag_with_timing_steps_still_releases_and_keeps_the_final_point() {
+        let sink = FakeInputSink::new(us_keymap());
+        let backend = NativeInputBackend::new(Box::new(sink.clone()), "owner")
+            .with_motion_delay(Duration::ZERO);
+        let out = backend
+            .drag_with_options(Point::new(0, 0), Point::new(100, 40), Some(20), Some(4))
+            .unwrap();
+        assert!(out.delivered);
+        assert!(out.pointer_after.is_some());
+        assert!(backend.input_ready());
+        let buttons: Vec<(u8, bool)> = sink
+            .events()
+            .into_iter()
+            .filter_map(|e| match e {
+                InputEvent::Button { button, press } => Some((button, press)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(buttons, vec![(1, true), (1, false)]);
+    }
+
+    #[test]
+    fn type_with_replace_selects_all_before_typing() {
+        let sink = FakeInputSink::new(us_keymap());
+        let backend = NativeInputBackend::new(Box::new(sink.clone()), "session-1")
+            .with_motion_delay(Duration::ZERO);
+        backend.type_text_with_options("hi", true, Some(0)).unwrap();
+        let keys: Vec<u8> = sink
+            .events()
+            .into_iter()
+            .filter_map(|e| match e {
+                InputEvent::Key { keycode, .. } => Some(keycode),
+                _ => None,
+            })
+            .collect();
+        // Ctrl+A precedes the typed letters, and all keys are released.
+        let ctrl = us_keymap().keycode_for(keysym::CONTROL_L).unwrap_or(37);
+        let a = us_keymap().find('a' as u32).unwrap().keycode;
+        assert!(keys.starts_with(&[ctrl, a, a, ctrl]), "{keys:?}");
+        assert!(backend.input_ready());
+        assert!(backend.ledger_snapshot().is_clean());
     }
 
     #[test]

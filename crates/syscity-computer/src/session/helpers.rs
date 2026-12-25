@@ -9,6 +9,7 @@ use super::*;
 /// asks *which* action a rung would send, never *what* it writes.
 pub(super) fn ax_action_for(target: &ClickTarget, action: &DesktopAction) -> crate::AxAction {
     match (target, action) {
+        (_, DesktopAction::Semantic { action, .. }) => action.clone(),
         (_, DesktopAction::Type { target: Some(_), .. }) => {
             crate::AxAction::SetValue { value: String::new() }
         }
@@ -662,9 +663,10 @@ pub(super) fn click_targets(action: &DesktopAction) -> Vec<&ClickTarget> {
         DesktopAction::Click { target, .. }
         | DesktopAction::DoubleClick { target, .. }
         | DesktopAction::Hover { target }
-        | DesktopAction::Scroll { target, .. } => vec![target],
+        | DesktopAction::Scroll { target, .. }
+        | DesktopAction::Semantic { target, .. } => vec![target],
         DesktopAction::Type { target: Some(target), .. } => vec![target],
-        DesktopAction::Drag { from, to } => vec![from, to],
+        DesktopAction::Drag { from, to, .. } => vec![from, to],
         _ => Vec::new(),
     }
 }

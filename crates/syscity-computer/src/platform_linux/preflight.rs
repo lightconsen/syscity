@@ -805,6 +805,8 @@ mod tests {
         type_req.action = DesktopAction::Type {
             text: "hello".into(),
             target: None,
+            replace: false,
+            interval_ms: None,
         };
         assert_eq!(evaluate_preflight(&type_req, &f).refusal().unwrap().code, FOCUS_CHANGED);
         let mut key_req = req();
@@ -820,6 +822,8 @@ mod tests {
         text_req.action = DesktopAction::Type {
             text: "café".into(),
             target: None,
+            replace: false,
+            interval_ms: None,
         };
         let mut f = facts(vec![window("x11:0x100", 42, 777, rect(100, 100, 800, 600))]);
         f.text_mappable = Some(false);

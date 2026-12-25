@@ -107,6 +107,7 @@ extern "C" {
     fn CFNumberGetValue(number: CFTypeRef, kind: i32, value: *mut c_void) -> u8;
     fn CFBooleanGetValue(boolean: CFTypeRef) -> u8;
     static kCFBooleanTrue: CFTypeRef;
+    static kCFBooleanFalse: CFTypeRef;
 }
 
 #[repr(C)]
@@ -462,6 +463,15 @@ pub trait AxSource {
     fn is_settable(&mut self, element: u64, attribute: &str) -> Result<bool, AxError>;
     fn set_value(&mut self, element: u64, value: &str) -> Result<(), AxError>;
     fn set_focused(&mut self, element: u64) -> Result<(), AxError>;
+    fn set_bool_attribute(
+        &mut self,
+        element: u64,
+        attribute: &str,
+        value: bool,
+    ) -> Result<(), AxError> {
+        let _ = (element, attribute, value);
+        Err(AxError::Unsupported)
+    }
 }
 
 const MAX_CHILDREN_COLLECTED: usize = 2048;
@@ -811,6 +821,28 @@ impl AxSource for NativeAxSource {
         unsafe {
             let attr = make_cfstring("AXFocused")?;
             let status = AXUIElementSetAttributeValue(ptr, attr, kCFBooleanTrue);
+            CFRelease(attr);
+            check_ax_status(status)
+        }
+    }
+
+    fn set_bool_attribute(
+        &mut self,
+        element: u64,
+        attribute: &str,
+        value: bool,
+    ) -> Result<(), AxError> {
+        let ptr = self.ptr(element)?;
+        // SAFETY: ptr, attribute and the constant CFBoolean are live; attr is
+        // released after the call and the boolean is not owned.
+        unsafe {
+            let attr = make_cfstring(attribute)?;
+            let cf_value = if value {
+                kCFBooleanTrue
+            } else {
+                kCFBooleanFalse
+            };
+            let status = AXUIElementSetAttributeValue(ptr, attr, cf_value);
             CFRelease(attr);
             check_ax_status(status)
         }
@@ -1191,6 +1223,25 @@ pub fn resolve_and_validate(
 }
 
 /// Perform a native AX action at a snapshot path, with optional look check.
+/// Call a named AX action only when the element's advertised action list
+/// either includes it or was unavailable. A present list that omits the
+/// action is a refusal before any native call starts.
+fn perform_declared_action(
+    source: &mut dyn AxSource,
+    element: u64,
+    action_name: &str,
+) -> Result<(), AxError> {
+    if let Some(actions) = source.actions(element)? {
+        if !actions
+            .iter()
+            .any(|declared| declared.eq_ignore_ascii_case(action_name))
+        {
+            return Err(AxError::Api(AX_ERROR_ACTION_UNSUPPORTED));
+        }
+    }
+    source.perform_action(element, action_name)
+}
+
 pub fn perform_action_from_source(
     source: &mut dyn AxSource,
     app_name: Option<&str>,
@@ -1201,9 +1252,21 @@ pub fn perform_action_from_source(
 ) -> Result<(String, ResolvedAxApp), AxError> {
     let (app, element, _) = resolve_and_validate(source, app_name, app_pid, path, expected)?;
     let message = match action {
-        AxAction::Press => {
-            source.perform_action(element, "AXPress")?;
+        AxAction::Press | AxAction::Invoke | AxAction::Toggle => {
+            perform_declared_action(source, element, "AXPress")?;
             "pressed the accessibility element".to_string()
+        }
+        AxAction::Increment => {
+            perform_declared_action(source, element, "AXIncrement")?;
+            "incremented the accessibility element".to_string()
+        }
+        AxAction::Decrement => {
+            perform_declared_action(source, element, "AXDecrement")?;
+            "decremented the accessibility element".to_string()
+        }
+        AxAction::ShowMenu => {
+            perform_declared_action(source, element, "AXShowMenu")?;
+            "opened the accessibility element's menu".to_string()
         }
         AxAction::SetValue { value } => {
             let settable = source.is_settable(element, "AXValue")?;
@@ -1216,6 +1279,44 @@ pub fn perform_action_from_source(
         AxAction::Focus => {
             source.set_focused(element)?;
             "focused the accessibility element".to_string()
+        }
+        AxAction::Select | AxAction::AddToSelection => {
+            if !source.is_settable(element, "AXSelected")? {
+                return Err(AxError::Api(AX_ERROR_ACTION_UNSUPPORTED));
+            }
+            source.set_bool_attribute(element, "AXSelected", true)?;
+            "selected the accessibility element".to_string()
+        }
+        AxAction::RemoveFromSelection => {
+            if !source.is_settable(element, "AXSelected")? {
+                return Err(AxError::Api(AX_ERROR_ACTION_UNSUPPORTED));
+            }
+            source.set_bool_attribute(element, "AXSelected", false)?;
+            "removed the accessibility element from the selection".to_string()
+        }
+        AxAction::Expand => {
+            if !source.is_settable(element, "AXExpanded")? {
+                return Err(AxError::Api(AX_ERROR_ACTION_UNSUPPORTED));
+            }
+            source.set_bool_attribute(element, "AXExpanded", true)?;
+            "expanded the accessibility element".to_string()
+        }
+        AxAction::Collapse => {
+            if !source.is_settable(element, "AXExpanded")? {
+                return Err(AxError::Api(AX_ERROR_ACTION_UNSUPPORTED));
+            }
+            source.set_bool_attribute(element, "AXExpanded", false)?;
+            "collapsed the accessibility element".to_string()
+        }
+        AxAction::Scroll { direction } => {
+            let action_name = match direction {
+                crate::types::ScrollDirection::Up => "AXScrollUpByPage",
+                crate::types::ScrollDirection::Down => "AXScrollDownByPage",
+                crate::types::ScrollDirection::Left => "AXScrollLeftByPage",
+                crate::types::ScrollDirection::Right => "AXScrollRightByPage",
+            };
+            perform_declared_action(source, element, action_name)?;
+            format!("scrolled the accessibility element {direction:?}")
         }
     };
     Ok((message, app))
@@ -1404,6 +1505,7 @@ pub struct FocusedApp {
     pub pid: Option<i32>,
     pub name: Option<String>,
     pub window_number: Option<u64>,
+    pub process_generation: Option<u64>,
 }
 
 /// Blocking focused-application lookup, suitable for preflight's own worker.
@@ -1428,6 +1530,7 @@ pub(crate) fn focused_application_sync() -> Result<Option<FocusedApp>, AxError> 
                 _ => None,
             };
             Ok(Some(FocusedApp {
+                process_generation: pid.and_then(super::window_list::process_generation),
                 pid,
                 name: name.filter(|name| !name.trim().is_empty()),
                 window_number,
@@ -1460,6 +1563,7 @@ fn frontmost_application_fallback() -> Result<Option<FocusedApp>, AxError> {
         .and_then(|app| source.focused_window(app).ok().flatten())
         .and_then(|window| source.window_number(window).ok().flatten());
     Ok(Some(FocusedApp {
+        process_generation: super::window_list::process_generation(pid),
         pid: Some(pid),
         name,
         window_number,
@@ -1512,8 +1616,12 @@ mod tests {
         performed: Vec<(u64, String)>,
         set_values: Vec<(u64, String)>,
         focused_set: Vec<u64>,
+        bool_attributes: Vec<(u64, String, bool)>,
         fail_role_for: HashSet<u64>,
         timeout_on_children_for: HashSet<u64>,
+        fail_action_for: HashMap<u64, AxError>,
+        fail_set_value_for: HashMap<u64, AxError>,
+        fail_bool_for: HashMap<u64, AxError>,
     }
 
     impl FakeAx {
@@ -1624,6 +1732,9 @@ mod tests {
             Ok(self.get(element).window_number)
         }
         fn perform_action(&mut self, element: u64, action: &str) -> Result<(), AxError> {
+            if let Some(error) = self.fail_action_for.get(&element).cloned() {
+                return Err(error);
+            }
             self.performed.push((element, action.to_string()));
             Ok(())
         }
@@ -1631,11 +1742,27 @@ mod tests {
             Ok(self.get(element).settable)
         }
         fn set_value(&mut self, element: u64, value: &str) -> Result<(), AxError> {
+            if let Some(error) = self.fail_set_value_for.get(&element).cloned() {
+                return Err(error);
+            }
             self.set_values.push((element, value.to_string()));
             Ok(())
         }
         fn set_focused(&mut self, element: u64) -> Result<(), AxError> {
             self.focused_set.push(element);
+            Ok(())
+        }
+        fn set_bool_attribute(
+            &mut self,
+            element: u64,
+            attribute: &str,
+            value: bool,
+        ) -> Result<(), AxError> {
+            if let Some(error) = self.fail_bool_for.get(&element).cloned() {
+                return Err(error);
+            }
+            self.bool_attributes
+                .push((element, attribute.to_string(), value));
             Ok(())
         }
     }
@@ -1807,6 +1934,157 @@ mod tests {
     }
 
     #[test]
+    fn native_extended_semantic_actions_map_or_refuse() {
+        let mut fake = sample_app();
+        fake.node(12, "AXButton", Some("Save")).actions = Some(vec![
+            "AXIncrement".to_string(),
+            "AXDecrement".to_string(),
+            "AXShowMenu".to_string(),
+            "AXScrollUpByPage".to_string(),
+            "AXScrollDownByPage".to_string(),
+            "AXScrollLeftByPage".to_string(),
+            "AXScrollRightByPage".to_string(),
+        ]);
+        let path = [0usize, 0, 0];
+        for (action, expected) in [
+            (AxAction::Increment, "AXIncrement"),
+            (AxAction::Decrement, "AXDecrement"),
+            (AxAction::ShowMenu, "AXShowMenu"),
+        ] {
+            let (_, _) =
+                perform_action_from_source(&mut fake, None, None, &path, None, &action).unwrap();
+            assert_eq!(fake.performed.last(), Some(&(12, expected.to_string())));
+        }
+        fake.node(12, "AXButton", Some("Save")).settable = true;
+        for (action, attr, expected) in [
+            (AxAction::Select, "AXSelected", true),
+            (AxAction::AddToSelection, "AXSelected", true),
+            (AxAction::RemoveFromSelection, "AXSelected", false),
+            (AxAction::Expand, "AXExpanded", true),
+            (AxAction::Collapse, "AXExpanded", false),
+        ] {
+            let (_, _) =
+                perform_action_from_source(&mut fake, None, None, &path, None, &action).unwrap();
+            assert_eq!(
+                fake.bool_attributes.last(),
+                Some(&(12, attr.to_string(), expected)),
+                "{action:?}"
+            );
+        }
+        for (direction, expected) in [
+            (crate::types::ScrollDirection::Up, "AXScrollUpByPage"),
+            (crate::types::ScrollDirection::Down, "AXScrollDownByPage"),
+            (crate::types::ScrollDirection::Left, "AXScrollLeftByPage"),
+            (crate::types::ScrollDirection::Right, "AXScrollRightByPage"),
+        ] {
+            let (_, _) = perform_action_from_source(
+                &mut fake,
+                None,
+                None,
+                &path,
+                None,
+                &AxAction::Scroll { direction },
+            )
+            .unwrap();
+            assert_eq!(fake.performed.last(), Some(&(12, expected.to_string())));
+        }
+        fake.node(12, "AXButton", Some("Save")).settable = false;
+        for action in [AxAction::Select, AxAction::Expand] {
+            let err = perform_action_from_source(&mut fake, None, None, &path, None, &action)
+                .unwrap_err();
+            assert_eq!(err, AxError::Api(AX_ERROR_ACTION_UNSUPPORTED), "{action:?}");
+        }
+    }
+
+    #[test]
+    fn native_action_source_faults_are_structured_and_never_fallback() {
+        let mut fake = sample_app();
+        fake.node(12, "AXButton", Some("Save")).settable = true;
+        fake.node(13, "AXTextField", Some("Title")).settable = true;
+
+        fake.fail_action_for.insert(12, AxError::Api(-25204));
+        let err = perform_action_from_source(
+            &mut fake,
+            None,
+            None,
+            &[0, 0, 0],
+            None,
+            &AxAction::Increment,
+        )
+        .unwrap_err();
+        assert_eq!(err, AxError::Api(-25204));
+        assert!(!err.falls_back_to_legacy());
+        assert!(fake.performed.is_empty(), "a failed action must not be recorded");
+
+        fake.fail_action_for.clear();
+        fake.fail_action_for.insert(12, AxError::Timeout);
+        let err =
+            perform_action_from_source(&mut fake, None, None, &[0, 0, 0], None, &AxAction::Press)
+                .unwrap_err();
+        assert_eq!(err, AxError::Timeout);
+        assert!(matches!(err.into_computer_error(), ComputerError::Timeout));
+
+        fake.fail_bool_for.insert(12, AxError::PermissionDenied);
+        let err =
+            perform_action_from_source(&mut fake, None, None, &[0, 0, 0], None, &AxAction::Select)
+                .unwrap_err();
+        assert_eq!(err, AxError::PermissionDenied);
+        assert!(matches!(err.into_computer_error(), ComputerError::PermissionMissing { .. }));
+        assert!(fake.bool_attributes.is_empty());
+
+        fake.fail_set_value_for
+            .insert(13, AxError::AttributeUnavailable);
+        let err = perform_action_from_source(
+            &mut fake,
+            None,
+            None,
+            &[0, 0, 1],
+            None,
+            &AxAction::SetValue { value: "value".to_string() },
+        )
+        .unwrap_err();
+        assert_eq!(err, AxError::AttributeUnavailable);
+        assert!(matches!(err.into_computer_error(), ComputerError::ElementNotFound(_)));
+        assert!(fake.set_values.is_empty());
+    }
+
+    #[test]
+    fn native_look_readback_rejects_changed_bounds_and_role() {
+        let mut fake = sample_app();
+        let look = NativeLook {
+            pid: Some(100),
+            window_number: Some(4242),
+            role: "AXButton".to_string(),
+            label: Some("Save".to_string()),
+            bounds: Some(Rect::new(10, 20, 80, 30)),
+        };
+        fake.node(12, "AXButton", Some("Save")).bounds = Some(Rect::new(11, 20, 80, 30));
+        let err = perform_action_from_source(
+            &mut fake,
+            None,
+            None,
+            &[0, 0, 0],
+            Some(&look),
+            &AxAction::Press,
+        )
+        .unwrap_err();
+        assert_eq!(err, AxError::StaleElement);
+
+        fake.node(12, "AXImage", Some("Save")).bounds = Some(Rect::new(10, 20, 80, 30));
+        let err = perform_action_from_source(
+            &mut fake,
+            None,
+            None,
+            &[0, 0, 0],
+            Some(&look),
+            &AxAction::Press,
+        )
+        .unwrap_err();
+        assert_eq!(err, AxError::StaleElement);
+        assert!(fake.performed.is_empty());
+    }
+
+    #[test]
     fn set_value_refuses_a_non_settable_element() {
         let mut fake = sample_app();
         fake.node(13, "AXTextField", Some("Title")).settable = false;
@@ -1821,6 +2099,33 @@ mod tests {
         .unwrap_err();
         assert_eq!(err, AxError::Api(AX_ERROR_ACTION_UNSUPPORTED));
         assert!(fake.set_values.is_empty());
+    }
+
+    #[test]
+    fn native_action_not_in_advertised_ax_actions_is_refused_before_dispatch() {
+        let mut fake = sample_app();
+        let path = [0usize, 0, 0];
+        let err =
+            perform_action_from_source(&mut fake, None, None, &path, None, &AxAction::Increment)
+                .unwrap_err();
+        assert_eq!(err, AxError::Api(AX_ERROR_ACTION_UNSUPPORTED));
+        assert!(fake.performed.is_empty());
+
+        fake.node(12, "AXButton", Some("Save")).actions =
+            Some(vec!["AXScrollUpByPage".to_string()]);
+        let err = perform_action_from_source(
+            &mut fake,
+            None,
+            None,
+            &path,
+            None,
+            &AxAction::Scroll {
+                direction: crate::types::ScrollDirection::Down,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err, AxError::Api(AX_ERROR_ACTION_UNSUPPORTED));
+        assert!(fake.performed.is_empty());
     }
 
     #[test]
@@ -1859,6 +2164,122 @@ mod tests {
         .unwrap_err();
         assert_eq!(err, AxError::StaleElement);
         assert!(matches!(err.into_computer_error(), ComputerError::StaleElement(_)));
+    }
+
+    #[test]
+    fn native_look_validation_rejects_changed_pid_and_window_number() {
+        let mut fake = sample_app();
+        {
+            let node = fake.node(12, "AXButton", Some("Save"));
+            node.window_number = Some(4242);
+            node.bounds = Some(Rect::new(10, 20, 80, 30));
+        }
+        let mut look = NativeLook {
+            pid: Some(100),
+            window_number: Some(4242),
+            role: "AXButton".to_string(),
+            label: Some("Save".to_string()),
+            bounds: Some(Rect::new(10, 20, 80, 30)),
+        };
+        perform_action_from_source(
+            &mut fake,
+            None,
+            None,
+            &[0, 0, 0],
+            Some(&look),
+            &AxAction::Press,
+        )
+        .expect("matching pid and window number passes lookup");
+        fake.performed.clear();
+
+        look.pid = Some(101);
+        let err = perform_action_from_source(
+            &mut fake,
+            None,
+            None,
+            &[0, 0, 0],
+            Some(&look),
+            &AxAction::Press,
+        )
+        .unwrap_err();
+        assert_eq!(err, AxError::StaleElement);
+
+        look.pid = Some(100);
+        {
+            let node = fake.node(12, "AXButton", Some("Save"));
+            node.window_number = Some(9999);
+            node.bounds = Some(Rect::new(10, 20, 80, 30));
+        }
+        look.window_number = Some(4242);
+        let err = perform_action_from_source(
+            &mut fake,
+            None,
+            None,
+            &[0, 0, 0],
+            Some(&look),
+            &AxAction::Press,
+        )
+        .unwrap_err();
+        assert_eq!(err, AxError::StaleElement);
+        assert!(fake.performed.is_empty());
+    }
+
+    #[test]
+    fn native_unsupported_api_fault_is_marked_for_fallback_without_side_effects() {
+        let mut fake = sample_app();
+        fake.fail_action_for.insert(12, AxError::Unsupported);
+        let err =
+            perform_action_from_source(&mut fake, None, None, &[0, 0, 0], None, &AxAction::Press)
+                .unwrap_err();
+        assert_eq!(err, AxError::Unsupported);
+        assert!(err.falls_back_to_legacy());
+        assert!(fake.performed.is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn live_macos_ax_permission_refusal_is_structured() {
+        use crate::platform_macos::permissions;
+
+        let status = permissions::permission_status();
+        if status.accessibility {
+            println!("[LIVE MACOS] AX permission granted; checking unknown-app refusal");
+            let err = read_tree(
+                Some("__syscity_missing_ax_app__"),
+                TreeLimits::default(),
+                Duration::from_secs(2),
+            )
+            .await
+            .expect_err("missing application must be refused");
+            assert!(
+                matches!(err, AxError::ApplicationNotFound(_) | AxError::Unsupported),
+                "unexpected missing-app error: {err:?}"
+            );
+            return;
+        }
+        let err = read_tree(None, TreeLimits::default(), Duration::from_secs(2))
+            .await
+            .expect_err("ungranted AX tree read must be refused, never an empty tree");
+        assert_eq!(
+            err,
+            AxError::PermissionDenied,
+            "ungranted AX read must map to PermissionDenied"
+        );
+        let err =
+            perform_action(None, None, &[0, 0], None, AxAction::Press, Duration::from_secs(2))
+                .await
+                .expect_err("ungranted AX action must be refused");
+        assert_eq!(
+            err,
+            AxError::PermissionDenied,
+            "ungranted AX action must map to PermissionDenied"
+        );
+        let hit = element_at_position(Point::new(1, 1));
+        assert!(
+            matches!(hit, Err(AxError::PermissionDenied)),
+            "ungranted AX hit test must name PermissionDenied: {hit:?}"
+        );
+        println!("[LIVE MACOS] ungranted AX permission refusal is structured");
     }
 
     #[test]

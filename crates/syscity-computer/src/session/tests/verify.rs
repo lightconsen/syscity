@@ -72,7 +72,12 @@ async fn failures_accumulate_and_verified_resets() {
     for _ in 0..2 {
         session
             .account(
-                &DesktopAction::Type { text: "x".into(), target: None },
+                &DesktopAction::Type {
+                    text: "x".into(),
+                    target: None,
+                    replace: false,
+                    interval_ms: None,
+                },
                 &ActionResult::error("boo"),
                 StepVerification::Failed,
                 ActionEffect::SuspectedNoop,
@@ -83,7 +88,12 @@ async fn failures_accumulate_and_verified_resets() {
 
     session
         .account(
-            &DesktopAction::Type { text: "x".into(), target: None },
+            &DesktopAction::Type {
+                text: "x".into(),
+                target: None,
+                replace: false,
+                interval_ms: None,
+            },
             &ActionResult::success("ok"),
             StepVerification::Verified,
             ActionEffect::Confirmed,
@@ -148,7 +158,12 @@ async fn reset_clears_counters_and_notes() {
     session.note("k", "v").await;
     session
         .account(
-            &DesktopAction::Type { text: "x".into(), target: None },
+            &DesktopAction::Type {
+                text: "x".into(),
+                target: None,
+                replace: false,
+                interval_ms: None,
+            },
             &ActionResult::error("boo"),
             StepVerification::Failed,
             ActionEffect::SuspectedNoop,

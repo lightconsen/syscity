@@ -1,4 +1,7 @@
 version: 2
+# Security-only policy: routine version updates are disabled for every
+# ecosystem (`open-pull-requests-limit: 0`). Dependabot security updates still
+# open PRs for advisories when they are enabled in the repository settings.
 updates:
   # Rust Cargo dependencies
   - package-ecosystem: "cargo"
@@ -6,7 +9,7 @@ updates:
     schedule:
       interval: "weekly"
       day: "monday"
-    open-pull-requests-limit: 10
+    open-pull-requests-limit: 0
     assignees:
       - "lightconsen"
     labels:
@@ -18,34 +21,30 @@ updates:
 
   # Frontend (web) dependencies
   #
-  # `rebase-strategy: all`, but it does **not** fix the failure below — that
-  # was measured on 2026-10-19, and this comment used to claim otherwise.
+  # Dependabot only accepts `auto` or `disabled` for `rebase-strategy`; the
+  # old `all` value made the whole config fail validation.
   #
   # `pnpm.overrides` in web/package.json and the matching `overrides:` block in
   # the lockfile clash *semantically* and not textually: git merges both sides
   # without complaint, the branch's lockfile ends up without the block, and
   # `pnpm install --frozen-lockfile` then dies with
   # ERR_PNPM_LOCKFILE_CONFIG_MISMATCH. Nothing reports a conflict, so nothing
-  # rebases — the PR just sits red. `rebase-strategy: all` replays Dependabot's
-  # own commit, lockfile included, so the block stays missing; `@dependabot
-  # recreate` did not restore it either. The only reliable fix is to regenerate
-  # the lockfile on the branch yourself:
+  # rebases — the PR just sits red. `@dependabot recreate` did not restore it
+  # either. The reliable fix is to regenerate the lockfile on the branch
+  # yourself:
   #
   #   pnpm install --lockfile-only   # in web/ or site/, then commit the lockfile
   #
   # Use the pnpm version CI pins (9, see the packageManager field in each
   # workspace): regenerating with pnpm 10 produced a lockfile pnpm 9 could not
   # read — ERR_PNPM_LOCKFILE_MISSING_DEPENDENCY.
-  #
-  # The two npm entries only: a cargo bump edits Cargo.lock as well, so a clash
-  # there *is* a textual conflict and the default already rebases on it.
   - package-ecosystem: "npm"
     directory: "/web"
-    rebase-strategy: "all"
+    rebase-strategy: "auto"
     schedule:
       interval: "weekly"
       day: "monday"
-    open-pull-requests-limit: 10
+    open-pull-requests-limit: 0
     assignees:
       - "lightconsen"
     labels:
@@ -61,11 +60,11 @@ updates:
   # automated bump: version updates only run for the directories listed here.
   - package-ecosystem: "npm"
     directory: "/site"
-    rebase-strategy: "all"    # same lockfile-vs-overrides mismatch as /web
+    rebase-strategy: "auto"    # same lockfile-vs-overrides mismatch as /web
     schedule:
       interval: "weekly"
       day: "monday"
-    open-pull-requests-limit: 10
+    open-pull-requests-limit: 0
     assignees:
       - "lightconsen"
     labels:
@@ -81,7 +80,7 @@ updates:
     schedule:
       interval: "weekly"
       day: "monday"
-    open-pull-requests-limit: 5
+    open-pull-requests-limit: 0
     assignees:
       - "lightconsen"
     labels:
@@ -96,7 +95,7 @@ updates:
     directory: "/"
     schedule:
       interval: "monthly"
-    open-pull-requests-limit: 5
+    open-pull-requests-limit: 0
     assignees:
       - "lightconsen"
     labels:

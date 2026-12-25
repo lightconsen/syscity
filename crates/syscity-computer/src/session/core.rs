@@ -194,7 +194,12 @@ impl ComputerSession {
             state.retained_observation = None;
             state.last_preflight_refusal = None;
             match held_input {
-                Some(held) if held.blocks_input() => {
+                Some(mut held) if held.blocks_input() => {
+                    // Legacy checkpoints predate the timestamp; start its
+                    // max-age clock at resume rather than never reaping it.
+                    if held.recorded_at_ms.is_none() {
+                        held.recorded_at_ms = Some(crate::ObservationBinding::now_ms());
+                    }
                     state.held_input = held.clone();
                     Some(held)
                 }
@@ -354,6 +359,37 @@ impl ComputerSession {
             }
         };
         sink.persist_posture(posture).await;
+    }
+
+    /// Attempt cleanup of a held-input record that has exceeded
+    /// [`SessionConfig::held_input_max_age_ms`].
+    ///
+    /// Called before a new step so an abandoned hold cannot block the session
+    /// forever without a cleanup attempt. Failure keeps input blocked and the
+    /// ledger pending; only a confirmed cleanup unblocks it.
+    pub async fn reap_expired_held_input(&self) -> CleanupState {
+        let Some(max_age_ms) = self.config.held_input_max_age_ms else {
+            return CleanupState::NotNeeded;
+        };
+        let held = {
+            let state = self.state.lock().await;
+            if !state.held_input.blocks_input() {
+                return CleanupState::NotNeeded;
+            }
+            state.held_input.clone()
+        };
+        let Some(age_ms) = held.age_ms(crate::ObservationBinding::now_ms()) else {
+            return CleanupState::NotNeeded;
+        };
+        if age_ms < max_age_ms {
+            return CleanupState::NotNeeded;
+        }
+        tracing::warn!(
+            age_ms,
+            max_age_ms,
+            "held-input record exceeded max age; attempting paired cleanup"
+        );
+        self.cleanup_held_input().await
     }
 
     /// Attempt cleanup of held input. Only confirmed cleanup unblocks input;

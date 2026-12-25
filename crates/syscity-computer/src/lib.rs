@@ -79,6 +79,7 @@ pub mod screen_state;
 pub mod screenshot_encoder;
 pub mod sensitive_ui;
 pub mod session;
+pub mod sidecar;
 pub mod system;
 pub mod tree_budget;
 pub mod tree_render;
@@ -192,6 +193,15 @@ pub trait ComputerAdapter: Send + Sync {
     /// gets reported as a no-op.
     async fn screenshot_fresh(&self, region: Option<Rect>) -> Result<Screenshot> {
         self.screenshot(region).await
+    }
+
+    /// Optional native continuous frame stream for perception.
+    ///
+    /// Adapters that can push frames (for example Windows DXGI Desktop
+    /// Duplication) return a receiver; the perception capture loop uses it
+    /// instead of polling `screenshot_fresh`. `None` keeps the polling path.
+    fn native_frame_stream(&self) -> Option<tokio::sync::mpsc::Receiver<Screenshot>> {
+        None
     }
 
     /// Read the accessibility UI tree of the active application.
@@ -460,6 +470,8 @@ pub trait ComputerAdapter: Send + Sync {
         self.execute(DesktopAction::Type {
             text: text.to_string(),
             target: None,
+            replace: false,
+            interval_ms: None,
         })
         .await
     }
@@ -525,6 +537,16 @@ pub trait ComputerAdapter: Send + Sync {
     /// means "this adapter does not know", and callers then say nothing rather
     /// than guessing wrong.
     fn target_os(&self) -> Option<&'static str> {
+        None
+    }
+
+    /// Active IME composition state for the focused window.
+    ///
+    /// `None` means the platform has no IME readback (or the native path is
+    /// disabled); an adapter that returns `Some` reports the composition
+    /// string even when empty so callers can distinguish "no composition"
+    /// from "cannot read".
+    fn ime_composition(&self) -> Option<crate::types::ImeComposition> {
         None
     }
 
