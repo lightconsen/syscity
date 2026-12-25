@@ -52,7 +52,7 @@ fn suite_manifests_load() {
             // expected state on a fresh clone and in CI. Only the absence is
             // excused: a generated manifest that is present but malformed must
             // still fail here, or the flag would turn the check off.
-            Err(e) if generated && e.to_string().contains("No such file or directory") => {
+            Err(e) if generated && e.to_string().contains("generated per machine") => {
                 skipped_generated += 1;
                 continue;
             }

@@ -290,7 +290,12 @@ impl ComputerAdapter for OsworldDesktop {
                 let (x, y) = self.resolve_click_point(&target).await?;
                 self.act(&click_code(x, y, button, true)).await
             }
-            DesktopAction::Type { text, target } => {
+            DesktopAction::Type {
+                text,
+                target,
+                replace,
+                interval_ms,
+            } => {
                 let mut code = String::new();
                 // A target means "into this field": click it first in the same
                 // snippet, so the keystrokes cannot land in whatever happened
@@ -300,7 +305,7 @@ impl ComputerAdapter for OsworldDesktop {
                     code.push_str(&click_code(x, y, MouseButton::Left, false));
                     code.push_str("\nimport time\ntime.sleep(0.2)\n");
                 }
-                code.push_str(&type_code(text.as_str()));
+                code.push_str(&type_code_with_options(text.as_str(), replace, interval_ms));
                 self.act(&code).await
             }
             DesktopAction::KeyPress { keys } => self.act(&keys_code(&keys)?).await,
@@ -308,10 +313,11 @@ impl ComputerAdapter for OsworldDesktop {
                 let (x, y) = self.resolve_click_point(&target).await?;
                 self.act(&scroll_code(x, y, direction, amount)).await
             }
-            DesktopAction::Drag { from, to } => {
+            DesktopAction::Drag { from, to, duration_ms, steps } => {
                 let (from_x, from_y) = self.resolve_click_point(&from).await?;
                 let (to_x, to_y) = self.resolve_click_point(&to).await?;
-                self.act(&drag_code(from_x, from_y, to_x, to_y)).await
+                self.act(&drag_code_with_options(from_x, from_y, to_x, to_y, duration_ms, steps))
+                    .await
             }
             // pyautogui's `moveTo` is the pointer gesture with no button:
             // the VM's own hover, delivered the way a person's hand would be.
@@ -824,16 +830,32 @@ fn click_code(x: i32, y: i32, button: MouseButton, double: bool) -> String {
 /// * **Anything else** (non-ASCII, multi-line, long) goes through the
 ///   clipboard, because `pyautogui.write` can only produce the keyboard's own
 ///   characters. The fallback stays for a clipboard that refuses.
+#[cfg(test)]
 fn type_code(text: &str) -> String {
+    type_code_with_options(text, false, None)
+}
+
+fn type_code_with_options(text: &str, replace: bool, interval_ms: Option<u64>) -> String {
     let literal = python_string(text);
+    let interval = interval_ms
+        .map(|ms| ms.min(crate::types::MAX_TYPE_INTERVAL_MS) as f64 / 1000.0)
+        .unwrap_or(0.02);
+    let mut prefix = String::new();
+    if replace {
+        prefix.push_str("import pyautogui\npyautogui.hotkey('ctrl', 'a')\n");
+        if text.is_empty() {
+            prefix.push_str("pyautogui.press('backspace')\n");
+            return prefix;
+        }
+    }
     if types_as_keystrokes(text) {
         return format!(
-            "import pyautogui\n\
-             pyautogui.write({literal}, interval=0.02)\n"
+            "{prefix}import pyautogui\n\
+             pyautogui.write({literal}, interval={interval:.3})\n"
         );
     }
-    format!(
-        "import time\n\
+    let fallback = format!(
+        "{prefix}import time\n\
          import pyautogui\n\
          \n\
          try:\n\
@@ -842,8 +864,9 @@ fn type_code(text: &str) -> String {
          \x20   time.sleep(0.1)\n\
          \x20   pyautogui.hotkey('ctrl', 'v')\n\
          except Exception:\n\
-         \x20   pyautogui.write({literal}, interval=0.02)\n"
-    )
+         \x20   pyautogui.write({literal}, interval={interval:.3})\n"
+    );
+    fallback
 }
 
 /// Whether keystrokes can produce this text at all.
@@ -882,13 +905,55 @@ fn scroll_code(x: i32, y: i32, direction: ScrollDirection, amount: i32) -> Strin
     format!("import pyautogui\n{call}\n")
 }
 
+#[cfg(test)]
 fn drag_code(from_x: i32, from_y: i32, to_x: i32, to_y: i32) -> String {
+    drag_code_with_options(from_x, from_y, to_x, to_y, None, None)
+}
+
+fn drag_code_with_options(
+    from_x: i32,
+    from_y: i32,
+    to_x: i32,
+    to_y: i32,
+    duration_ms: Option<u64>,
+    steps: Option<u32>,
+) -> String {
+    if duration_ms.is_none() && steps.is_none() {
+        return format!(
+            "import pyautogui\n\
+             pyautogui.moveTo({from_x}, {from_y})\n\
+             pyautogui.mouseDown(button='left')\n\
+             pyautogui.moveTo({to_x}, {to_y}, duration=0.5)\n\
+             pyautogui.mouseUp(button='left')\n"
+        );
+    }
+    let duration = duration_ms
+        .map(|ms| ms.min(crate::types::MAX_DRAG_DURATION_MS) as f64 / 1000.0)
+        .unwrap_or(0.5);
+    let steps = steps
+        .unwrap_or(if duration_ms.is_some() { 12 } else { 1 })
+        .clamp(1, crate::types::MAX_DRAG_STEPS);
+    if steps <= 1 {
+        return format!(
+            "import pyautogui\n\
+             pyautogui.moveTo({from_x}, {from_y})\n\
+             pyautogui.mouseDown(button='left')\n\
+             pyautogui.moveTo({to_x}, {to_y}, duration={duration:.3})\n\
+             pyautogui.mouseUp(button='left')\n"
+        );
+    }
+    let per_step = duration / f64::from(steps);
     format!(
         "import pyautogui\n\
          pyautogui.moveTo({from_x}, {from_y})\n\
          pyautogui.mouseDown(button='left')\n\
-         pyautogui.moveTo({to_x}, {to_y}, duration=0.5)\n\
-         pyautogui.mouseUp(button='left')\n"
+         try:\n\
+         \x20   for step in range(1, {steps} + 1):\n\
+         \x20       x = round({from_x} + ({to_x} - {from_x}) * step / {steps})\n\
+         \x20       y = round({from_y} + ({to_y} - {from_y}) * step / {steps})\n\
+         \x20       pyautogui.moveTo(x, y, duration={per_step:.3})\n\
+         finally:\n\
+         \x20   pyautogui.mouseUp(button='left')\n"
     )
 }
 
@@ -939,6 +1004,7 @@ fn action_name(action: &DesktopAction) -> &'static str {
         DesktopAction::Scroll { .. } => "scroll",
         DesktopAction::Drag { .. } => "drag",
         DesktopAction::ReadUiTree { .. } => "read_ui_tree",
+        DesktopAction::Semantic { .. } => "semantic",
         DesktopAction::LaunchApp { .. } => "launch_app",
         DesktopAction::ActivateWindow { .. } => "activate_window",
         DesktopAction::CloseWindow { .. } => "close_window",
@@ -1301,6 +1367,20 @@ mod tests {
         let drag = drag_code(1, 2, 3, 4);
         assert!(drag.contains("pyautogui.moveTo(1, 2)"), "{drag}");
         assert!(drag.contains("pyautogui.moveTo(3, 4, duration=0.5)"), "{drag}");
+        assert!(drag.contains("pyautogui.mouseUp(button='left')"), "{drag}");
+    }
+
+    #[test]
+    fn typing_and_dragging_options_change_the_generated_snippets() {
+        let replace = type_code_with_options("hello", true, Some(40));
+        assert!(replace.contains("pyautogui.hotkey('ctrl', 'a')"), "{replace}");
+        assert!(replace.contains("pyautogui.write(\"hello\", interval=0.040)"), "{replace}");
+        let cleared = type_code_with_options("", true, None);
+        assert!(cleared.contains("pyautogui.press('backspace')"), "{cleared}");
+
+        let drag = drag_code_with_options(1, 2, 11, 22, Some(200), Some(4));
+        assert!(drag.contains("for step in range(1, 4 + 1):"), "{drag}");
+        assert!(drag.contains("duration=0.050"), "{drag}");
         assert!(drag.contains("pyautogui.mouseUp(button='left')"), "{drag}");
     }
 

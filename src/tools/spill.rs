@@ -332,7 +332,10 @@ mod tests {
 
     #[test]
     fn spill_fails_cleanly_on_unwritable_dir() {
-        let outcome = spill_output(Path::new("/nonexistent-root-xyz/nope"), "shell", "data", 100);
+        let dir = tempfile::tempdir().unwrap();
+        let blocker = dir.path().join("not-a-directory");
+        std::fs::write(&blocker, "x").unwrap();
+        let outcome = spill_output(&blocker, "shell", "data", 100);
         assert!(outcome.is_err());
     }
 

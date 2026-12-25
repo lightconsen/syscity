@@ -11,8 +11,9 @@ use crate::platform_windows::capture::VirtualDesktop;
 use crate::platform_windows::root::WindowIdentity;
 use crate::types::{
     CleanupState, ClickTarget, DesktopAction, ObservationBinding as CanonicalObservationBinding,
-    Point, PreflightRefusal, PreflightRefusalCode, PreflightRequest as CanonicalPreflightRequest,
-    PreflightVerdict as CanonicalPreflightVerdict, Rect, Rung, Tri,
+    Occluder, Point, PreflightRefusal, PreflightRefusalCode,
+    PreflightRequest as CanonicalPreflightRequest, PreflightVerdict as CanonicalPreflightVerdict,
+    Rect, Rung, Tri,
 };
 
 /// Observations older than this are stale even if the sequence matches.
@@ -191,6 +192,8 @@ pub struct LiveDesktop {
     pub foreground: Option<WindowIdentity>,
     pub focused: Option<FocusTarget>,
     pub hit_test: Option<HitTestInfo>,
+    /// Window that the live hit test found over the target point, when known.
+    pub hit_occluder: Option<Occluder>,
     pub target_element: Option<LiveElement>,
     pub sensitive_screen: bool,
 }
@@ -215,6 +218,7 @@ impl LiveDesktop {
             foreground: None,
             focused: None,
             hit_test: None,
+            hit_occluder: None,
             target_element: None,
             sensitive_screen: false,
         }
@@ -1106,13 +1110,18 @@ pub fn evaluate_preflight(request: &PreflightRequest, live: &LiveDesktop) -> Pre
                                 )
                             })
                             .unwrap_or_else(|| "nothing".to_string());
-                        return refuse(
+                        let refusal = PreflightRefusal::new(
                             PreflightRefusalCode::Occluded,
                             format!(
                                 "target point is covered by {described}, not target {}",
                                 window.describe()
                             ),
                         );
+                        let refusal = match live.hit_occluder.clone() {
+                            Some(occluder) => refusal.with_occluder(occluder),
+                            None => refusal,
+                        };
+                        return PreflightVerdict::Refuse(refusal);
                     }
                 }
             }

@@ -1246,7 +1246,7 @@ mod tests {
             &src,
             r#"{
             "connector": { "id": "broken", "display_name": "B", "version": "1.0.0" },
-            "lifecycle": { "init": { "darwin": "exit 3", "linux": "exit 3" } },
+            "lifecycle": { "init": { "darwin": "exit 3", "linux": "exit 3", "win32": "exit 3" } },
             "skills": []
         }"#,
             false,

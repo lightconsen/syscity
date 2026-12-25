@@ -85,6 +85,14 @@ impl Tool for DesktopControlTool {
                     "type": "string",
                     "description": "Text to type"
                 },
+                "replace": {
+                    "type": "boolean",
+                    "description": "Select existing text before typing"
+                },
+                "interval_ms": {
+                    "type": "integer",
+                    "description": "Delay between typed characters in milliseconds"
+                },
                 "direction": {
                     "type": "string",
                     "description": "Scroll direction",
@@ -110,6 +118,14 @@ impl Tool for DesktopControlTool {
                 "to_y": {
                     "type": "integer",
                     "description": "End Y for drag"
+                },
+                "duration_ms": {
+                    "type": "integer",
+                    "description": "Optional drag duration in milliseconds"
+                },
+                "steps": {
+                    "type": "integer",
+                    "description": "Optional number of intermediate drag motion steps"
                 },
                 "name": {
                     "type": "string",
@@ -337,6 +353,11 @@ impl Tool for DesktopControlTool {
                 let from_y = args.get("from_y").and_then(|v| v.as_i64()).unwrap_or(0);
                 let to_x = args.get("to_x").and_then(|v| v.as_i64()).unwrap_or(0);
                 let to_y = args.get("to_y").and_then(|v| v.as_i64()).unwrap_or(0);
+                let duration_ms = args.get("duration_ms").and_then(Value::as_u64);
+                let steps = args
+                    .get("steps")
+                    .and_then(Value::as_u64)
+                    .and_then(|value| u32::try_from(value).ok());
 
                 if tool != "ydotool" {
                     return Ok(ToolExecutionResult::error(
@@ -359,9 +380,33 @@ impl Tool for DesktopControlTool {
                         derr
                     )));
                 }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                let moved =
-                    Self::run_cmd("ydotool", &["mousemove", &format!("{}, {}", to_x, to_y)]).await;
+                let steps = steps
+                    .unwrap_or(if duration_ms.is_some() { 12 } else { 1 })
+                    .clamp(1, crate::types::MAX_DRAG_STEPS);
+                let step_delay = Duration::from_millis(
+                    duration_ms
+                        .map(|ms| ms.min(crate::types::MAX_DRAG_DURATION_MS) / u64::from(steps))
+                        .unwrap_or(if steps > 1 { 10 } else { 0 }),
+                );
+                if duration_ms.is_none() && steps == 1 {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                let mut moved: Result<(bool, String, String), String> =
+                    Ok((true, String::new(), String::new()));
+                for step in 1..=steps {
+                    let progress = f64::from(step) / f64::from(steps);
+                    let x = from_x + ((to_x - from_x) as f64 * progress).round() as i64;
+                    let y = from_y + ((to_y - from_y) as f64 * progress).round() as i64;
+                    moved = Self::run_cmd("ydotool", &["mousemove", &format!("{}, {}", x, y)])
+                        .await
+                        .map_err(|e| e.to_string());
+                    if !matches!(moved, Ok((true, _, _))) {
+                        break;
+                    }
+                    if !step_delay.is_zero() {
+                        tokio::time::sleep(step_delay).await;
+                    }
+                }
                 // Release Guard: whatever the move did, the button must come up.
                 let released = Self::run_cmd("ydotool", &["mouseup", "0xC0"]).await;
                 match (moved, released) {
@@ -421,21 +466,69 @@ impl Tool for DesktopControlTool {
             }
             "type" => {
                 let text = args.get("text").and_then(|v| v.as_str()).unwrap_or("");
-
-                if tool == "ydotool" {
-                    let (ok, _, err) = Self::run_cmd("ydotool", &["type", text]).await?;
+                let replace = args
+                    .get("replace")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let interval_ms = args.get("interval_ms").and_then(Value::as_u64);
+                if replace {
+                    let (selected, _, serr) = if tool == "ydotool" {
+                        Self::run_cmd("ydotool", &["key", "ctrl a"]).await?
+                    } else {
+                        Self::run_cmd("wtype", &["C-a"]).await?
+                    };
+                    if !selected {
+                        return Ok(ToolExecutionResult::error(format!(
+                            "Select-all before replace failed: {}",
+                            serr
+                        )));
+                    }
+                    if text.is_empty() {
+                        let (ok, _, err) = if tool == "ydotool" {
+                            Self::run_cmd("ydotool", &["key", "BackSpace"]).await?
+                        } else {
+                            Self::run_cmd("wtype", &["BackSpace"]).await?
+                        };
+                        return Ok(if ok {
+                            ToolExecutionResult::success("Replaced text with empty value")
+                        } else {
+                            ToolExecutionResult::error(format!("Clear field failed: {}", err))
+                        });
+                    }
+                }
+                let interval = Duration::from_millis(
+                    interval_ms
+                        .unwrap_or(0)
+                        .min(crate::types::MAX_TYPE_INTERVAL_MS),
+                );
+                if interval.is_zero() {
+                    let (ok, _, err) = if tool == "ydotool" {
+                        Self::run_cmd("ydotool", &["type", text]).await?
+                    } else {
+                        Self::run_cmd("wtype", &[text]).await?
+                    };
                     if ok {
                         Ok(ToolExecutionResult::success(format!("Typed: {}", text)))
                     } else {
                         Ok(ToolExecutionResult::error(format!("Type failed: {}", err)))
                     }
                 } else {
-                    let (ok, _, err) = Self::run_cmd("wtype", &[text]).await?;
-                    if ok {
-                        Ok(ToolExecutionResult::success(format!("Typed: {}", text)))
-                    } else {
-                        Ok(ToolExecutionResult::error(format!("Type failed: {}", err)))
+                    let total = text.chars().count();
+                    for (index, ch) in text.chars().enumerate() {
+                        let piece = ch.to_string();
+                        let (ok, _, err) = if tool == "ydotool" {
+                            Self::run_cmd("ydotool", &["type", &piece]).await?
+                        } else {
+                            Self::run_cmd("wtype", &[&piece]).await?
+                        };
+                        if !ok {
+                            return Ok(ToolExecutionResult::error(format!("Type failed: {}", err)));
+                        }
+                        if index + 1 < total {
+                            tokio::time::sleep(interval).await;
+                        }
                     }
+                    Ok(ToolExecutionResult::success(format!("Typed: {}", text)))
                 }
             }
             "key" => {

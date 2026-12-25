@@ -512,6 +512,8 @@ async fn test_goals_not_auto_resumed_on_restart() {
         text
     );
 
-    // Cleanup: cancel on gw1 (cancels the live runner or discards the file).
-    cancel_goal_and_wait(&mut client1, &goal_id).await;
+    // Starting gw2 stops gw1 in the shared harness; discard the suspended
+    // record through the live gateway so later tests see a clean goal store.
+    let _ = &mut client1;
+    cancel_goal_and_wait(&mut client2, &goal_id).await;
 }

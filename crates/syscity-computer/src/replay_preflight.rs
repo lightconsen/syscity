@@ -74,7 +74,7 @@ pub fn targets_of(action: &DesktopAction) -> Vec<&ClickTarget> {
         | DesktopAction::DoubleClick { target, .. }
         | DesktopAction::Hover { target }
         | DesktopAction::Scroll { target, .. } => vec![target],
-        DesktopAction::Drag { from, to } => vec![from, to],
+        DesktopAction::Drag { from, to, .. } => vec![from, to],
         DesktopAction::Type { target: Some(target), .. } => vec![target],
         _ => Vec::new(),
     }
@@ -258,6 +258,8 @@ mod tests {
             DesktopAction::Drag {
                 from: ClickTarget::ElementLabel("Invoices".into()),
                 to: ClickTarget::ElementLabel("Invoices".into()),
+                duration_ms: None,
+                steps: None,
             },
         )];
         let found = find_ambiguous(&steps, &tree);

@@ -119,11 +119,13 @@ impl DesktopControlTool {
     /// leave the left button held: every later click in every app then arrives
     /// as part of the drag. The release is attempted unconditionally, and the
     /// result says which path ran.
-    async fn drag(
+    async fn drag_with_options(
         from_x: i64,
         from_y: i64,
         to_x: i64,
         to_y: i64,
+        duration_ms: Option<u64>,
+        steps: Option<u32>,
     ) -> crate::Result<ToolExecutionResult> {
         let moved_to_start =
             Self::run_xdotool(&["mousemove", &format!("{}", from_x), &format!("{}", from_y)]).await;
@@ -145,14 +147,34 @@ impl DesktopControlTool {
             return Ok(ToolExecutionResult::error(format!("Drag failed: {}", err)));
         }
 
-        let moved =
-            match Self::run_xdotool(&["mousemove", &format!("{}", to_x), &format!("{}", to_y)])
-                .await
-            {
-                Ok((true, _, _)) => Ok(()),
-                Ok((_, _, err)) => Err(err),
-                Err(e) => Err(e.to_string()),
-            };
+        let steps = steps
+            .unwrap_or(if duration_ms.is_some() { 12 } else { 1 })
+            .clamp(1, crate::types::MAX_DRAG_STEPS);
+        let step_delay = Duration::from_millis(
+            duration_ms
+                .map(|ms| ms.min(crate::types::MAX_DRAG_DURATION_MS) / u64::from(steps))
+                .unwrap_or(if steps > 1 { 10 } else { 0 }),
+        );
+        let mut moved: Result<(), String> = Ok(());
+        for step in 1..=steps {
+            let progress = f64::from(step) / f64::from(steps);
+            let x = from_x + ((to_x - from_x) as f64 * progress).round() as i64;
+            let y = from_y + ((to_y - from_y) as f64 * progress).round() as i64;
+            match Self::run_xdotool(&["mousemove", &x.to_string(), &y.to_string()]).await {
+                Ok((true, _, _)) => {}
+                Ok((_, _, err)) => {
+                    moved = Err(err);
+                    break;
+                }
+                Err(e) => {
+                    moved = Err(e.to_string());
+                    break;
+                }
+            }
+            if !step_delay.is_zero() {
+                tokio::time::sleep(step_delay).await;
+            }
+        }
         // Whatever the move did, the button is down; it must come up.
         let (released, _, release_err) = Self::run_xdotool(&["mouseup", "1"])
             .await
@@ -1011,10 +1033,19 @@ impl DesktopControlTool {
                             return Some(Ok(ToolExecutionResult::error(e)))
                         }
                     };
+                let duration_ms = args.get("duration_ms").and_then(Value::as_u64);
+                let steps = args
+                    .get("steps")
+                    .and_then(Value::as_u64)
+                    .and_then(|value| u32::try_from(value).ok());
                 let op_input = input.clone();
                 let outcome = tokio::task::spawn_blocking(move || {
-                    op_input
-                        .drag(crate::types::Point::new(fx, fy), crate::types::Point::new(tx, ty))
+                    op_input.drag_with_options(
+                        crate::types::Point::new(fx, fy),
+                        crate::types::Point::new(tx, ty),
+                        duration_ms,
+                        steps,
+                    )
                 })
                 .await
                 .unwrap_or_else(|e| {
@@ -1109,17 +1140,24 @@ impl DesktopControlTool {
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
+                let replace = args
+                    .get("replace")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let interval_ms = args.get("interval_ms").and_then(Value::as_u64);
                 let op_input = input.clone();
                 let op_text = text.clone();
-                let outcome = tokio::task::spawn_blocking(move || op_input.type_text(&op_text))
-                    .await
-                    .unwrap_or_else(|e| {
-                        Err(crate::platform_linux::x11_input::InputError::Partial {
-                            sent: 0,
-                            message: format!("native input worker failed: {e}"),
-                            uncertain: true,
-                        })
-                    });
+                let outcome = tokio::task::spawn_blocking(move || {
+                    op_input.type_text_with_options(&op_text, replace, interval_ms)
+                })
+                .await
+                .unwrap_or_else(|e| {
+                    Err(crate::platform_linux::x11_input::InputError::Partial {
+                        sent: 0,
+                        message: format!("native input worker failed: {e}"),
+                        uncertain: true,
+                    })
+                });
                 let cleanup = if outcome.is_err() {
                     Some(Self::run_native_cleanup(input.clone()).await)
                 } else {
@@ -1342,9 +1380,25 @@ impl Tool for DesktopControlTool {
                     "type": "integer",
                     "description": "End Y coordinate for drag"
                 },
+                "duration_ms": {
+                    "type": "integer",
+                    "description": "Optional drag duration in milliseconds"
+                },
+                "steps": {
+                    "type": "integer",
+                    "description": "Optional number of intermediate drag motion steps"
+                },
                 "text": {
                     "type": "string",
                     "description": "Text to type"
+                },
+                "replace": {
+                    "type": "boolean",
+                    "description": "Select existing text before typing"
+                },
+                "interval_ms": {
+                    "type": "integer",
+                    "description": "Delay between typed characters in milliseconds"
                 },
                 "keys": {
                     "type": "array",
@@ -1495,7 +1549,38 @@ impl Tool for DesktopControlTool {
                 }
                 "type" => {
                     let text = args.get("text").and_then(|v| v.as_str()).unwrap_or("");
-                    let (ok, _, err) = Self::run_xdotool(&["type", text]).await?;
+                    let replace = args
+                        .get("replace")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let interval_ms = args.get("interval_ms").and_then(Value::as_u64);
+                    if replace {
+                        let (selected, _, serr) = Self::run_xdotool(&["key", "ctrl+a"]).await?;
+                        if !selected {
+                            return Ok(ToolExecutionResult::error(format!(
+                                "Select-all before replace failed: {serr}"
+                            )));
+                        }
+                    }
+                    if text.is_empty() && replace {
+                        let (ok, _, err) = Self::run_xdotool(&["key", "BackSpace"]).await?;
+                        return Ok(if ok {
+                            ToolExecutionResult::success("Replaced text with empty value")
+                        } else {
+                            ToolExecutionResult::error(format!("Clear field failed: {}", err))
+                        });
+                    }
+                    let args_ref: Vec<String> = match interval_ms {
+                        Some(ms) => vec![
+                            "type".to_string(),
+                            "--delay".to_string(),
+                            ms.min(crate::types::MAX_TYPE_INTERVAL_MS).to_string(),
+                            text.to_string(),
+                        ],
+                        None => vec!["type".to_string(), text.to_string()],
+                    };
+                    let arg_refs: Vec<&str> = args_ref.iter().map(String::as_str).collect();
+                    let (ok, _, err) = Self::run_xdotool(&arg_refs).await?;
                     if ok {
                         Ok(ToolExecutionResult::success(format!("Typed text: {}", text)))
                     } else {
@@ -1602,7 +1687,12 @@ impl Tool for DesktopControlTool {
                     let from_y = args.get("from_y").and_then(|v| v.as_i64()).unwrap_or(0);
                     let to_x = args.get("to_x").and_then(|v| v.as_i64()).unwrap_or(0);
                     let to_y = args.get("to_y").and_then(|v| v.as_i64()).unwrap_or(0);
-                    Self::drag(from_x, from_y, to_x, to_y).await
+                    let duration_ms = args.get("duration_ms").and_then(Value::as_u64);
+                    let steps = args
+                        .get("steps")
+                        .and_then(Value::as_u64)
+                        .and_then(|value| u32::try_from(value).ok());
+                    Self::drag_with_options(from_x, from_y, to_x, to_y, duration_ms, steps).await
                 }
                 // A bare pointer move: no button goes down, so this is a hover
                 // and not the first half of a click.

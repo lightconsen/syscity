@@ -791,18 +791,27 @@ fn retarget_action(
             target: retarget(target, vision),
             button,
         },
-        DesktopAction::Type { text, target } => DesktopAction::Type {
+        DesktopAction::Type {
+            text,
+            target,
+            replace,
+            interval_ms,
+        } => DesktopAction::Type {
             text,
             target: target.map(|t| retarget(t, vision)),
+            replace,
+            interval_ms,
         },
         DesktopAction::Scroll { target, direction, amount } => DesktopAction::Scroll {
             target: retarget(target, vision),
             direction,
             amount,
         },
-        DesktopAction::Drag { from, to } => DesktopAction::Drag {
+        DesktopAction::Drag { from, to, duration_ms, steps } => DesktopAction::Drag {
             from: retarget(from, vision),
             to: retarget(to, vision),
+            duration_ms,
+            steps,
         },
         // A hover on a visually-detected control is the same problem as a
         // click on one: the adapter cannot resolve the scan's id, so the

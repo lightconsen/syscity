@@ -67,6 +67,7 @@ pub fn is_screen_mutating_action(action: &DesktopAction) -> bool {
         action,
         DesktopAction::Click { .. }
             | DesktopAction::DoubleClick { .. }
+            | DesktopAction::Semantic { .. }
             | DesktopAction::Type { .. }
             | DesktopAction::KeyPress { .. }
             | DesktopAction::Scroll { .. }

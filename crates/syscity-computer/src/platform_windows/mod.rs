@@ -163,17 +163,26 @@ impl WindowsComputerAdapter {
                 };
                 (InputBatch::new().scroll_pointer(&desktop, point, delta, horizontal), "scroll")
             }
-            DesktopAction::Drag { from, to } => {
+            DesktopAction::Drag { from, to, duration_ms, steps } => {
                 let from_target = self.resolve_target(&from).await?;
                 let to_target = self.resolve_target(&to).await?;
                 let from_point = from_target.coordinates()?;
                 let to_point = to_target.coordinates()?;
                 (
-                    InputBatch::new().drag(&desktop, from_point, to_point, MouseButton::Left),
+                    InputBatch::new().drag_with_options(
+                        &desktop,
+                        from_point,
+                        to_point,
+                        MouseButton::Left,
+                        duration_ms,
+                        steps,
+                    ),
                     "drag",
                 )
             }
-            DesktopAction::Type { text, .. } => (InputBatch::new().text(&text), "type"),
+            DesktopAction::Type { text, replace, interval_ms, .. } => {
+                (InputBatch::new().text_with_options(&text, replace, interval_ms), "type")
+            }
             DesktopAction::KeyPress { keys } => {
                 let batch = if keys.len() == 1 {
                     InputBatch::new().key(&keys[0])
@@ -301,6 +310,54 @@ impl ComputerAdapter for WindowsComputerAdapter {
                 )
                 .await
             }
+        }
+    }
+
+    fn ime_composition(&self) -> Option<crate::types::ImeComposition> {
+        #[cfg(target_os = "windows")]
+        {
+            if !self.switches.native_input {
+                return None;
+            }
+            match crate::platform_windows::win32::read_ime_composition() {
+                Ok(composition) => composition,
+                Err(error) => {
+                    tracing::debug!("[computer] IME composition readback unavailable: {error}");
+                    None
+                }
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            None
+        }
+    }
+
+    fn native_frame_stream(&self) -> Option<tokio::sync::mpsc::Receiver<Screenshot>> {
+        #[cfg(target_os = "windows")]
+        {
+            if !self.switches.native_capture {
+                return None;
+            }
+            if !matches!(
+                self.switches.capture_backend,
+                None | Some(crate::platform_windows::capture::CaptureBackendKind::Dxgi)
+            ) {
+                return None;
+            }
+            let runtime = self.runtime.as_ref()?;
+            let desktop = runtime.current_desktop().ok()?;
+            match crate::platform_windows::win32_capture::start_dxgi_frame_stream(desktop) {
+                Ok(rx) => Some(rx),
+                Err(error) => {
+                    tracing::debug!("[computer] native DXGI frame stream unavailable: {error}");
+                    None
+                }
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            None
         }
     }
 
@@ -492,11 +549,21 @@ impl ComputerAdapter for WindowsComputerAdapter {
                 )
                 .await
             }
-            DesktopAction::Drag { from, to } => {
+            DesktopAction::Drag { from, to, duration_ms, steps } => {
                 if self.switches.native_input {
                     return self
-                        .native_input_action(DesktopAction::Drag { from, to }, Rung::Pixel)
+                        .native_input_action(
+                            DesktopAction::Drag { from, to, duration_ms, steps },
+                            Rung::Pixel,
+                        )
                         .await;
+                }
+                if duration_ms.is_some() || steps.is_some() {
+                    return Err(ComputerError::UnsupportedPlatform(
+                        "drag duration_ms/steps require native Windows input (enable it or clear \
+                         SYSCITY_WINDOWS_NATIVE_INPUT=0)"
+                            .to_string(),
+                    ));
                 }
                 let (from_x, from_y) = self.resolve_click_point(from).await?;
                 let (to_x, to_y) = self.resolve_click_point(to).await?;
@@ -571,14 +638,26 @@ impl ComputerAdapter for WindowsComputerAdapter {
                 )
                 .await
             }
-            DesktopAction::Type { text, .. } => {
+            DesktopAction::Type { text, replace, interval_ms, .. } => {
                 if self.switches.native_input {
                     return self
                         .native_input_action(
-                            DesktopAction::Type { text, target: None },
+                            DesktopAction::Type {
+                                text,
+                                target: None,
+                                replace,
+                                interval_ms,
+                            },
                             Rung::Keyboard,
                         )
                         .await;
+                }
+                if replace || interval_ms.is_some() {
+                    return Err(ComputerError::UnsupportedPlatform(
+                        "type replace/interval_ms require native Windows input (enable it or clear \
+                         SYSCITY_WINDOWS_NATIVE_INPUT=0)"
+                            .to_string(),
+                    ));
                 }
                 let args = serde_json::json!({ "action": "type", "text": text });
                 crate::platform_common::run_action_tool(
@@ -818,6 +897,10 @@ impl ComputerAdapter for WindowsComputerAdapter {
                 let tree = self.read_ui_tree(app.as_deref()).await?;
                 Ok(ActionResult::success(serde_json::to_string(&tree).unwrap_or_default()))
             }
+            DesktopAction::Semantic { target, action } => {
+                let resolved = ComputerAdapter::resolve_target(self, &target).await?;
+                ComputerAdapter::perform_ax_action(self, &resolved, action).await
+            }
         }
     }
 
@@ -999,6 +1082,12 @@ impl WindowsComputerAdapter {
             AxAction::Press => "press",
             AxAction::Focus => "focus",
             AxAction::SetValue { .. } => "set_value",
+            _ => {
+                return Err(ComputerError::UnsupportedPlatform(format!(
+                    "legacy Windows accessibility tool cannot perform {}",
+                    action.as_str()
+                )))
+            }
         };
         let mut args = serde_json::json!({
             "action": action_name,

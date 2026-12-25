@@ -157,6 +157,7 @@ pub struct WindowCaptureInfo {
     pub title: Option<String>,
     pub owner_name: Option<String>,
     pub owner_pid: Option<i32>,
+    pub process_generation: Option<u64>,
     pub layer: i32,
     pub bounds: WindowCaptureBounds,
     /// Fraction of the target bounds not covered by opaque windows above it.
@@ -173,6 +174,7 @@ impl WindowCaptureInfo {
             title: resolved.window.title.clone(),
             owner_name: resolved.window.owner_name.clone(),
             owner_pid: resolved.window.owner_pid,
+            process_generation: resolved.window.process_generation,
             layer: resolved.window.layer,
             bounds: bounds.into(),
             visible_ratio: resolved.occlusion.visible_ratio,
@@ -2374,6 +2376,61 @@ mod tests {
     }
 
     #[test]
+    fn fractional_scale_and_negative_origin_plan_region_and_window_consistently() {
+        let display = DisplayGeometry {
+            display_id: 3,
+            ..geometry(Rect::new(-1000, -500, 1000, 700), 1500, 1050)
+        };
+        let plan = plan_capture(&display, Some(Rect::new(-950, -490, 333, 221))).expect("plan");
+        assert_eq!((plan.source_x, plan.source_y), (50.0, 10.0));
+        assert_eq!((plan.source_width, plan.source_height), (333.0, 221.0));
+        assert_eq!((plan.output_width, plan.output_height), (500, 332));
+
+        let bounds = WindowBounds {
+            x: -900.5,
+            y: -450.25,
+            width: 101.5,
+            height: 33.25,
+        };
+        let window = plan_window_capture(&bounds, &display).expect("window plan");
+        assert_eq!(window.window_bounds, Some(bounds));
+        assert_eq!((window.output_width, window.output_height), (152, 50));
+    }
+
+    #[test]
+    fn mixed_scale_negative_origin_displays_select_the_largest_overlap() {
+        let main = DisplayGeometry {
+            display_id: 1,
+            ..geometry(Rect::new(0, 0, 1512, 982), 3024, 1964)
+        };
+        let external = DisplayGeometry {
+            display_id: 2,
+            ..geometry(Rect::new(-1920, -200, 1920, 1080), 1920, 1080)
+        };
+        let displays = vec![main, external];
+        let on_external = WindowBounds {
+            x: -1500.0,
+            y: -100.0,
+            width: 800.0,
+            height: 600.0,
+        };
+        assert_eq!(select_display_for_window(&on_external, &displays), Some(1));
+        let plan = plan_window_capture(&on_external, &displays[1]).expect("external plan");
+        assert_eq!((plan.output_width, plan.output_height), (800, 600));
+
+        // Overlaps both, but more of its area sits on the Retina display.
+        let crossing = WindowBounds {
+            x: -100.0,
+            y: 0.0,
+            width: 600.0,
+            height: 400.0,
+        };
+        assert_eq!(select_display_for_window(&crossing, &displays), Some(0));
+        let plan = plan_window_capture(&crossing, &displays[0]).expect("main plan");
+        assert_eq!((plan.output_width, plan.output_height), (1200, 800));
+    }
+
+    #[test]
     fn region_outside_the_display_is_refused() {
         let display = geometry(Rect::new(0, 0, 1000, 700), 2000, 1400);
         let error =
@@ -2877,6 +2934,7 @@ mod tests {
             title: Some("Docs".to_string()),
             owner_name: Some("Editor".to_string()),
             owner_pid: Some(42),
+            process_generation: Some(1_700_000_000),
             layer: 0,
             bounds: WindowCaptureBounds {
                 x: 10.0,
@@ -2897,6 +2955,7 @@ mod tests {
         let above = WindowRecord {
             window_number: 10,
             owner_pid: Some(42),
+            process_generation: Some(1_700_000_000),
             owner_name: Some("Panel".to_string()),
             title: Some("Front".to_string()),
             bounds: Some(WindowBounds {
@@ -2911,6 +2970,7 @@ mod tests {
         let target = WindowRecord {
             window_number: 20,
             owner_pid: Some(43),
+            process_generation: Some(1_700_000_000),
             owner_name: Some("Editor".to_string()),
             title: Some("Docs".to_string()),
             bounds: Some(WindowBounds {

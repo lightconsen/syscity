@@ -238,6 +238,70 @@ class ReplayTest(unittest.TestCase):
         self.assertEqual(report["source_commit"], "abc123")
         self.assertNotIn("never-in-report", json.dumps(report))
 
+    def test_report_compares_against_a_baseline_with_task_level_regressions(self):
+        args = SimpleNamespace(
+            split="test_small",
+            meta=None,
+            domain="all",
+            syscity="/opt/syscity",
+            mode="step",
+            provider="deepseek",
+            model="deepseek-v4-flash",
+            max_steps=60,
+            provider_name="docker",
+        )
+        baseline = {
+            "schema": 1,
+            "scored": 4,
+            "passed": 3,
+            "success_rate": 0.75,
+            "source_commit": "old",
+            "started_at": "2026-01-01T00:00:00Z",
+            "task_results": [
+                {"task": "demo/a", "passed": True},
+                {"task": "demo/b", "passed": True},
+                {"task": "demo/c", "passed": False},
+                {"task": "demo/gone", "passed": True},
+            ],
+        }
+        started = datetime(2026, 1, 8, 3, 4, 5, tzinfo=timezone.utc)
+        report = osworld_run.build_report(
+            args,
+            ["p/a/result.txt", "p/b/result.txt", "p/c/result.txt", "p/new/result.txt"],
+            [1.0, 0.0, 1.0, 0.0],
+            [],
+            5,
+            started,
+            started + timedelta(seconds=10),
+            "new",
+            task_results=[
+                {"task": "demo/a", "passed": True},
+                {"task": "demo/b", "passed": False},
+                {"task": "demo/c", "passed": True},
+                {"task": "demo/new", "passed": False},
+            ],
+            baseline=baseline,
+        )
+        comparison = report["comparison"]
+        self.assertEqual(comparison["baseline_success_rate"], 0.75)
+        self.assertEqual(comparison["success_rate_delta"], -0.25)
+        self.assertEqual(comparison["scored_delta"], 0)
+        self.assertEqual(comparison["passed_delta"], -1)
+        self.assertEqual(comparison["tasks_compared"], 3)
+        self.assertEqual(comparison["regressed"], ["demo/b"])
+        self.assertEqual(comparison["fixed"], ["demo/c"])
+        self.assertEqual(comparison["baseline_only"], ["demo/gone"])
+        self.assertEqual(comparison["current_only"], ["demo/new"])
+        self.assertEqual(comparison["baseline_commit"], "old")
+
+    def test_load_baseline_rejects_a_file_that_is_not_a_summary(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "not-a-summary.json")
+            with open(path, "w", encoding="utf-8") as handle:
+                json.dump({"hello": "world"}, handle)
+            with self.assertRaises(SystemExit):
+                osworld_run.load_baseline(path)
+
 
 CLICK = "import pyautogui\npyautogui.click(1, 2, button='left')\n"
 TYPE = "import pyautogui\npyautogui.write('hi')\n"
@@ -400,6 +464,178 @@ class StepTest(unittest.TestCase):
         with self.assertRaises(SyscityRunFailed):
             agent.predict("do it", {})
         self.assertLess(time.monotonic() - started, 10.0, "the wait is bounded")
+
+
+class OrchestrationTest(unittest.TestCase):
+    """Drive run.main() with a fake OSWorld checkout and fake lib_run_single.
+
+    This is the offline end-to-end shape of the benchmark runner: official
+    scoring stays in the fake upstream, while run.py owns task selection,
+    result files, infrastructure-error separation, report writing and closing
+    the environment on every exit path.
+    """
+
+    def test_run_main_scores_passes_separates_infra_errors_and_closes_env(self):
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as root:
+            examples_root = os.path.join(root, "config")
+            domain = "demo"
+            os.makedirs(os.path.join(examples_root, "examples", domain), exist_ok=True)
+            ids = ["pass1", "fail1", "infra1", "boom1"]
+            for example_id in ids:
+                with open(
+                    os.path.join(examples_root, "examples", domain, example_id + ".json"),
+                    "w",
+                    encoding="utf-8",
+                ) as handle:
+                    json.dump(
+                        {"id": example_id, "instruction": "do " + example_id}, handle
+                    )
+            meta_path = os.path.join(examples_root, "meta.json")
+            with open(meta_path, "w", encoding="utf-8") as handle:
+                json.dump({domain: ids}, handle)
+
+            with open(os.path.join(root, "lib_run_single.py"), "w", encoding="utf-8") as handle:
+                handle.write(
+                    r"""import json, os
+
+def run_single_example(agent, env, example, harness_steps, instruction, args, result_dir, scores):
+    example_id = example["id"]
+    with open(os.environ["FAKE_RUN_LOG"], "a", encoding="utf-8") as log:
+        log.write(json.dumps({"kind": "run", "id": example_id, "port": agent.port}) + "\n")
+    if example_id.startswith("pass"):
+        scores.append(1.0)
+        with open(os.path.join(result_dir, "result.txt"), "w", encoding="utf-8") as out:
+            out.write("1")
+    elif example_id.startswith("fail"):
+        scores.append(0.0)
+        with open(os.path.join(result_dir, "result.txt"), "w", encoding="utf-8") as out:
+            out.write("0")
+    elif example_id.startswith("infra"):
+        from sycity_agent import SyscityRunFailed
+        raise SyscityRunFailed("simulated infrastructure failure")
+    else:
+        raise RuntimeError("simulated harness exception")
+
+def record_example_error(example, domain, example_id, error, env, result_dir, args):
+    with open(os.environ["FAKE_RUN_LOG"], "a", encoding="utf-8") as log:
+        log.write(json.dumps({
+            "kind": "error",
+            "id": example_id,
+            "error_type": type(error).__name__,
+        }) + "\n")
+"""
+                )
+
+            desktop_env_dir = os.path.join(root, "desktop_env")
+            os.makedirs(desktop_env_dir, exist_ok=True)
+            with open(os.path.join(desktop_env_dir, "__init__.py"), "w", encoding="utf-8"):
+                pass
+            with open(
+                os.path.join(desktop_env_dir, "desktop_env.py"), "w", encoding="utf-8"
+            ) as handle:
+                handle.write(
+                    r"""import json, os
+
+class DesktopEnv:
+    def __init__(self, **kwargs):
+        self.server_port = 5555
+        self.kwargs = kwargs
+        with open(os.environ["FAKE_RUN_LOG"], "a", encoding="utf-8") as log:
+            log.write(json.dumps({"kind": "env_init", "kwargs": kwargs}) + "\n")
+
+    def close(self):
+        with open(os.environ["FAKE_RUN_LOG"], "a", encoding="utf-8") as log:
+            log.write(json.dumps({"kind": "env_close"}) + "\n")
+"""
+                )
+
+            run_log = os.path.join(root, "run.log")
+            result_dir = os.path.join(root, "results")
+            saved_path = list(sys.path)
+            saved_modules = {
+                name: module
+                for name, module in sys.modules.items()
+                if name == "lib_run_single"
+                or name == "desktop_env"
+                or name.startswith("desktop_env.")
+            }
+            for name in list(saved_modules):
+                sys.modules.pop(name, None)
+            try:
+                with mock.patch.dict(
+                    os.environ,
+                    {
+                        "FAKE_RUN_LOG": run_log,
+                        "SYSCITY_COMMIT": "abc123",
+                    },
+                ):
+                    code = osworld_run.main(
+                        [
+                            "--osworld-root",
+                            root,
+                            "--meta",
+                            meta_path,
+                            "--test-config-base-dir",
+                            examples_root,
+                            "--result-dir",
+                            result_dir,
+                            "--mode",
+                            "step",
+                            "--provider-name",
+                            "docker",
+                            "--provider",
+                            "deepseek",
+                            "--model",
+                            "deepseek-v4-flash",
+                            "--max-steps",
+                            "5",
+                        ]
+                    )
+            finally:
+                sys.path[:] = saved_path
+                for name in list(sys.modules):
+                    if (
+                        name == "lib_run_single"
+                        or name == "desktop_env"
+                        or name.startswith("desktop_env.")
+                    ):
+                        sys.modules.pop(name, None)
+                sys.modules.update(saved_modules)
+
+            self.assertEqual(code, 0)
+            with open(os.path.join(result_dir, "summary", "syscity.json"), "r", encoding="utf-8") as handle:
+                report = json.load(handle)
+            self.assertEqual(report["scored"], 2)
+            self.assertEqual(report["passed"], 1)
+            self.assertEqual(report["success_rate"], 0.5)
+            self.assertEqual(report["infra_errors"], 2)
+            self.assertEqual(report["tasks_requested"], 4)
+            self.assertEqual(report["mode"], "step")
+            self.assertEqual(report["vm_provider"], "docker")
+            self.assertEqual(report["source_commit"], "abc123")
+            self.assertEqual(len(report["result_paths"]), 2)
+            outcomes = {item["task"]: item for item in report["task_results"]}
+            self.assertTrue(outcomes["demo/pass1"]["passed"])
+            self.assertFalse(outcomes["demo/fail1"]["passed"])
+            self.assertFalse(outcomes["demo/infra1"]["passed"])
+            self.assertTrue(outcomes["demo/infra1"]["infra_error"])
+            self.assertFalse(outcomes["demo/boom1"]["passed"])
+
+            with open(run_log, "r", encoding="utf-8") as handle:
+                events = [json.loads(line) for line in handle if line.strip()]
+            kinds = [event["kind"] for event in events]
+            self.assertIn("env_init", kinds)
+            self.assertIn("env_close", kinds)
+            init = next(event for event in events if event["kind"] == "env_init")
+            self.assertEqual(init["kwargs"]["action_space"], "pyautogui")
+            self.assertFalse(init["kwargs"]["require_a11y_tree"])
+            error_ids = sorted(event["id"] for event in events if event["kind"] == "error")
+            self.assertEqual(error_ids, ["boom1", "infra1"])
+            run_ids = [event["id"] for event in events if event["kind"] == "run"]
+            self.assertEqual(run_ids, ids)
+            self.assertTrue(all(event["port"] == 5555 for event in events if event["kind"] == "run"))
 
 
 if __name__ == "__main__":

@@ -15,6 +15,8 @@ pub const ENV_NATIVE_AX: &str = "SYSCITY_MACOS_NATIVE_AX";
 pub const ENV_NATIVE_CAPTURE: &str = "SYSCITY_MACOS_NATIVE_CAPTURE";
 /// Native observation binding and preflight checks.
 pub const ENV_NATIVE_PREFLIGHT: &str = "SYSCITY_MACOS_NATIVE_PREFLIGHT";
+/// Native Core Graphics mouse/keyboard input.
+pub const ENV_NATIVE_INPUT: &str = "SYSCITY_MACOS_NATIVE_INPUT";
 
 /// Whether a switch is enabled for a raw environment value.
 ///
@@ -51,6 +53,10 @@ pub fn native_preflight_enabled() -> bool {
     env_flag(ENV_NATIVE_PREFLIGHT)
 }
 
+pub fn native_input_enabled() -> bool {
+    env_flag(ENV_NATIVE_INPUT)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -81,6 +87,7 @@ mod tests {
             ENV_NATIVE_AX,
             ENV_NATIVE_CAPTURE,
             ENV_NATIVE_PREFLIGHT,
+            ENV_NATIVE_INPUT,
         ] {
             if std::env::var(name).is_err() {
                 assert!(flag_enabled(None), "{name}");

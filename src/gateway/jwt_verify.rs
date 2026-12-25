@@ -283,8 +283,7 @@ mod tests {
     }
 
     fn test_key() -> TestKey {
-        let private =
-            rsa::RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048).expect("generate a test key");
+        let private = rsa::PrivateKey::new(&mut rand::rng(), 2048).expect("generate a test key");
         let public = private.to_public_key();
 
         let pem = private
@@ -300,8 +299,8 @@ mod tests {
                     "use": "sig",
                     "alg": "RS256",
                     "kid": KID,
-                    "n": base64_url(&public.n().to_bytes_be()),
-                    "e": base64_url(&public.e().to_bytes_be()),
+                    "n": base64_url(&public.n().to_be_bytes_trimmed_vartime()),
+                    "e": base64_url(&public.e().to_be_bytes_trimmed_vartime()),
                 }]
             }),
         }

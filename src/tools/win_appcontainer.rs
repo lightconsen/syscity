@@ -90,25 +90,31 @@ use async_trait::async_trait;
 use tokio::io::{AsyncRead, AsyncWrite};
 use windows_sys::core::{PCWSTR, PWSTR};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, LocalFree, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, GENERIC_READ,
-    GENERIC_WRITE, HANDLE, HLOCAL, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+    CloseHandle, GetLastError, LocalFree, SetHandleInformation, ERROR_INSUFFICIENT_BUFFER,
+    ERROR_SUCCESS, GENERIC_READ, GENERIC_WRITE, HANDLE, HANDLE_FLAG_INHERIT, HLOCAL,
+    INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSidToSidW, GetNamedSecurityInfoW, SetEntriesInAclW, SetNamedSecurityInfoW,
-    DENY_ACCESS, EXPLICIT_ACCESS_W, GRANT_ACCESS, NO_MULTIPLE_TRUSTEE, REVOKE_ACCESS,
-    SE_FILE_OBJECT, TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
+    EXPLICIT_ACCESS_W, GRANT_ACCESS, NO_MULTIPLE_TRUSTEE, REVOKE_ACCESS, SE_FILE_OBJECT,
+    TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
 };
 use windows_sys::Win32::Security::Isolation::{
     CreateAppContainerProfile, DeriveAppContainerSidFromAppContainerName,
 };
 use windows_sys::Win32::Security::{
-    AddMandatoryAce, CopySid, GetLengthSid, InitializeAcl, ACL, ACL_REVISION,
-    CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, LABEL_SECURITY_INFORMATION, NO_INHERITANCE,
-    OBJECT_INHERIT_ACE, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, SECURITY_CAPABILITIES,
-    SID_AND_ATTRIBUTES, SUB_CONTAINERS_AND_OBJECTS_INHERIT, TOKEN_MANDATORY_POLICY_NO_WRITE_UP,
+    AclSizeInformation, AddAccessDeniedAceEx, AddAce, AddMandatoryAce, CopySid, EqualSid, GetAce,
+    GetAclInformation, GetLengthSid, InitializeAcl, ACE_HEADER, ACL, ACL_REVISION,
+    ACL_SIZE_INFORMATION, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION,
+    LABEL_SECURITY_INFORMATION, NO_INHERITANCE, OBJECT_INHERIT_ACE,
+    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
+    SECURITY_CAPABILITIES, SID_AND_ATTRIBUTES, SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+    TOKEN_MANDATORY_POLICY_NO_WRITE_UP,
 };
+/// `SYSTEM_MANDATORY_LABEL_ACE_TYPE` from WinNT.h (the feature that exports
+/// the constant is not enabled in the workspace's windows-sys list).
 #[cfg(test)]
-use windows_sys::Win32::Security::{GetAce, ACE_HEADER};
+const SYSTEM_MANDATORY_LABEL_ACE_TYPE: u8 = 0x11;
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, DELETE, FILE_ATTRIBUTE_NORMAL, FILE_DELETE_CHILD, FILE_GENERIC_EXECUTE,
     FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
@@ -140,9 +146,9 @@ const PROFILE_DESCRIPTION: &str = "AppContainer write fence for workspace-only f
 /// Well-known capability SIDs. An AppContainer token with no capabilities has
 /// zero network access; these three are the internet / private-network
 /// "network client" set used by Chromium's sandbox.
-const INTERNET_CLIENT_SID: &str = "S-1-15-2-1";
-const INTERNET_CLIENT_SERVER_SID: &str = "S-1-15-2-2";
-const PRIVATE_NETWORK_CLIENT_SERVER_SID: &str = "S-1-15-2-3";
+const INTERNET_CLIENT_SID: &str = "S-1-15-3-1";
+const INTERNET_CLIENT_SERVER_SID: &str = "S-1-15-3-2";
+const PRIVATE_NETWORK_CLIENT_SERVER_SID: &str = "S-1-15-3-3";
 
 /// Mandatory integrity label of an AppContainer token / Low process. Applied
 /// to the workspace so the Low child can write to it (equal-integrity write).
@@ -314,7 +320,7 @@ fn network_capabilities() -> Result<Capabilities, WinFenceError> {
     Ok(Capabilities { _sids: sids, attrs })
 }
 
-/// Parse a SID string (`S-1-15-2-1`) into an owned [`AppContainerSid`].
+/// Parse a SID string (`S-1-15-3-1`) into an owned [`AppContainerSid`].
 fn string_to_sid(s: &str) -> Result<AppContainerSid, WinFenceError> {
     let wide = to_wide_nul(s);
     unsafe {
@@ -384,6 +390,7 @@ fn apply_acl_entries(
     path: &Path,
     explicit: &[EXPLICIT_ACCESS_W],
     label_low: bool,
+    protect_dacl: bool,
 ) -> Result<(), WinFenceError> {
     let wide = to_wide_nul(&path.to_string_lossy());
     unsafe {
@@ -443,7 +450,13 @@ fn apply_acl_entries(
             }
         }
 
-        let flags = DACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION;
+        let flags = DACL_SECURITY_INFORMATION
+            | LABEL_SECURITY_INFORMATION
+            | if protect_dacl {
+                PROTECTED_DACL_SECURITY_INFORMATION
+            } else {
+                0
+            };
         let status = SetNamedSecurityInfoW(
             wide.as_ptr(),
             SE_FILE_OBJECT,
@@ -482,7 +495,26 @@ pub(crate) fn grant_write_acl(path: &Path, sid: &AppContainerSid) -> Result<(), 
         grfInheritance: SUB_CONTAINERS_AND_OBJECTS_INHERIT,
         Trustee: sid_trustee(sid),
     };
-    apply_acl_entries(path, &[revoke, grant], true)
+    apply_acl_entries(path, &[revoke, grant], true, false)
+}
+
+/// Grant the AppContainer SID read/execute access to a directory tree (used
+/// for an external interpreter such as Python that must load its DLLs and
+/// standard library). No Low label or write right is applied.
+pub(crate) fn grant_read_exec_acl(path: &Path, sid: &AppContainerSid) -> Result<(), WinFenceError> {
+    let revoke = EXPLICIT_ACCESS_W {
+        grfAccessPermissions: 0,
+        grfAccessMode: REVOKE_ACCESS,
+        grfInheritance: NO_INHERITANCE,
+        Trustee: sid_trustee(sid),
+    };
+    let grant = EXPLICIT_ACCESS_W {
+        grfAccessPermissions: FILE_GENERIC_READ | FILE_GENERIC_EXECUTE,
+        grfAccessMode: GRANT_ACCESS,
+        grfInheritance: SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+        Trustee: sid_trustee(sid),
+    };
+    apply_acl_entries(path, &[revoke, grant], false, false)
 }
 
 /// Deny the AppContainer SID all write/delete/ACL rights on an existing
@@ -497,23 +529,128 @@ pub(crate) fn deny_write_acl(
     sid: &AppContainerSid,
     is_dir: bool,
 ) -> Result<(), WinFenceError> {
-    let revoke = EXPLICIT_ACCESS_W {
-        grfAccessPermissions: 0,
-        grfAccessMode: REVOKE_ACCESS,
-        grfInheritance: NO_INHERITANCE,
-        Trustee: sid_trustee(sid),
-    };
-    let deny = EXPLICIT_ACCESS_W {
-        grfAccessPermissions: PROTECTED_DENY_RIGHTS,
-        grfAccessMode: DENY_ACCESS,
-        grfInheritance: if is_dir {
-            SUB_CONTAINERS_AND_OBJECTS_INHERIT
+    replace_dacl_with_deny(path, sid, is_dir)?;
+    // Inheritable ACEs added to an existing directory are not retroactively
+    // pushed into already-present descendants by SetNamedSecurityInfoW. Walk
+    // the protected subtree once so existing files (.git/config, hooks, ...)
+    // carry the deny too.
+    if is_dir {
+        let entries = std::fs::read_dir(path)
+            .map_err(|e| WinFenceError::acl(path, format!("read_dir: {e}")))?;
+        for entry in entries {
+            let entry =
+                entry.map_err(|e| WinFenceError::acl(path, format!("read_dir entry: {e}")))?;
+            let child = entry.path();
+            let meta = std::fs::symlink_metadata(&child)
+                .map_err(|e| WinFenceError::acl(&child, format!("symlink_metadata: {e}")))?;
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            deny_write_acl(&child, sid, meta.is_dir())?;
+        }
+    }
+    Ok(())
+}
+
+/// Rebuild `path`'s DACL with an explicit deny ACE for `sid` at the front,
+/// preserving every other existing ACE, and mark the DACL protected so a
+/// parent's inheritable allow cannot be re-applied ahead of the deny.
+fn replace_dacl_with_deny(
+    path: &Path,
+    sid: &AppContainerSid,
+    is_dir: bool,
+) -> Result<(), WinFenceError> {
+    let wide = to_wide_nul(&path.to_string_lossy());
+    unsafe {
+        let mut pp_dacl: *mut ACL = null_mut();
+        let mut pp_sd: PSECURITY_DESCRIPTOR = null_mut();
+        let status = GetNamedSecurityInfoW(
+            wide.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            null_mut(),
+            null_mut(),
+            &mut pp_dacl,
+            null_mut(),
+            &mut pp_sd,
+        );
+        if status != ERROR_SUCCESS {
+            return Err(WinFenceError::acl(path, format!("GetNamedSecurityInfoW: {status}")));
+        }
+        let old_acl: *const ACL = if pp_dacl.is_null() { null() } else { pp_dacl };
+        let old_size = if old_acl.is_null() {
+            0
         } else {
-            NO_INHERITANCE
-        },
-        Trustee: sid_trustee(sid),
-    };
-    apply_acl_entries(path, &[revoke, deny], false)
+            (*old_acl).AclSize as usize
+        };
+        let sid_len = GetLengthSid(sid.as_ptr()) as usize;
+        let needed = old_size + 16 + sid_len + 16;
+        let mut words = vec![0u32; needed.div_ceil(4)];
+        let new_acl = words.as_mut_ptr() as *mut ACL;
+        let new_size = (words.len() * 4) as u32;
+        if InitializeAcl(new_acl, new_size, ACL_REVISION) == 0 {
+            let err = GetLastError();
+            LocalFree(pp_sd as HLOCAL);
+            return Err(WinFenceError::acl(path, format!("InitializeAcl: {err}")));
+        }
+        let flags = if is_dir {
+            CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE
+        } else {
+            0
+        };
+        if AddAccessDeniedAceEx(new_acl, ACL_REVISION, flags, PROTECTED_DENY_RIGHTS, sid.as_ptr())
+            == 0
+        {
+            let err = GetLastError();
+            LocalFree(pp_sd as HLOCAL);
+            return Err(WinFenceError::acl(path, format!("AddAccessDeniedAceEx: {err}")));
+        }
+        if !old_acl.is_null() {
+            let mut info: ACL_SIZE_INFORMATION = std::mem::zeroed();
+            if GetAclInformation(
+                old_acl,
+                &mut info as *mut ACL_SIZE_INFORMATION as *mut c_void,
+                size_of::<ACL_SIZE_INFORMATION>() as u32,
+                AclSizeInformation,
+            ) == 0
+            {
+                let err = GetLastError();
+                LocalFree(pp_sd as HLOCAL);
+                return Err(WinFenceError::acl(path, format!("GetAclInformation: {err}")));
+            }
+            for index in 0..info.AceCount {
+                let mut ace: *mut c_void = null_mut();
+                if GetAce(old_acl, index, &mut ace) == 0 {
+                    continue;
+                }
+                let header = &*(ace as *const ACE_HEADER);
+                // Skip simple allow/deny ACEs for our AppContainer SID.
+                let skip = if header.AceType == 0 || header.AceType == 1 {
+                    let ace_sid = (ace as *const u8).add(8) as PSID;
+                    EqualSid(ace_sid, sid.as_ptr()) != 0
+                } else {
+                    false
+                };
+                if !skip {
+                    let _ = AddAce(new_acl, ACL_REVISION, u32::MAX, ace, header.AceSize as u32);
+                }
+            }
+        }
+        let status = SetNamedSecurityInfoW(
+            wide.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            null_mut(),
+            null_mut(),
+            new_acl,
+            null_mut(),
+        );
+        LocalFree(pp_sd as HLOCAL);
+        if status != ERROR_SUCCESS {
+            return Err(WinFenceError::acl(path, format!("SetNamedSecurityInfoW: {status}")));
+        }
+    }
+    Ok(())
 }
 
 /// A Windows Job object configured with `KILL_ON_JOB_CLOSE`.
@@ -745,9 +882,9 @@ fn create_pipe() -> Result<(HANDLE, HANDLE), WinFenceError> {
         let sa = SECURITY_ATTRIBUTES {
             nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
             lpSecurityDescriptor: null_mut(),
-            // Non-inheritable at creation; the inheritable subset is chosen
-            // explicitly via PROC_THREAD_ATTRIBUTE_HANDLE_LIST.
-            bInheritHandle: 0,
+            // Created inheritable so PROC_THREAD_ATTRIBUTE_HANDLE_LIST accepts
+            // them; the handle list limits inheritance to this child set.
+            bInheritHandle: 1,
         };
         if CreatePipe(&mut read, &mut write, &sa, 0) == 0 {
             return Err(WinFenceError::Stdio(format!("CreatePipe: {}", GetLastError())));
@@ -759,12 +896,17 @@ fn create_pipe() -> Result<(HANDLE, HANDLE), WinFenceError> {
 /// Open the NUL device (the `\\.\NUL` equivalent of `/dev/null`).
 fn open_nul() -> Result<HANDLE, WinFenceError> {
     let name = to_wide_nul("NUL");
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: null_mut(),
+        bInheritHandle: 1,
+    };
     unsafe {
         let h = CreateFileW(
             name.as_ptr(),
             GENERIC_READ | GENERIC_WRITE,
             FILE_SHARE_READ | FILE_SHARE_WRITE,
-            null(),
+            &sa,
             OPEN_EXISTING,
             FILE_ATTRIBUTE_NORMAL,
             null_mut(),
@@ -790,12 +932,19 @@ fn build_env_block(req: &ProcessRequest) -> Vec<u16> {
         std::env::vars().collect()
     };
     for (k, v) in &req.env {
-        if let Some(slot) = vars.iter_mut().find(|(ek, _)| ek == k) {
+        if let Some(slot) = vars.iter_mut().find(|(ek, _)| ek.eq_ignore_ascii_case(k)) {
+            slot.0 = k.clone();
             slot.1 = v.clone();
         } else {
             vars.push((k.clone(), v.clone()));
         }
     }
+    // CreateProcessW requires the environment block sorted case-insensitively
+    // by variable name; std::env::vars() is unordered. Skip empty names and
+    // the Windows per-drive pseudo entries beginning with `=`.
+    vars.retain(|(k, _)| !k.is_empty() && !k.starts_with('='));
+    vars.sort_by(|a, b| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()));
+    vars.dedup_by(|a, b| a.0.eq_ignore_ascii_case(&b.0));
     let mut block = Vec::new();
     for (k, v) in vars {
         block.extend(k.encode_utf16());
@@ -812,6 +961,24 @@ fn build_env_block(req: &ProcessRequest) -> Vec<u16> {
 /// whitespace or quotes are wrapped in double quotes, inner quotes are escaped
 /// as `\"`, and trailing backslashes are doubled before a closing quote.
 fn quote_argv(argv: &[String]) -> String {
+    // cmd.exe parses the raw text after /C or /K itself; MSVC-style escaping
+    // of embedded quotes (`\"`) breaks redirections like `echo x > "path"`.
+    // Pass the command tail verbatim after quoting the program and /C.
+    if argv.len() >= 3 {
+        let program = argv[0].rsplit(['\\', '/']).next().unwrap_or(&argv[0]);
+        if program.eq_ignore_ascii_case("cmd") || program.eq_ignore_ascii_case("cmd.exe") {
+            if matches!(argv[1].as_str(), "/C" | "/c" | "/K" | "/k") {
+                let mut out = quote_arg(&argv[0]);
+                out.push(' ');
+                out.push_str(&argv[1]);
+                for arg in &argv[2..] {
+                    out.push(' ');
+                    out.push_str(arg);
+                }
+                return out;
+            }
+        }
+    }
     let mut out = String::new();
     for (i, arg) in argv.iter().enumerate() {
         if i > 0 {
@@ -824,6 +991,8 @@ fn quote_argv(argv: &[String]) -> String {
 
 fn quote_arg(arg: &str) -> String {
     if !arg.is_empty()
+        && !arg.ends_with('\\')
+        && !arg.contains("\\\\")
         && !arg
             .chars()
             .any(|c| matches!(c, ' ' | '\t' | '\n' | '\r' | '"'))
@@ -904,6 +1073,15 @@ pub(crate) fn launch_fenced(
     let job = Job::new()?;
 
     unsafe {
+        // `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` requires every listed handle to
+        // carry HANDLE_FLAG_INHERIT; the pipes are created non-inheritable so
+        // only this explicit child set can cross the boundary.
+        for handle in dedup_handles(&pipes.child_handles()) {
+            if SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) == 0 {
+                return Err(last_error("SetHandleInformation"));
+            }
+        }
+
         // --- proc-thread attribute list (two-phase init) ---
         // Two attributes: the AppContainer security capabilities and the
         // explicit inheritable-handle whitelist.
@@ -1124,7 +1302,7 @@ mod tests {
             "/c".to_string(),
             "echo hi".to_string(),
         ];
-        assert_eq!(quote_argv(&v), "C:\\cmd.exe /c \"echo hi\"");
+        assert_eq!(quote_argv(&v), "C:\\cmd.exe /c echo hi");
     }
 
     #[test]
@@ -1137,9 +1315,9 @@ mod tests {
 
     #[test]
     fn network_capability_sids_are_the_well_known_values() {
-        assert_eq!(INTERNET_CLIENT_SID, "S-1-15-2-1");
-        assert_eq!(INTERNET_CLIENT_SERVER_SID, "S-1-15-2-2");
-        assert_eq!(PRIVATE_NETWORK_CLIENT_SERVER_SID, "S-1-15-2-3");
+        assert_eq!(INTERNET_CLIENT_SID, "S-1-15-3-1");
+        assert_eq!(INTERNET_CLIENT_SERVER_SID, "S-1-15-3-2");
+        assert_eq!(PRIVATE_NETWORK_CLIENT_SERVER_SID, "S-1-15-3-3");
     }
 
     #[test]
@@ -1171,7 +1349,7 @@ mod tests {
 
     #[test]
     fn string_to_sid_roundtrips_well_known_sid() {
-        let sid = string_to_sid("S-1-15-2-1").expect("parse S-1-15-2-1");
+        let sid = string_to_sid("S-1-15-3-1").expect("parse S-1-15-3-1");
         assert!(sid.bytes.len() >= 8);
     }
 

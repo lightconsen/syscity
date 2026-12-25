@@ -1871,11 +1871,15 @@ mod tests {
                         DesktopAction::Type {
                             text: "Ada".to_string(),
                             target: None,
+                            replace: false,
+                            interval_ms: None,
                         },
                         DesktopAction::KeyPress { keys: vec!["tab".to_string()] },
                         DesktopAction::Type {
                             text: "Lovelace".to_string(),
                             target: None,
+                            replace: false,
+                            interval_ms: None,
                         },
                     ]))
                 }
@@ -2001,6 +2005,8 @@ mod tests {
                     DesktopAction::Type {
                         text: "ok".to_string(),
                         target: None,
+                        replace: false,
+                        interval_ms: None,
                     },
                     DesktopAction::Click {
                         target: crate::types::ClickTarget::Coordinate(crate::types::Point::new(
@@ -2144,6 +2150,8 @@ mod tests {
                     DesktopAction::Type {
                         text: "abc".to_string(),
                         target: None,
+                        replace: false,
+                        interval_ms: None,
                     },
                 ]))
             })
@@ -2475,10 +2483,14 @@ mod tests {
                     DesktopAction::Type {
                         text: "first".to_string(),
                         target: None,
+                        replace: false,
+                        interval_ms: None,
                     },
                     DesktopAction::Type {
                         text: "second".to_string(),
                         target: None,
+                        replace: false,
+                        interval_ms: None,
                     },
                 ]))
             })
@@ -2708,6 +2720,8 @@ mod tests {
         DesktopAction::Type {
             text: text.to_string(),
             target: None,
+            replace: false,
+            interval_ms: None,
         }
     }
 

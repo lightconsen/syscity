@@ -1214,7 +1214,7 @@ mod tests {
 
     fn make_plan(description: &str) -> GoalPlan {
         GoalPlan::new(description).with_condition(GoalCondition::ExitCode {
-            command: "true".to_string(),
+            command: "exit 0".to_string(),
             expected: Some(0),
         })
     }
@@ -1245,7 +1245,7 @@ mod tests {
         plan.model_override = Some("test-model".to_string());
         plan.max_rounds = 1;
         plan = plan.with_condition(crate::goal::GoalCondition::ExitCode {
-            command: "false".to_string(),
+            command: "exit 1".to_string(),
             expected: Some(0),
         });
 
@@ -1309,7 +1309,7 @@ mod tests {
         plan.model_override = Some("test-model".to_string());
         plan.max_rounds = 1;
         plan = plan.with_condition(GoalCondition::ExitCode {
-            command: "false".to_string(),
+            command: "exit 1".to_string(),
             expected: Some(0),
         });
 
@@ -1395,7 +1395,7 @@ mod tests {
         plan.max_rounds = 1;
         plan.fresh_context = true;
         plan = plan.with_condition(GoalCondition::ExitCode {
-            command: "false".to_string(),
+            command: "exit 1".to_string(),
             expected: Some(0),
         });
 
@@ -1472,7 +1472,7 @@ mod tests {
                 round: 1,
                 results: vec![CheckResult {
                     condition: GoalCondition::ExitCode {
-                        command: "true".to_string(),
+                        command: "exit 0".to_string(),
                         expected: Some(0),
                     },
                     passed: true,
@@ -1504,7 +1504,7 @@ mod tests {
             results: vec![
                 CheckResult {
                     condition: GoalCondition::ExitCode {
-                        command: "true".to_string(),
+                        command: "exit 0".to_string(),
                         expected: Some(0),
                     },
                     passed: true,
@@ -1544,7 +1544,7 @@ mod tests {
         let mut runner = make_runner(plan);
         let fail_result = CheckResult {
             condition: GoalCondition::ExitCode {
-                command: "false".to_string(),
+                command: "exit 1".to_string(),
                 expected: Some(0),
             },
             passed: false,
@@ -1568,7 +1568,7 @@ mod tests {
         let mut runner = make_runner(plan);
         let fail_result = CheckResult {
             condition: GoalCondition::ExitCode {
-                command: "false".to_string(),
+                command: "exit 1".to_string(),
                 expected: Some(0),
             },
             passed: false,
@@ -1594,7 +1594,7 @@ mod tests {
                 round,
                 results: vec![CheckResult {
                     condition: GoalCondition::ExitCode {
-                        command: "false".to_string(),
+                        command: "exit 1".to_string(),
                         expected: Some(0),
                     },
                     passed: false,
@@ -1612,7 +1612,7 @@ mod tests {
         let mut runner = make_runner(plan);
         let pass_result = CheckResult {
             condition: GoalCondition::ExitCode {
-                command: "true".to_string(),
+                command: "exit 0".to_string(),
                 expected: Some(0),
             },
             passed: true,
@@ -1680,7 +1680,7 @@ mod tests {
             round: 1,
             results: vec![CheckResult {
                 condition: GoalCondition::ExitCode {
-                    command: "false".to_string(),
+                    command: "exit 1".to_string(),
                     expected: Some(0),
                 },
                 passed: false,
@@ -1735,14 +1735,17 @@ mod tests {
         // (marker file created by the first evaluation).
         let dir = temp_dir("progression");
         let marker = dir.join("marker").display().to_string();
+        let command = if cfg!(windows) {
+            let quoted = marker.replace('\'', "''");
+            format!(
+                "if (Test-Path -LiteralPath '{quoted}') {{ exit 0 }} else {{ \
+                 New-Item -ItemType File -Path '{quoted}' -Force | Out-Null; exit 1 }}"
+            )
+        } else {
+            format!("if [ -f '{marker}' ]; then exit 0; else touch '{marker}'; exit 1; fi")
+        };
         let plan = GoalPlan::new("flip the marker")
-            .with_condition(GoalCondition::ExitCode {
-                command: format!(
-                    "if [ -f '{m}' ]; then exit 0; else touch '{m}'; exit 1; fi",
-                    m = marker
-                ),
-                expected: Some(0),
-            })
+            .with_condition(GoalCondition::ExitCode { command, expected: Some(0) })
             .with_max_rounds(4)
             .with_model("test-model")
             .with_fresh_context(true);
@@ -1853,7 +1856,7 @@ mod tests {
 
         let plan = GoalPlan::new("needs handoff")
             .with_condition(GoalCondition::ExitCode {
-                command: "false".to_string(),
+                command: "exit 1".to_string(),
                 expected: Some(0),
             })
             .with_max_rounds(3)
@@ -1903,7 +1906,7 @@ mod tests {
 
         let plan = GoalPlan::new("hopeless")
             .with_condition(GoalCondition::ExitCode {
-                command: "false".to_string(),
+                command: "exit 1".to_string(),
                 expected: Some(0),
             })
             .with_max_rounds(5)

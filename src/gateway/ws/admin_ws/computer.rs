@@ -2377,6 +2377,8 @@ mod tests {
             DesktopAction::Type {
                 text: "Reports".to_string(),
                 target: Some(ClickTarget::ElementLabel("Save As".to_string())),
+                replace: false,
+                interval_ms: None,
             },
             "type Reports",
             false,
@@ -2588,6 +2590,8 @@ mod tests {
             action: workflow::WorkflowAction::Desktop(DesktopAction::Type {
                 text: "{{save_as}}".to_string(),
                 target: Some(ClickTarget::ElementLabel("Save As".to_string())),
+                replace: false,
+                interval_ms: None,
             }),
             description: "type the folder name".to_string(),
             sensitive,

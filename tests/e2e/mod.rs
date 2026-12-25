@@ -474,6 +474,19 @@ pub async fn start_gateway_and_wait(port: u16, gateway: Gateway) {
 pub async fn start_gateway_and_wait_opts(port: u16, gateway: Gateway, auto_approve: bool) {
     init_test_tracing();
 
+    // Tests run sequentially and each gateway is intentionally left running
+    // while its test finishes. Keep at most one alive: otherwise ~150 leaked
+    // gateways exhaust SQLite locks/file descriptors on macOS runners and
+    // later tests fail with EAGAIN ("Resource temporarily unavailable").
+    static ACTIVE: std::sync::OnceLock<tokio::sync::Mutex<Option<Arc<Gateway>>>> =
+        std::sync::OnceLock::new();
+    let active = ACTIVE.get_or_init(|| tokio::sync::Mutex::new(None));
+    if let Some(previous) = active.lock().await.take() {
+        let _ = previous.stop().await;
+    }
+    let gateway = Arc::new(gateway);
+    *active.lock().await = Some(gateway.clone());
+
     let url = format!("ws://127.0.0.1:{}/ws", port);
     let (started_tx, mut started_rx) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {

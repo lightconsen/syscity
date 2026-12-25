@@ -2,6 +2,7 @@
 //! machinery live in the sibling `win_appcontainer` module; this file holds
 //! only the runner that prepares a profile per fenced request.
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -56,8 +57,30 @@ pub struct WindowsAppContainerRunner {
 /// Per-request fenced state: the AppContainer profile, ready to hand to
 /// [`win_appcontainer::launch_fenced`].
 #[cfg(target_os = "windows")]
-pub(super) struct Prepared {
+pub(crate) struct Prepared {
     profile: win_appcontainer::AppContainerProfile,
+}
+
+#[cfg(target_os = "windows")]
+fn resolve_program(program: &str) -> Option<PathBuf> {
+    let direct = Path::new(program);
+    if direct.is_absolute() || program.contains(['/', '\\']) {
+        return direct.is_file().then(|| direct.to_path_buf());
+    }
+    let path = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path) {
+        let candidate = dir.join(program);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        if !program.to_ascii_lowercase().ends_with(".exe") {
+            let candidate = dir.join(format!("{program}.exe"));
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
 }
 
 #[cfg(target_os = "windows")]
@@ -65,7 +88,7 @@ impl WindowsAppContainerRunner {
     /// Prepare a fenced run when the request asks for the fence; `Ok(None)`
     /// means "run unfenced" (delegate to the inner runner). Fail-closed when
     /// the fence is requested but AppContainer is not usable.
-    fn prepare(&self, req: &ProcessRequest) -> Result<Option<Prepared>, ProcessError> {
+    pub(crate) fn prepare(&self, req: &ProcessRequest) -> Result<Option<Prepared>, ProcessError> {
         let Some(fence) = &req.fence else {
             return Ok(None);
         };
@@ -94,6 +117,20 @@ impl WindowsAppContainerRunner {
                     reason: format!("grant write ACL on '{}': {e}", path.display()),
                 }
             })?;
+        }
+        // External interpreters (notably Python) load DLLs and libraries from
+        // their installation directory; grant read/execute there so the
+        // fenced child can start them. System binaries are already readable.
+        if let Some(program) = req.argv.first().and_then(|p| resolve_program(p)) {
+            if let Some(dir) = program.parent() {
+                let under_workspace = dir.starts_with(&fence.workspace_root);
+                let system_root = std::env::var_os("SystemRoot")
+                    .map(PathBuf::from)
+                    .is_some_and(|root| dir.starts_with(root));
+                if !under_workspace && !system_root {
+                    let _ = win_appcontainer::grant_read_exec_acl(dir, profile.sid());
+                }
+            }
         }
         // The root grant inherits into protected subtrees, so deny them
         // explicitly after the grant. Order matters: the deny ACE must land

@@ -72,12 +72,14 @@ fn provider_running(command: &str) -> MockProvider {
 async fn harness_runs_every_trial_and_reports_a_bracketing_interval() {
     common::install_test_root();
 
-    let dir = std::env::temp_dir().join("syscity_eval_harness_pass");
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("trial dir");
-    let marker = dir.join("work-done.txt");
+    // The shell tool runs inside the workspace root (and the Windows fence
+    // only grants writes there), so the marker lives in that directory.
+    let dir = syscity::dirs::workspace_data_dir();
+    std::fs::create_dir_all(&dir).expect("workspace root");
+    let marker = dir.join("eval-harness-work-done.txt");
+    let _ = std::fs::remove_file(&marker);
 
-    let provider = Arc::new(provider_running(&format!("echo ok > '{}'", marker.display())));
+    let provider = Arc::new(provider_running("echo ok>eval-harness-work-done.txt"));
     let agent = Arc::new(Agent::new(AgentConfig::default(), provider, registry_with_shell()));
 
     // The condition verifies the effect the agent was asked to produce.
@@ -119,7 +121,7 @@ async fn a_condition_the_environment_never_satisfies_scores_zero() {
     // The agent runs a command that does *not* create the file the condition
     // watches — so every trial must score as a failure. This is the check that
     // a broken scorer cannot silently report success.
-    let provider = Arc::new(provider_running("true"));
+    let provider = Arc::new(provider_running("echo noop"));
     let agent = Arc::new(Agent::new(AgentConfig::default(), provider, registry_with_shell()));
 
     let never = std::env::temp_dir().join("syscity_eval_harness_never_created.marker");

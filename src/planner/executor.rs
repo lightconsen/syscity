@@ -273,6 +273,7 @@ fn desktop_action_name(action: &crate::computer::DesktopAction) -> String {
         crate::computer::DesktopAction::Scroll { .. } => "scroll",
         crate::computer::DesktopAction::Drag { .. } => "drag",
         crate::computer::DesktopAction::ReadUiTree { .. } => "read_ui_tree",
+        crate::computer::DesktopAction::Semantic { .. } => "semantic",
         crate::computer::DesktopAction::LaunchApp { .. } => "launch_app",
         crate::computer::DesktopAction::ActivateWindow { .. } => "activate_window",
         crate::computer::DesktopAction::CloseWindow { .. } => "close_window",
