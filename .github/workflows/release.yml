@@ -19,6 +19,11 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     strategy:
+      fail-fast: false
+      # Keep at most two matrix jobs in flight: GitHub-hosted macOS arm64
+      # capacity is limited, and a third queued job can be cancelled for not
+      # being acquired before a runner frees up.
+      max-parallel: 2
       matrix:
         include:
           # 22.04, not ubuntu-latest: the runner's glibc becomes the binary's
@@ -228,6 +233,9 @@ jobs:
 
   build-desktop:
     name: Build Desktop Apps
+    # Build desktop bundles after the release binaries so both matrices do
+    # not put four macOS jobs into the hosted runner queue at once.
+    needs: build
     runs-on: ${{ matrix.os }}
     # Stable OIDC subject for the Entra federated credential across all tags.
     environment: release
@@ -238,6 +246,8 @@ jobs:
       contents: read
       id-token: write
     strategy:
+      fail-fast: false
+      max-parallel: 2
       matrix:
         include:
           - os: ubuntu-latest
@@ -453,6 +463,18 @@ jobs:
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
           APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
           APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+
+      # The federated OIDC assertion from the login before the build has a
+      # five-minute lifetime; a long Tauri build outlives it and SignTool's
+      # cached Azure CLI session then fails with AADSTS700024. Refresh the
+      # login immediately before signing the final installers.
+      - name: Refresh Azure login (Windows Artifact Signing)
+        if: runner.os == 'Windows'
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
 
       - name: Sign Windows installers with Azure Artifact Signing
         if: runner.os == 'Windows'
