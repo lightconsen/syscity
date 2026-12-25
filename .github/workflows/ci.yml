@@ -652,7 +652,12 @@ jobs:
     # Verified locally that this exact feature set still reproduces the
     # original link error on a tree without the build.rs fix.
     if: github.event_name == 'push'
-    needs: check
+    # Chain this behind ios-unsigned so two macOS jobs run at once at most.
+    # GitHub-hosted arm64 capacity can delay a queued job long enough for
+    # GitHub to cancel it ("not acquired by Runner ... after multiple
+    # attempts"); with test-macos and ios-unsigned filling the two slots this
+    # job starts when the first one frees instead of expiring in the queue.
+    needs: [check, ios-unsigned]
     runs-on: macos-latest
     timeout-minutes: 90
     steps:
