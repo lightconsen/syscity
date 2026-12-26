@@ -1120,9 +1120,10 @@ jobs:
     needs: check
     # The Intel macOS 26 image ships the same Xcode 26 toolchain as
     # macos-latest (arm64) but draws from a separate hosted runner pool.
-    # Keeping the unsigned iOS build off the constrained arm64 pool avoids
-    # the 15-minute queued-job cancellation seen on push CI.
-    runs-on: macos-26
+    # The label is `macos-26-intel`; plain `macos-26` aliases the arm64
+    # image. Keeping the unsigned iOS build off the constrained arm64 pool
+    # avoids the 15-minute queued-job cancellation seen on push CI.
+    runs-on: macos-26-intel
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
