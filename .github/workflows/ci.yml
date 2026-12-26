@@ -652,12 +652,12 @@ jobs:
     # Verified locally that this exact feature set still reproduces the
     # original link error on a tree without the build.rs fix.
     if: github.event_name == 'push'
-    # Chain this behind ios-unsigned so two macOS jobs run at once at most.
-    # GitHub-hosted arm64 capacity can delay a queued job long enough for
-    # GitHub to cancel it ("not acquired by Runner ... after multiple
-    # attempts"); with test-macos and ios-unsigned filling the two slots this
-    # job starts when the first one frees instead of expiring in the queue.
-    needs: [check, ios-unsigned]
+    # Chain this behind test-macos and ios-unsigned so it is the only arm64
+    # job in flight when it queues. GitHub-hosted arm64 capacity can delay a
+    # queued job long enough for GitHub to cancel it ("not acquired by Runner
+    # ... after multiple attempts"); starting after the tests keeps it from
+    # expiring in that queue.
+    needs: [check, test-macos, ios-unsigned]
     runs-on: macos-latest
     timeout-minutes: 90
     steps:
@@ -1118,7 +1118,11 @@ jobs:
     # invoked either — xcodegen would rewrite the committed pbxproj anyway.
     if: github.event_name == 'push'
     needs: check
-    runs-on: macos-latest
+    # The Intel macOS 26 image ships the same Xcode 26 toolchain as
+    # macos-latest (arm64) but draws from a separate hosted runner pool.
+    # Keeping the unsigned iOS build off the constrained arm64 pool avoids
+    # the 15-minute queued-job cancellation seen on push CI.
+    runs-on: macos-26
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
