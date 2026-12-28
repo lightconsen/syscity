@@ -42,6 +42,7 @@ jobs:
             asset_name: syscity-linux-amd64
             cargo_args: --no-default-features --features linux-amd64
             build_jobs: 4
+            lto: thin
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             asset_name: syscity-linux-arm64
@@ -50,11 +51,13 @@ jobs:
             # the all-features build was repeatedly killing the runner
             # (shutdown/lost-communication) during compilation.
             build_jobs: 2
+            lto: thin
           - os: macos-latest
             target: aarch64-apple-darwin
             asset_name: syscity-macos-arm64
             cargo_args: --all-features
             build_jobs: 4
+            lto: fat
           # Intel macOS: ort (ONNX Runtime, used by `vision`) ships no prebuilt
           # binary for x86_64-apple-darwin, and compiling it from source in CI is
           # not viable. Build the `intel-macos` profile (default features minus
@@ -64,6 +67,7 @@ jobs:
             asset_name: syscity-macos-amd64
             cargo_args: --no-default-features --features intel-macos
             build_jobs: 4
+            lto: fat
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -131,6 +135,9 @@ jobs:
           # default the deployment target lower, so pin it on macOS builds.
           MACOSX_DEPLOYMENT_TARGET: ${{ runner.os == 'macOS' && '10.15' || '' }}
           CARGO_BUILD_JOBS: ${{ matrix.build_jobs }}
+          # Thin LTO keeps the Linux release link under the hosted ARM runner's
+          # memory ceiling; fat LTO was repeatedly OOM-killing the runner.
+          CARGO_PROFILE_RELEASE_LTO: ${{ matrix.lto }}
 
       # Developer ID signing + notarization. The CLI is a bare Mach-O, so
       # notarytool needs it zipped and Apple cannot staple a ticket to it —
