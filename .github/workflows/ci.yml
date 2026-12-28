@@ -1117,13 +1117,12 @@ jobs:
     # `~/.cargo/bin`). The Podfile declares no pods, so CocoaPods is never
     # invoked either — xcodegen would rewrite the committed pbxproj anyway.
     if: github.event_name == 'push'
-    needs: check
-    # The Intel macOS 26 image ships the same Xcode 26 toolchain as
-    # macos-latest (arm64) but draws from a separate hosted runner pool.
-    # The label is `macos-26-intel`; plain `macos-26` aliases the arm64
-    # image. Keeping the unsigned iOS build off the constrained arm64 pool
-    # avoids the 15-minute queued-job cancellation seen on push CI.
-    runs-on: macos-26-intel
+    # Run after test-macos so only one macOS arm64 job competes for the
+    # GitHub-hosted pool; concurrent queued jobs were being cancelled after
+    # capacity waits. The Intel macOS image was tried for this job and the
+    # Xcode build stalled past the timeout.
+    needs: [check, test-macos]
+    runs-on: macos-latest
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
