@@ -62,7 +62,9 @@ jobs:
           # binary for x86_64-apple-darwin, and compiling it from source in CI is
           # not viable. Build the `intel-macos` profile (default features minus
           # `vision`) so Intel Macs still get a binary, minus ONNX OCR/UI detection.
-          - os: macos-latest
+          # Run the Intel CLI build on the Intel macOS 26 image rather than
+          # cross-compiling it on the capacity-constrained arm64 pool.
+          - os: macos-26-intel
             target: x86_64-apple-darwin
             asset_name: syscity-macos-amd64
             cargo_args: --no-default-features --features intel-macos
@@ -277,7 +279,8 @@ jobs:
             updater_arch: aarch64
           # Intel macOS desktop: syscity is built via the `intel-macos` profile
           # (default minus `vision`) — see the target table in desktop/Cargo.toml.
-          - os: macos-latest
+          # Native Intel build on the separate Intel macOS 26 runner pool.
+          - os: macos-26-intel
             target: x86_64-apple-darwin
             asset_prefix: syscity-desktop-macos-amd64
             updater_target: darwin
