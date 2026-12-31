@@ -17,7 +17,7 @@ jobs:
   build:
     name: Build Release Binaries
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 120
+    timeout-minutes: 300
     strategy:
       fail-fast: false
       # Keep at most two matrix jobs in flight: GitHub-hosted macOS arm64
@@ -69,7 +69,8 @@ jobs:
             asset_name: syscity-macos-amd64
             cargo_args: --no-default-features --features intel-macos
             build_jobs: 4
-            lto: fat
+            # Cold Intel build with fat LTO exceeded the old 2h job timeout.
+            lto: thin
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
