@@ -192,9 +192,22 @@ jobs:
         run: |
           set -euo pipefail
           BIN="target/${{ matrix.target }}/release/syscity"
-          codesign --force --options runtime --timestamp \
-            --entitlements scripts/entitlements/cli.entitlements \
-            --sign "$APPLE_SIGNING_IDENTITY" "$BIN"
+          # The timestamp request goes to Apple's TSA; a transient network
+          # failure otherwise fails the whole build. Retry a bounded number
+          # of times before refusing to publish an unsigned binary.
+          for attempt in 1 2 3; do
+            if codesign --force --options runtime --timestamp \
+              --entitlements scripts/entitlements/cli.entitlements \
+              --sign "$APPLE_SIGNING_IDENTITY" "$BIN"; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "::error::codesign --timestamp failed after 3 attempts"
+              exit 1
+            fi
+            echo "::warning::codesign --timestamp attempt $attempt failed; retrying"
+            sleep $((attempt * 10))
+          done
           codesign --verify --strict --verbose=2 "$BIN"
 
       - name: Notarize release binary
