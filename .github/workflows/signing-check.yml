@@ -73,8 +73,18 @@ jobs:
           uname -m
           printf 'int main(void) { return 0; }\n' > "$RUNNER_TEMP/hello.c"
           clang -o "$RUNNER_TEMP/hello" "$RUNNER_TEMP/hello.c"
-          codesign --force --options runtime --timestamp \
-            --sign "$APPLE_SIGNING_IDENTITY" "$RUNNER_TEMP/hello"
+          for attempt in 1 2 3; do
+            if codesign --force --options runtime --timestamp \
+              --sign "$APPLE_SIGNING_IDENTITY" "$RUNNER_TEMP/hello"; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "::error::codesign --timestamp failed after 3 attempts"
+              exit 1
+            fi
+            echo "::warning::codesign --timestamp attempt $attempt failed; retrying"
+            sleep $((attempt * 10))
+          done
           codesign --verify --strict --verbose=2 "$RUNNER_TEMP/hello"
           codesign -dv --verbose=4 "$RUNNER_TEMP/hello" 2>&1 \
             | grep -E '^(Authority|TeamIdentifier|Timestamp|CodeDirectory)='
