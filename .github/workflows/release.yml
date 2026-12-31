@@ -256,7 +256,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     # Stable OIDC subject for the Entra federated credential across all tags.
     environment: release
-    timeout-minutes: 150
+    timeout-minutes: 300
     # Azure Artifact Signing authenticates with GitHub OIDC on the Windows
     # runner; contents:read stays the only repo permission needed.
     permissions:
@@ -272,11 +272,13 @@ jobs:
             asset_prefix: syscity-desktop-linux-amd64
             updater_target: linux
             updater_arch: x86_64
+            lto: fat
           - os: macos-latest
             target: aarch64-apple-darwin
             asset_prefix: syscity-desktop-macos-arm64
             updater_target: darwin
             updater_arch: aarch64
+            lto: fat
           # Intel macOS desktop: syscity is built via the `intel-macos` profile
           # (default minus `vision`) — see the target table in desktop/Cargo.toml.
           # Native Intel build on the separate Intel macOS 26 runner pool.
@@ -285,11 +287,13 @@ jobs:
             asset_prefix: syscity-desktop-macos-amd64
             updater_target: darwin
             updater_arch: x86_64
+            lto: thin
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             asset_prefix: syscity-desktop-windows-amd64
             updater_target: windows
             updater_arch: x86_64
+            lto: fat
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -470,6 +474,9 @@ jobs:
           # llama.cpp requires std::filesystem (macOS 10.15+). cargo tauri build
           # defaults the deployment target lower, so pin it on macOS builds.
           MACOSX_DEPLOYMENT_TARGET: ${{ runner.os == 'macOS' && '10.15' || '' }}
+          # Thin LTO keeps the cold Intel macOS desktop build within the job
+          # timeout; the default fat LTO spent over two hours before timeout.
+          CARGO_PROFILE_RELEASE_LTO: ${{ matrix.lto }}
           # Apple Developer ID. Tauri creates its own keychain from the .p12,
           # signs the bundle with the hardened runtime, then notarizes and
           # staples it — no manual keychain step needed here. Apple-account
